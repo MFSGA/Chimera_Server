@@ -35,6 +35,8 @@ Each connection requests a sample every 5 seconds. A process-wide fair FIFO limi
 
 Use these logs to locate transport-level stalls and pacing changes. They are diagnostic observations, not a substitute for payload-integrity checks or repeatable throughput measurements.
 
+The local Quinn GSO transmit-segment cap comparison and its scope limits are recorded in [the Hysteria 2 cap 10 vs 16 result](results/MINIMAL_HYSTERIA_QUINN_GSO_CAP_2026-11-30.md). The result is specific to verified loopback downloads with a concurrent API probe; it is not a WAN performance claim.
+
 ## Raw TCP baseline
 
 Terminal 1:

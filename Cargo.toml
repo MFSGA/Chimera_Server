@@ -143,3 +143,4 @@ rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_s
 
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
+quinn = { path = "vendor/quinn" }
