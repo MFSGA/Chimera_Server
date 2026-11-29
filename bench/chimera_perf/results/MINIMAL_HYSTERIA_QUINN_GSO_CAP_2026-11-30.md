@@ -28,6 +28,29 @@ All 12 transfer cells completed all eight connections and passed full content
 verification. The API probe reported zero errors in every cell. Client and
 Server UDP socket drop counters were zero in every cell.
 
+## Follow-up: cap 16 vs 20
+
+A separate eight-cell ABBA/BAAB comparison used the same workload and Server
+build except for the Quinn segment cap. The cap 16 and cap 20 builds each ran
+four cells.
+
+| Metric | Cap 16 | Cap 20 | Change for cap 20 |
+| --- | ---: | ---: | ---: |
+| Verified download goodput, median | 4.458 Gbit/s | 4.450 Gbit/s | −0.2% |
+| Goodput coefficient of variation | 0.34% | 0.99% | higher spread |
+| Combined Client and Server CPU | 6.469 s/GiB | 6.428 s/GiB | −0.6% |
+| HTTPS API p95, median | 33.57 ms | 34.24 ms | +2.0% |
+| HTTPS API p99, median | 43.91 ms | 44.85 ms | +2.1% |
+| Server process peak RSS, median | 35,770 KiB | 37,258 KiB | +1,488 KiB |
+
+All eight cells passed full content verification and had zero API errors and
+zero socket drops. One additional cap 20 cell recorded 2,406 client UDP receive
+buffer errors and 4.163 Gbit/s goodput, although the payload still verified;
+one subsequent single-cell cap 20 run had no drops and reached 4.579 Gbit/s.
+The error was not reproduced in the eight-cell comparison. Since cap 20 did not
+improve median goodput there and slightly worsened API p95/p99 and peak RSS,
+keep the production candidate at 16.
+
 ## Interpretation and limits
 
 On this workload, cap 16 delivered a repeatable local goodput increase and used
