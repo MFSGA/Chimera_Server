@@ -1,6 +1,7 @@
 use super::*;
 
-const HYSTERIA2_COPY_BUFFER_SIZE: usize = 32 * 1024;
+const HY2_QUIC_TO_TCP_COPY_BUFFER_SIZE: usize = 128 * 1024;
+const HY2_TCP_TO_QUIC_COPY_BUFFER_SIZE: usize = 32 * 1024;
 
 pub(super) async fn drive_tcp_streams(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
@@ -271,8 +272,8 @@ where
     match tokio::io::copy_bidirectional_with_sizes(
         &mut quic_stream,
         &mut tcp_stream,
-        HYSTERIA2_COPY_BUFFER_SIZE,
-        HYSTERIA2_COPY_BUFFER_SIZE,
+        HY2_QUIC_TO_TCP_COPY_BUFFER_SIZE,
+        HY2_TCP_TO_QUIC_COPY_BUFFER_SIZE,
     )
     .await
     {
