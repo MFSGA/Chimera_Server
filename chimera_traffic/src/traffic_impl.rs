@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    fmt,
     net::IpAddr,
     sync::{
         OnceLock, RwLock,
@@ -9,7 +10,7 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TrafficContext {
     pub protocol: &'static str,
     pub identity: Option<String>,
@@ -25,6 +26,28 @@ pub struct TrafficContext {
     pub stats_inbound_downlink: Option<bool>,
     pub stats_outbound_uplink: Option<bool>,
     pub stats_outbound_downlink: Option<bool>,
+}
+
+impl fmt::Debug for TrafficContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TrafficContext")
+            .field("protocol", &self.protocol)
+            .field("identity", &self.identity.as_ref().map(|_| "[redacted]"))
+            .field("policy_identity_count", &self.policy_identities.len())
+            .field("inbound_tag", &self.inbound_tag)
+            .field("outbound_tag", &self.outbound_tag)
+            .field("client_ip", &self.client_ip)
+            .field("user_level", &self.user_level)
+            .field("stats_user_uplink", &self.stats_user_uplink)
+            .field("stats_user_downlink", &self.stats_user_downlink)
+            .field("stats_user_online", &self.stats_user_online)
+            .field("stats_inbound_uplink", &self.stats_inbound_uplink)
+            .field("stats_inbound_downlink", &self.stats_inbound_downlink)
+            .field("stats_outbound_uplink", &self.stats_outbound_uplink)
+            .field("stats_outbound_downlink", &self.stats_outbound_downlink)
+            .finish()
+    }
 }
 
 impl TrafficContext {
@@ -155,7 +178,7 @@ impl TransferTotals {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TrafficSnapshot {
     pub total: TransferTotals,
     pub per_protocol: HashMap<String, TransferTotals>,
@@ -166,7 +189,22 @@ pub struct TrafficSnapshot {
     pub known_identities: HashSet<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl fmt::Debug for TrafficSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TrafficSnapshot")
+            .field("total", &self.total)
+            .field("per_protocol", &self.per_protocol)
+            .field("per_identity_count", &self.per_identity.len())
+            .field("per_inbound", &self.per_inbound)
+            .field("per_outbound", &self.per_outbound)
+            .field("per_inbound_user_count", &self.per_inbound_user.len())
+            .field("known_identity_count", &self.known_identities.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct TrafficRecordPlan<'a> {
     upload: u64,
     download: u64,
@@ -220,19 +258,19 @@ fn plan_traffic_record<'a>(
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct InboundStats {
     totals: TransferTotals,
     per_user: HashMap<String, TransferTotals>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct IdentityProtocolStats {
     totals: TransferTotals,
     per_identity: HashMap<String, TransferTotals>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct StatsInner {
     total: TransferTotals,
     per_protocol: HashMap<&'static str, TransferTotals>,
@@ -493,7 +531,6 @@ fn merge_stats_into_snapshot(snapshot: &mut TrafficSnapshot, stats: &StatsInner)
         .extend(stats.known_identities.iter().cloned());
 }
 
-#[derive(Debug)]
 struct TrafficRecorder {
     shards: [RwLock<StatsInner>; TRAFFIC_SHARD_COUNT],
     fast_shards: [FastTrafficShard; TRAFFIC_SHARD_COUNT],
@@ -742,7 +779,7 @@ pub fn outbound_traffic(tag: &str) -> Option<(u64, u64)> {
     TrafficRecorder::global().outbound_traffic(tag)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ActiveConnectionSnapshot {
     pub inbound_tag: Option<String>,
     pub identity: Option<String>,
@@ -750,7 +787,19 @@ pub struct ActiveConnectionSnapshot {
     pub started_at: SystemTime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for ActiveConnectionSnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ActiveConnectionSnapshot")
+            .field("inbound_tag", &self.inbound_tag)
+            .field("identity", &self.identity.as_ref().map(|_| "[redacted]"))
+            .field("client_ip", &self.client_ip)
+            .field("started_at", &self.started_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct ActiveConnection {
     inbound_tag: Option<String>,
     identity: Option<String>,
@@ -785,7 +834,7 @@ impl From<ActiveConnection> for ActiveConnectionSnapshot {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct ActiveConnections {
     next_id: AtomicU64,
     inner: RwLock<HashMap<u64, ActiveConnection>>,
