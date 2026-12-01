@@ -1,6 +1,6 @@
 # Chimera Server 架构设计与演进规范
 
-- 文档版本：1.6
+- 文档版本：1.7
 - 更新日期：2026-12-01
 - 定位：后续架构设计与渐进迁移的首要参考；不是已实现功能清单。
 - 实施状态：目标设计已形成，本文不表示代码迁移已经完成。
@@ -253,12 +253,13 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-第一阶段保留现有四个 workspace crate：主应用、核心库、CLI 工具、专用 TCP REALITY 服务。先在核心库内部建立边界，稳定后再依据独立依赖、复用或编译需求决定是否拆 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 的第一项 crate 提取新增了独立 `chimera_address` 值类型包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
 | `lib.rs` 公共入口与装配/启动 | `server` |
 | `server/plan.rs` 的完整服务启动计划编译 | `server` |
+| `address/` 的地址值类型 | `chimera_address` |
 | config 与各入口重复转换 | config 的适配、编译、计划 |
 | beginning 的 listener 创建 | inbound / transport |
 | beginning 的 sniffing、分发、转发 | session |
@@ -274,6 +275,8 @@ stateDiagram-v2
 迁移状态（2026-09-13）：`session` 目录已开始承接会话域职责。第一步将 `beginning::stream_session` 中的 sniffing 解析、目标覆盖与 route-plan 纯逻辑，以及前缀读取/回放 helper 收敛到 `session::sniff`；随后将 setup outcome 规范化、routing identity 投影与核心 `process_stream_with_context` 分发收敛到 `session::dispatcher`。普通 TCP、gRPC transport 与 XHTTP 现已直接调用 `session::dispatcher`；handler setup 与 routed outbound connector 的薄 adapter 也已收进 dispatcher，原 `beginning::stream_session` 过渡模块已删除。TCP/UDP relay helper 仍暂由 `beginning` 窄接口提供，因此 `beginning` 尚未完成迁移，listener、connection/session task owner、响应时机与 relay 行为均未改变。
 
 迁移状态（2026-12-01）：完整 `ValidatedServerPlan` 编译及其 inbound/outbound、DNS、API 和服务检查辅助逻辑已从 `lib.rs` 提取到 `chimera_server_lib/src/server/plan.rs`。`lib.rs` 保留公开配置、检查、准备与启动入口，并继续把计划交给原有运行时装配；计划编译不绑定 listener、不启动后台任务。此次只调整模块归属，不改变配置默认值、验证顺序、启动顺序或协议行为。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_server_lib --all-features`、`cargo clippy -p chimera_server_lib --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 均通过；两个减配构建在未修改的 `metrics.rs` 报 `unused_mut` 警告。测试未运行。
+
+crate 提取状态（2026-12-01）：`chimera_address` 独立拥有 `Address`、`NetLocation` 和 `BindLocation`，唯一直接依赖为 `serde`。`chimera_server_lib::address` 暂留为内部 facade，现有引用路径无需批量改动。它是底层值域 crate，不包含 server 生命周期或协议行为。当前不直接拆 `config`：其 builder/type 仍依赖核心库的 `routing_state::SniffExclusionMatcher`、`handler::shadowsocks::validate_user`、`reality::CipherSuite` 和 `log::LogConfig`；先收窄这些真实依赖，再决定是否形成独立配置 crate。验证：`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 均通过；`cargo tree -p chimera_address --depth 1` 确认唯一直接依赖为 `serde`。两个减配构建都在未修改的 `metrics.rs` 报 `unused_mut` 警告。测试未运行；Clippy 编译了测试目标但没有执行测试。
 
 ### 11.1 功能隔离：模块、Cargo feature 与运行时配置
 
