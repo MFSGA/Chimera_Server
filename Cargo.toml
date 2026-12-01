@@ -15,6 +15,7 @@ members = [
     "chimera_reverse_mux_wire",
     "chimera_proxy_protocol",
     "chimera_vless_wire",
+    "chimera_grpc_wire",
     "chimera_server_proto",
     "chimera_server_app",
     "chimera_server_lib",
@@ -52,6 +53,7 @@ chimera_xudp_wire = { path = "chimera_xudp_wire", version = "*" }
 chimera_reverse_mux_wire = { path = "chimera_reverse_mux_wire", version = "*" }
 chimera_proxy_protocol = { path = "chimera_proxy_protocol", version = "*", default-features = false }
 chimera_vless_wire = { path = "chimera_vless_wire", version = "*" }
+chimera_grpc_wire = { path = "chimera_grpc_wire", version = "*" }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 

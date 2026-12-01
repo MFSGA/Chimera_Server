@@ -203,6 +203,7 @@ chimera_server_lib/src/
 | VLESS Reverse Mux metadata 与 frame I/O | `chimera_reverse_mux_wire` | wire codec 与异步帧边界；session ID tracker 和 worker owner 留在 server |
 | PROXY protocol v1/v2 parser 与 header encoding | `chimera_proxy_protocol` | codec 可独立复用；accept policy、timeout 和 peer override 留在 transport adapter |
 | VLESS 请求头、地址与 addon 解析 | `chimera_vless_wire` | 只负责 wire 解析；认证、fallback、flow 授权和 session 留在 server |
+| gRPC transport Hunk/MultiHunk 帧 | `chimera_grpc_wire` | 入站与出站共享编解码；连接、状态码映射和任务归各自 owner |
 | xudp message stream 与 registry | protocol/xudp 与 session | server 消息/策略类型与跨连接生命周期归属 |
 | gRPC 服务文件 | control/grpc | 编解码保留，业务事务移交已有 manager |
 | user_domain | policy | 访问规则而非通用用户存储 |

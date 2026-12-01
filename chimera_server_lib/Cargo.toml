@@ -18,6 +18,7 @@ chimera_xudp_wire = { workspace = true, optional = true }
 chimera_reverse_mux_wire = { workspace = true, optional = true }
 chimera_proxy_protocol = { workspace = true }
 chimera_vless_wire = { workspace = true, optional = true }
+chimera_grpc_wire = { workspace = true, optional = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -108,7 +109,7 @@ hysteria = ["uuid", "lru", "flate2", "blake2"]
 http = []
 mixed = ["http"]
 httpupgrade = ["chimera_proxy_protocol/inbound"]
-grpc_transport = []
+grpc_transport = ["dep:chimera_grpc_wire"]
 trojan = []
 ws = ["chimera_proxy_protocol/inbound"]
 tls = ["x509-parser", "chimera_stream/tls"]

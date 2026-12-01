@@ -486,6 +486,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_grpc_wire"
+version = "26.10.26"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "chimera_mkcp"
 version = "26.10.26"
 dependencies = [
@@ -582,6 +589,7 @@ dependencies = [
  "chacha20poly1305",
  "chimera_address",
  "chimera_geodata",
+ "chimera_grpc_wire",
  "chimera_mkcp",
  "chimera_proxy_protocol",
  "chimera_reality",

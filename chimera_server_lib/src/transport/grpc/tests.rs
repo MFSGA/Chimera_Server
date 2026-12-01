@@ -5,6 +5,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use chimera_grpc_wire::decode_grpc_message_payloads;
 use http_body_util::{Empty, Full};
 use hyper::{
     HeaderMap, Request, Response, client::conn::http2 as client_http2,
@@ -18,9 +19,7 @@ use tokio::{
 
 use super::{
     GrpcKeepalive, GrpcPeerContext, GrpcSetupTimeoutIo, GrpcStreamTaskGuard,
-    PROTOBUF_MAX_FIELD_NUMBER, decode_grpc_message, decode_grpc_message_view,
-    encode_grpc_message, encode_varint, grpc_content_type,
-    grpc_content_type_is_valid, grpc_deadline_exceeded_response,
+    grpc_content_type, grpc_content_type_is_valid, grpc_deadline_exceeded_response,
     grpc_duplicate_host_error, grpc_duplicate_host_response, grpc_encode_message,
     grpc_http2_builder, grpc_invalid_base64_offset,
     grpc_invalid_content_type_response, grpc_logical_addrs, grpc_logical_peer_addr,
@@ -30,6 +29,20 @@ use super::{
     grpc_unimplemented_path_response, grpc_unsupported_encoding,
     grpc_upload_status_from_error,
 };
+
+fn decode_grpc_message(
+    buffer: &mut BytesMut,
+    multi_mode: bool,
+) -> std::io::Result<Option<Vec<Vec<u8>>>> {
+    decode_grpc_message_payloads(buffer, multi_mode).map(|message| {
+        message.map(|payloads| {
+            payloads
+                .into_iter()
+                .map(|payload| payload.to_vec())
+                .collect()
+        })
+    })
+}
 
 #[tokio::test]
 async fn grpc_setup_timeout_expires_before_http2_handshake() {
@@ -439,9 +452,15 @@ fn grpc_message_encoding_matches_grpc_go() {
 
 #[test]
 fn grpc_rejects_out_of_range_protobuf_field_numbers_like_xray_v26_2_6() {
+    const PROTOBUF_MAX_FIELD_NUMBER: usize = (1 << 29) - 1;
     let encode_key = |field_number: usize| {
         let mut key = Vec::new();
-        encode_varint(field_number << 3, &mut key);
+        let mut value = field_number << 3;
+        while value >= 0x80 {
+            key.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        key.push(value as u8);
         key
     };
 
@@ -908,129 +927,4 @@ fn grpc_logical_addrs_preserve_accepted_local_addr() {
 
     assert_eq!(logical_peer_addr, "203.0.113.9:0".parse().unwrap());
     assert_eq!(logical_local_addr, local_addr);
-}
-
-#[test]
-fn hunk_round_trip_handles_large_payload() {
-    let payload = (0..70_000).map(|value| value as u8).collect::<Vec<_>>();
-    let encoded = encode_grpc_message(&payload, false);
-    let mut buffer = BytesMut::from(encoded.as_ref());
-    let decoded = decode_grpc_message(&mut buffer, false)
-        .expect("decode Hunk")
-        .expect("complete Hunk");
-    assert_eq!(decoded, vec![payload]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn grpc_message_view_reuses_frame_backing_memory() {
-    let protobuf = [0x0a, 0x05, b'h', b'e', b'l', b'l', b'o'];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let message_ptr = buffer[5..].as_ptr();
-
-    let decoded = decode_grpc_message_view(&mut buffer, false)
-        .expect("decode Hunk view")
-        .expect("complete Hunk view");
-
-    assert_eq!(decoded.data.as_ptr(), message_ptr);
-    assert_eq!(decoded.payloads, vec![2..7]);
-    assert_eq!(&decoded.data[decoded.payloads[0].clone()], b"hello");
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn multi_hunk_decodes_repeated_data_fields_in_order() {
-    let protobuf = [
-        0x0a, 0x05, b'h', b'e', b'l', b'l', b'o', 0x0a, 0x05, b'w', b'o', b'r',
-        b'l', b'd',
-    ];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let decoded = decode_grpc_message(&mut buffer, true)
-        .expect("decode MultiHunk")
-        .expect("complete MultiHunk");
-    assert_eq!(decoded, vec![b"hello".to_vec(), b"world".to_vec()]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn hunk_decoder_matches_protobuf_unknown_and_duplicate_field_semantics() {
-    let protobuf = [
-        0x10, 0x01, // unknown varint field 2
-        0x0a, 0x05, b'f', b'i', b'r', b's', b't', 0x1a, 0x03, b'x', b'y',
-        b'z', // unknown bytes field 3
-        0x0a, 0x04, b'l', b'a', b's', b't',
-    ];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let decoded = decode_grpc_message(&mut buffer, false)
-        .expect("decode Hunk with protobuf-compatible unknown fields")
-        .expect("complete Hunk");
-    assert_eq!(decoded, vec![b"last".to_vec()]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn hunk_skips_unknown_group_fields_like_xray_v26_2_6() {
-    let protobuf = [
-        0x13, // unknown field 2, start group
-        0x18, 0x01, // nested unknown varint field 3
-        0x14, // field 2, end group
-        0x0a, 0x02, b'o', b'k',
-    ];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let decoded = decode_grpc_message(&mut buffer, false)
-        .expect("unknown protobuf group is skipped by generated decoder")
-        .expect("complete Hunk");
-    assert_eq!(decoded, vec![b"ok".to_vec()]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn hunk_ignores_known_data_field_with_wrong_wire_type_like_xray_v26_2_6() {
-    let protobuf = [0x08_u8, 0x01];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let decoded = decode_grpc_message(&mut buffer, false)
-        .expect("wrong-wire data field is skipped by generated protobuf decoder")
-        .expect("complete Hunk");
-    assert_eq!(decoded, vec![Vec::<u8>::new()]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn multi_hunk_ignores_unknown_fields_and_keeps_all_data_fields() {
-    let protobuf = [
-        0x0a, 0x03, b'o', b'n', b'e', 0x2d, 0x01, 0x02, 0x03,
-        0x04, // unknown fixed32 field 5
-        0x0a, 0x03, b't', b'w', b'o',
-    ];
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(protobuf.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protobuf);
-    let mut buffer = BytesMut::from(frame.as_slice());
-    let decoded = decode_grpc_message(&mut buffer, true)
-        .expect("decode MultiHunk with protobuf-compatible unknown fields")
-        .expect("complete MultiHunk");
-    assert_eq!(decoded, vec![b"one".to_vec(), b"two".to_vec()]);
-    assert!(buffer.is_empty());
-}
-
-#[test]
-fn hunk_decoder_waits_for_complete_frame() {
-    let encoded = encode_grpc_message(b"hello", false);
-    let mut buffer = BytesMut::from(&encoded[..4]);
-    assert!(decode_grpc_message(&mut buffer, false).unwrap().is_none());
 }

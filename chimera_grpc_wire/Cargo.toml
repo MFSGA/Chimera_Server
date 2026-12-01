@@ -1,0 +1,8 @@
+[package]
+name = "chimera_grpc_wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
