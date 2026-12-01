@@ -171,6 +171,8 @@ Paths below are relative to the repository root.
 | Path | Responsibility |
 | --- | --- |
 | `chimera_server_app/src/main.rs` | Main CLI, config source selection, validation and startup |
+| `chimera_stream/src/`, `chimera_server_lib/src/async_stream.rs` | Shared asynchronous byte-stream contract and server message-stream contracts |
+| `chimera_server_lib/src/util/prefixed_stream.rs` | Compatibility facade for the shared prefix-replay stream adapter |
 | `chimera_server_lib/src/lib.rs` | Library entry points, runtime preparation and server lifecycle |
 | `chimera_server_lib/src/config_loader.rs` | Local and external configuration loading |
 | `chimera_server_lib/src/config/def.rs` | Literal configuration structures |
