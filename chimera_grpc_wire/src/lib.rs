@@ -1,12 +1,18 @@
+//! Framing for Xray gRPC transport Hunk and MultiHunk messages.
+//!
+//! HTTP/2 connection management, gRPC status mapping, and stream ownership
+//! remain with the caller.
+
 use std::{io, ops::Range};
 
 use bytes::{Buf, Bytes, BytesMut};
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const PROTOBUF_MAX_FIELD_NUMBER: usize = (1 << 29) - 1;
+const PROTOBUF_MAX_FIELD_NUMBER: usize = (1 << 29) - 1;
 
+/// The declared gRPC message is larger than the supported limit.
 #[derive(Debug)]
-pub(super) struct GrpcMessageTooLarge {
+pub struct GrpcMessageTooLarge {
     received: usize,
 }
 
@@ -22,8 +28,9 @@ impl std::fmt::Display for GrpcMessageTooLarge {
 
 impl std::error::Error for GrpcMessageTooLarge {}
 
+/// The message sets a compression flag that this transport cannot decode.
 #[derive(Debug)]
-pub(super) struct GrpcCompressedMessage;
+pub struct GrpcCompressedMessage;
 
 impl std::fmt::Display for GrpcCompressedMessage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,8 +41,9 @@ impl std::fmt::Display for GrpcCompressedMessage {
 
 impl std::error::Error for GrpcCompressedMessage {}
 
+/// The gRPC message uses an unsupported payload-format byte.
 #[derive(Debug)]
-pub(super) struct GrpcUnexpectedPayloadFormat(pub(super) u8);
+pub struct GrpcUnexpectedPayloadFormat(u8);
 
 impl std::fmt::Display for GrpcUnexpectedPayloadFormat {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,8 +57,9 @@ impl std::fmt::Display for GrpcUnexpectedPayloadFormat {
 
 impl std::error::Error for GrpcUnexpectedPayloadFormat {}
 
+/// The Hunk protobuf message contains an invalid wire format.
 #[derive(Debug)]
-pub(super) struct GrpcInvalidProtobuf;
+pub struct GrpcInvalidProtobuf;
 
 impl std::fmt::Display for GrpcInvalidProtobuf {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,12 +71,16 @@ impl std::fmt::Display for GrpcInvalidProtobuf {
 
 impl std::error::Error for GrpcInvalidProtobuf {}
 
-pub(crate) struct DecodedGrpcMessage {
-    pub(crate) data: Bytes,
-    pub(crate) payloads: Vec<Range<usize>>,
+/// Decoded message bytes and payload ranges sharing their backing storage.
+pub struct DecodedGrpcMessage {
+    /// Complete protobuf message bytes, excluding the gRPC frame header.
+    pub data: Bytes,
+    /// Byte ranges of decoded Hunk payloads within `data`.
+    pub payloads: Vec<Range<usize>>,
 }
 
-pub(crate) fn decode_grpc_message_view(
+/// Decodes one complete frame into a shared byte view, leaving partial frames buffered.
+pub fn decode_grpc_message_view(
     buffer: &mut BytesMut,
     multi_mode: bool,
 ) -> io::Result<Option<DecodedGrpcMessage>> {
@@ -113,7 +126,8 @@ pub(crate) fn decode_grpc_message_view(
     }))
 }
 
-pub(crate) fn decode_grpc_message_payloads(
+/// Decodes one complete frame into payload slices sharing the frame storage.
+pub fn decode_grpc_message_payloads(
     buffer: &mut BytesMut,
     multi_mode: bool,
 ) -> io::Result<Option<Vec<Bytes>>> {
@@ -129,7 +143,7 @@ pub(crate) fn decode_grpc_message_payloads(
 }
 
 #[cfg(test)]
-pub(crate) fn decode_grpc_message(
+fn decode_grpc_message(
     buffer: &mut BytesMut,
     multi_mode: bool,
 ) -> io::Result<Option<Vec<Vec<u8>>>> {
@@ -293,7 +307,8 @@ fn skip_protobuf_field(
     Ok(offset)
 }
 
-pub(crate) fn encode_grpc_message(data: &[u8], _multi_mode: bool) -> Bytes {
+/// Encodes a payload as a gRPC Hunk or single-field MultiHunk frame.
+pub fn encode_grpc_message(data: &[u8], _multi_mode: bool) -> Bytes {
     // Hunk and MultiHunk both encode their data using protobuf field 1. A single
     // field is a valid repeated-field encoding, so replies can use the same wire form.
     let mut frame = Vec::with_capacity(data.len() + 11);
@@ -326,7 +341,7 @@ fn decode_varint(data: &[u8]) -> io::Result<(usize, usize)> {
     ))
 }
 
-pub(crate) fn encode_varint(mut value: usize, output: &mut Vec<u8>) {
+fn encode_varint(mut value: usize, output: &mut Vec<u8>) {
     loop {
         let mut byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -339,3 +354,6 @@ pub(crate) fn encode_varint(mut value: usize, output: &mut Vec<u8>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

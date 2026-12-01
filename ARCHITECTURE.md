@@ -253,7 +253,7 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十四项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包、`chimera_proxy_protocol` PROXY v1/v2 codec 包和 `chimera_vless_wire` 请求头解析包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十五项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包、`chimera_proxy_protocol` PROXY v1/v2 codec 包、`chimera_vless_wire` 请求头解析包和 `chimera_grpc_wire` gRPC transport 帧编解码包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
@@ -267,6 +267,7 @@ stateDiagram-v2
 | `handler/vless_reverse/mux_frame.rs` 与 `mux_io.rs` 的 Mux metadata/frame I/O | `chimera_reverse_mux_wire` |
 | PROXY protocol v1/v2 ingress parser 与 outbound header codec | `chimera_proxy_protocol` |
 | VLESS 请求头、地址与 addon 解析 | `chimera_vless_wire` |
+| gRPC transport 的 Hunk/MultiHunk 消息帧 | `chimera_grpc_wire` |
 | `user_domain.rs` 的 user-domain policy 校验、存储与决策 | `chimera_user_domain` |
 | `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
 | `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
@@ -351,6 +352,19 @@ Linux 本地验证：
 - `cargo check -p chimera_server_lib --no-default-features --features ws`、`vmess`、`tuic` 均通过；这些单 feature 构建仍有未修改代码的 unused/dead-code 等警告。首次 TUIC-only 检查发现并修复了原有条件编译问题，详见 [LESSON-20261201-001](LESSONS.md#lesson-20261201-001-tuic-单-feature-构建的出站函数条件不一致)。
 - `cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过；`cargo tree -p chimera_vless_wire --edges normal --depth 1` 和 `cargo tree -p chimera_server_lib -e features -i chimera_vless_wire --no-default-features --features vless` 确认依赖方向。
 - 实际客户端为本地 Xray 26.9.9，参考源码为 `ref/xray-core` 提交 `701af60772cda123492f86e383e1fdba066614a9`。`cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_vless_tcp -- --ignored --exact` 和 `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision -- --ignored --exact` 各通过 1 个用例；后者运行后检查 server 日志，确认其中包含安全的 `invalid VLESS user id` 诊断。`cargo test -p chimera_server_app --test xray_client_proxy_e2e unauthenticated_plain_tcp_reaches_vless_fallback -- --ignored --exact` 也通过，覆盖 fallback 及 PROXY v1/v2。上述有限用例不扩大已有兼容声明，其他传输组合和平台未做新的真实客户端验证。
+
+提交 `2def2c1e7676d1769ec1b44ccfd7423fec7c5d01` 的 [CI run 46743111648](https://github.com/MFSGA/Chimera_Server/actions/runs/46743111648) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。GitHub push 曾绕过当时预期的 `Required checks` 状态。
+
+本轮 `chimera_grpc_wire` 提取：将 Xray gRPC transport 的 Hunk/MultiHunk 帧编解码及 8 个纯 wire 用例从入站请求模块迁到独立 crate。原位置由入站请求处理器拥有，而现有出站 gRPC 也经由它复用 codec；独立 crate 让两侧直接依赖同一个仅使用 `bytes` 的底层实现，并由 `grpc_transport` feature 启用。保留在核心库内的模块也能消除对请求处理器路径的依赖，但无法单独构建和测试该共享 codec；本轮选择独立 crate。HTTP/2 连接、stream/task 所有权和将具体解码错误映射为 gRPC status 的逻辑仍由对应 transport owner 管理；错误类型、消息大小限制、部分帧缓冲与字节格式未变。管理 API 的 `api` feature 不依赖该 transport crate。
+
+Linux 本地验证：
+
+- 提取前 `cargo test -p chimera_server_lib --lib transport::grpc::tests::` 的 39 个用例通过；提取后 `cargo test -p chimera_grpc_wire` 的 8 个用例和同一 server 测试命令的 31 个用例均通过。后者继续覆盖压缩标记、无效 protobuf、超长消息、截断及状态映射。
+- `cargo test -p chimera_server_lib --lib outbound::tests::routed_tcp_connection_uses_trojan_grpc` 的 5 个用例及 `cargo test -p chimera_server_lib --lib outbound::tests::grpc_outbound_` 的 2 个用例通过，覆盖普通、MultiHunk、TLS、REALITY、半关闭和 trailer 错误。`cargo test -p chimera_server_lib --lib` 的 1375 个用例通过，4 个 ignored。
+- `cargo check -p chimera_grpc_wire --all-targets`、`RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_grpc_wire --no-deps`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- `cargo check -p chimera_server_lib --no-default-features --features grpc_transport`、`cargo check -p chimera_server_lib --no-default-features --features grpc_transport,vless,tls` 和 `cargo check -p chimera_server_app --no-default-features --features minimal-vless` 通过。前者有 32 条 warning，warning 标题与提取前一致；后两条只报告未修改的 `metrics.rs` `unused_mut`。
+- `cargo tree -p chimera_grpc_wire --edges normal --depth 1` 确认直接生产依赖只有 `bytes`；`cargo tree -p chimera_server_lib -e features -i chimera_grpc_wire --no-default-features --features grpc_transport` 确认 feature 归属。分别以 `--features api`、`--features vless` 查看 server 普通依赖树时均不包含该 crate。
+- `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_grpc -- --ignored --exact` 在本地 Xray 26.9.9 下通过 1 个 VLESS gRPC h2c 客户端用例；参考源码 `ref/xray-core` 为 `701af60772cda123492f86e383e1fdba066614a9`。该用例不覆盖真实 Xray 服务端方向或其他传输组合，不扩大已有兼容声明。
 
 该切片推送后的 CI 待确认。
 

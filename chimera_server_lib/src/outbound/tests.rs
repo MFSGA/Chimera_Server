@@ -42,8 +42,6 @@ use super::routing::{
 use super::*;
 #[cfg(feature = "ws")]
 use crate::handler::ws::WebsocketStream;
-#[cfg(feature = "grpc_transport")]
-use crate::transport::grpc::{decode_grpc_message_payloads, encode_grpc_message};
 #[cfg(feature = "ws")]
 use crate::util::prefixed_stream::PrefixedStream;
 use crate::{
@@ -55,6 +53,8 @@ use crate::{
     routing_state::{RoutingInput, RoutingState},
     runtime::{OutboundSummary, RuntimeState},
 };
+#[cfg(feature = "grpc_transport")]
+use chimera_grpc_wire::{decode_grpc_message_payloads, encode_grpc_message};
 
 fn outbound(tag: &str, protocol: &str) -> OutboundSummary {
     OutboundSummary {

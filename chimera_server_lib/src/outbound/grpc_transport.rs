@@ -9,6 +9,8 @@ use std::{
 #[cfg(feature = "grpc_transport")]
 use bytes::BytesMut;
 #[cfg(feature = "grpc_transport")]
+use chimera_grpc_wire::{decode_grpc_message_payloads, encode_grpc_message};
+#[cfg(feature = "grpc_transport")]
 use futures::StreamExt as _;
 #[cfg(feature = "grpc_transport")]
 use http_body_util::{BodyExt as _, StreamBody};
@@ -32,9 +34,7 @@ use super::OutboundGrpcClientSettings;
 use crate::{
     address::{Address, NetLocation},
     async_stream::{AsyncPing, AsyncStream},
-    transport::grpc::{
-        decode_grpc_message_payloads, encode_grpc_message, grpc_service_paths,
-    },
+    transport::grpc::grpc_service_paths,
 };
 
 #[cfg(feature = "grpc_transport")]
