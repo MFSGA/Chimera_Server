@@ -8,6 +8,7 @@ license.workspace = true
 chimera_address = { workspace = true }
 chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }
+chimera_traffic = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, optional = true }
@@ -119,7 +120,7 @@ tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:rtnetlink"]
 tun-gateway = ["tun-runtime"]
 xray-tun = ["tun-runtime"]
 tuic = ["dashmap", "lru", "uuid"]
-traffic = []
+traffic = ["chimera_traffic/traffic"]
 api = ["tonic", "tonic-prost", "prost-types", "tokio-stream"]
 
 full = [

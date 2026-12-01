@@ -5,6 +5,7 @@ members = [
     "chimera_address",
     "chimera_stream",
     "chimera_user_domain",
+    "chimera_traffic",
     "chimera_server_app",
     "chimera_server_lib",
     "chimera_cli",
@@ -31,6 +32,7 @@ strip = true
 chimera_address = { path = "chimera_address", version = "*" }
 chimera_stream = { path = "chimera_stream", version = "*" }
 chimera_user_domain = { path = "chimera_user_domain", version = "*" }
+chimera_traffic = { path = "chimera_traffic", version = "*", default-features = false }
 structopt = "0.3"
 
 tokio = { version = "1", features = ["full"] }
