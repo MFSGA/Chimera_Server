@@ -8,6 +8,7 @@ members = [
     "chimera_traffic",
     "chimera_resolver",
     "chimera_reality",
+    "chimera_server_proto",
     "chimera_server_app",
     "chimera_server_lib",
     "chimera_cli",
@@ -37,6 +38,7 @@ chimera_user_domain = { path = "chimera_user_domain", version = "*" }
 chimera_traffic = { path = "chimera_traffic", version = "*", default-features = false }
 chimera_resolver = { path = "chimera_resolver", version = "*" }
 chimera_reality = { path = "chimera_reality", version = "*", default-features = false }
+chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 
 tokio = { version = "1", features = ["full"] }
@@ -53,7 +55,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 anyhow = "1.0"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-prost = "0.14"
-tonic-build = "0.14"
 tonic-prost-build = "0.14"
 prost = "0.14"
 prost-types = "0.14"

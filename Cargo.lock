@@ -548,6 +548,7 @@ dependencies = [
  "chimera_address",
  "chimera_reality",
  "chimera_resolver",
+ "chimera_server_proto",
  "chimera_stream",
  "chimera_traffic",
  "chimera_user_domain",
@@ -571,7 +572,6 @@ dependencies = [
  "memchr",
  "mime_guess",
  "prost",
- "prost-types",
  "protoc-bin-vendored",
  "quinn",
  "quinn-proto",
@@ -599,8 +599,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
- "tonic-build",
- "tonic-prost",
  "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
@@ -608,6 +606,18 @@ dependencies = [
  "uuid",
  "watfaq-netstack",
  "x509-parser",
+]
+
+[[package]]
+name = "chimera_server_proto"
+version = "26.10.26"
+dependencies = [
+ "prost",
+ "prost-types",
+ "protoc-bin-vendored",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]

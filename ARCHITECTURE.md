@@ -1,6 +1,6 @@
 # Chimera Server 架构设计与演进规范
 
-- 文档版本：1.12
+- 文档版本：1.13
 - 更新日期：2026-12-02
 - 定位：后续架构设计与渐进迁移的首要参考；不是已实现功能清单。
 - 实施状态：目标设计已形成，本文不表示代码迁移已经完成。
@@ -253,7 +253,7 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的六项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包和 `chimera_reality` REALITY 握手/会话安全包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的七项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包和 `chimera_server_proto` 管理 protobuf 契约包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
@@ -265,6 +265,7 @@ stateDiagram-v2
 | `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
 | `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
 | `reality/` 的 REALITY 握手、TLS 1.3 记录与连接会话安全实现 | `chimera_reality` |
+| `grpc/proto.rs` 与 protobuf 源码/生成配置 | `chimera_server_proto` |
 | config 与各入口重复转换 | config 的适配、编译、计划 |
 | beginning 的 listener 创建 | inbound / transport |
 | beginning 的 sniffing、分发、转发 | session |
@@ -290,6 +291,10 @@ crate 提取状态（2026-12-01）：`chimera_address` 独立拥有 `Address`、
 `chimera_resolver` 独立拥有 `Resolver` 契约、系统与自定义 nameserver 解析、hosts 规则、结果排序、超时及缓存。它直接依赖 `chimera_address`、`futures`、`idna`、`regex`、最小 Tokio 网络/I/O/runtime 能力和 `tracing`，不依赖 server crate。`chimera_server_lib::resolver` 保留旧路径 facade，只重导出 plan、runtime 与数据面调用方实际使用的 `Resolver`、`NativeResolver`、`NativeResolverOptions`、`HostRuleValue`、`resolve_single_address`，以及 `CompiledDnsServer`、`DnsQueryStrategy` 和 `DnsServerTransport`；内部 resolver 包装器不作为 crate 根级 API 扩大公开面。DNS 原始配置解析、Xray 默认值与字段验证仍由核心配置层负责；server plan 仍组装 runtime resolver。提取没有改变 DNS 接受范围、查询顺序、fallback、缓存、超时或 wire 行为，且原 resolver 单元测试随实现移动到新 crate；编译后 DNS 值集中在 `chimera_resolver/src/compiled_dns.rs`，不与原始 Xray 配置 schema 混淆。
 
 `chimera_reality` 独立拥有 REALITY 客户端/服务端握手、TLS 1.3 记录与密钥处理、认证/证书校验、I/O 状态和连接流适配；它仅依赖 `chimera_address`、`chimera_stream` 及密码学、编码、解析和 Tokio I/O 基础库，不依赖 server crate。新 crate 的 `reality` feature 收拢这些可选依赖；`chimera_server_lib` 的同名 feature 显式转发到它，默认能力和精简构建选择不变。核心库 `reality` 路径保留 facade，以保护已有仓内 API；`MihomoRealityOpts` 与其 `crate::Error` 配置映射仍留在 server adapter。此切分只迁移模块归属并改写底层类型导入，不改变握手、密钥派生、认证、证书验证、fallback 或 wire 行为。原 REALITY 单元测试随实现移动到新 crate，Mihomo 配置适配测试仍由 server 所有。
+
+`chimera_server_proto` 独立拥有 Xray 与 Chimera 管理接口的 `.proto` 源文件（数据面使用的 `common/geodata/geodat.proto` 除外）、vendored `protoc` 生成配置和生成后的 wire 类型。生成配置保持原管理接口 proto 输入列表及 `build_client(false)` 行为；只移动管理 schema/codegen owner，不改任何 `.proto` 内容、字段编号、服务定义或 gRPC handler。`chimera_server_lib` 的 `api` feature 显式拉入该 crate，`grpc::proto` 保留 `xray` 和 `chimera` 的原导出路径；不启用 `api` 的库构建不再运行这些管理 protobuf 的 codegen。`common/geodata/geodat.proto` 与 `chimera_server_lib/build.rs` 保留在 server 侧，因为 `geodata.rs` 及 routing/outbound 会直接消费其生成类型。管理 API 的动态服务和运行状态仍归 server/control 层。
+
+本轮 `chimera_server_proto` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_server_proto --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless`、`cargo tree -p chimera_server_proto --depth 1` 和 full/API feature 的反向依赖树检查均通过。精简 VLESS 编译报告了未修改 `metrics.rs`、`beginning/udp.rs`、`session/udp/mod.rs` 与 `session/tcp_relay.rs` 中的 unused/dead-code 警告。另检查 `cargo check -p chimera_server_lib --tests --no-default-features --features vless,api` 未通过：未修改的 gRPC adapter/config 文件引用了当前未启用 VMess/WireGuard feature 的符号；本轮未在基线提交复现此组合，故不将其归因于本次提取。全 feature workspace 检查与 Clippy 均覆盖管理 API。测试没有在本地执行，推送后的 CI 将运行 workspace 测试。首次 workspace 检查在迁移过程中发现 server 同时生成 data-plane geodata 类型，已将该生成职责留在 server 并单独复验通过。`AGENTS.md` 的 Code Map 仅同步更新 package 路径与 workspace 成员清单，未改工作流或治理规则。
 
 本轮 `chimera_reality` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reality --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless,reality`、三个 minimal VLESS/VLESS-TLS/VLESS-REALITY app 检查及 crate dependency tree 检查均通过。最小 feature 构建及 server 测试目标编译出现的 unused/dead-code 警告来自未修改的 server 文件。测试没有在本地执行；CI 将负责运行测试目标。此结构抽离了具有自身安全/会话职责、显式 feature 边界且只依赖底层共享 crate 的实现；不继续拆 config、handler 或 session 的剩余代码，直到 server 内部跨边界依赖收窄到足以形成稳定的独立 API。
 
