@@ -12,14 +12,13 @@ use tokio::{
 };
 use tokio_util::sync::PollSender;
 
-use crate::{
-    async_stream::{AsyncPing, AsyncStream},
-    config::MkcpTransportConfig,
-};
+use chimera_stream::{AsyncPing, AsyncStream};
+
+use crate::MkcpTransportConfig;
 
 use super::{
     MkcpSegment,
-    connection::{MkcpConnectionPhase, MkcpConnectionState, MkcpInputOutcome},
+    connection::{MkcpConnectionPhase, MkcpConnectionState},
 };
 
 const DATA_SEGMENT_OVERHEAD: u32 = 18;
@@ -27,19 +26,22 @@ const STREAM_CHANNEL_CAPACITY: usize = 32;
 const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const TERMINATING_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct MkcpConnectionWake {
     notify: Arc<Notify>,
 }
 
+#[cfg(test)]
 impl MkcpConnectionWake {
     pub(crate) async fn notified(&self) {
         self.notify.notified().await;
     }
 }
 
+/// Async byte-stream endpoint for one reliable mKCP conversation.
 #[derive(Debug)]
-pub(crate) struct MkcpByteStream {
+pub struct MkcpByteStream {
     read_receiver: mpsc::Receiver<Vec<u8>>,
     write_sender: PollSender<Vec<u8>>,
     wake: Arc<Notify>,
@@ -160,25 +162,41 @@ impl AsyncWrite for MkcpByteStream {
     }
 }
 
+/// Drives one mKCP conversation independently of its UDP socket and session owner.
+///
+/// The owner supplies inbound segments through [`Self::ingest`], calls
+/// [`Self::update`] when due, and sends the returned segments. With
+/// [`Self::new_with_wake`], the owner can also drive an update when the shared
+/// wake fires. [`Self::new`] keeps its wake internal, so the owner must arrange
+/// updates from its own stream/event-loop integration and the delay from
+/// [`Self::next_update_delay`].
 #[derive(Debug)]
-pub(crate) struct MkcpConnectionRuntime {
+pub struct MkcpConnectionRuntime {
     state: MkcpConnectionState,
     stream_read_sender: Option<mpsc::Sender<Vec<u8>>>,
     stream_write_receiver: mpsc::Receiver<Vec<u8>>,
+    #[cfg(test)]
     wake: Arc<Notify>,
     tti: Duration,
     stream_write_closed: bool,
 }
 
 impl MkcpConnectionRuntime {
-    pub(crate) fn new(
+    /// Create a runtime and byte stream with an internal wake notification.
+    pub fn new(
         conversation: u16,
         config: MkcpTransportConfig,
     ) -> (Self, MkcpByteStream) {
         Self::new_with_wake(conversation, config, Arc::new(Notify::new()))
     }
 
-    pub(crate) fn new_with_wake(
+    /// Create a runtime that also notifies `wake` when the byte stream needs
+    /// its owner to drive the connection.
+    ///
+    /// The shared notification is signalled after stream writes, shutdown,
+    /// and drop; it does not replace timer scheduling through
+    /// [`Self::next_update_delay`].
+    pub fn new_with_wake(
         conversation: u16,
         config: MkcpTransportConfig,
         wake: Arc<Notify>,
@@ -202,6 +220,7 @@ impl MkcpConnectionRuntime {
                 state: MkcpConnectionState::new(conversation, config),
                 stream_read_sender: Some(stream_read_sender),
                 stream_write_receiver,
+                #[cfg(test)]
                 wake,
                 tti: Duration::from_millis(config.tti as u64),
                 stream_write_closed: false,
@@ -210,28 +229,33 @@ impl MkcpConnectionRuntime {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_handle(&self) -> MkcpConnectionWake {
         MkcpConnectionWake {
             notify: Arc::clone(&self.wake),
         }
     }
 
-    pub(crate) fn phase(&self) -> MkcpConnectionPhase {
+    /// Return the current protocol lifecycle phase.
+    pub fn phase(&self) -> MkcpConnectionPhase {
         self.state.phase()
     }
 
-    pub(crate) fn ingest(
-        &mut self,
-        current: u32,
-        segments: Vec<MkcpSegment>,
-    ) -> MkcpInputOutcome {
-        let outcome = self.state.input(current, segments);
+    /// Apply inbound segments using a connection-relative millisecond clock.
+    ///
+    /// `current` must use the same wrapping `u32` clock as calls to
+    /// [`Self::update`].
+    pub fn ingest(&mut self, current: u32, segments: Vec<MkcpSegment>) {
+        self.state.input(current, segments);
         self.pump_received(current);
         self.sync_read_eof();
-        outcome
     }
 
-    pub(crate) fn update(&mut self, current: u32) -> Vec<MkcpSegment> {
+    /// Advance protocol state and return segments ready to send.
+    ///
+    /// `current` is connection-relative milliseconds from the same clock used
+    /// by [`Self::ingest`].
+    pub fn update(&mut self, current: u32) -> Vec<MkcpSegment> {
         self.pull_stream_writes(current);
         self.pump_received(current);
         let output = self.state.flush(current);
@@ -239,7 +263,11 @@ impl MkcpConnectionRuntime {
         output
     }
 
-    pub(crate) fn next_update_delay(&self) -> Option<Duration> {
+    /// Return the recommended delay before the next timer-driven update.
+    ///
+    /// `None` means the conversation is terminated. Stream wakeups may require
+    /// an earlier call to [`Self::update`].
+    pub fn next_update_delay(&self) -> Option<Duration> {
         match self.state.phase() {
             MkcpConnectionPhase::Terminated => None,
             MkcpConnectionPhase::Terminating => Some(TERMINATING_UPDATE_INTERVAL),
@@ -315,7 +343,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::config::MkcpTransportConfig;
+    use crate::MkcpTransportConfig;
 
     #[tokio::test]
     async fn byte_stream_chunks_writes_at_xray_mss_and_wakes_runtime() {

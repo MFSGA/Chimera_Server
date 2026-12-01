@@ -8,8 +8,8 @@ use serde_json::Value;
 use crate::{Error, log::LogConfig};
 
 use super::{
-    MkcpTransportConfig, Protocol, SettingObject, StreamSettings, Transport,
-    parse_error, rule::RoutingConfig,
+    Protocol, SettingObject, StreamSettings, Transport,
+    mkcp_transport_config_from_kcp_settings, parse_error, rule::RoutingConfig,
 };
 
 #[derive(Deserialize, Debug)]
@@ -848,7 +848,7 @@ impl InboudItem {
             "" | "tcp" => Transport::Tcp,
             "quic" => Transport::Quic,
             "kcp" | "mkcp" => {
-                Transport::Mkcp(MkcpTransportConfig::from_kcp_settings(
+                Transport::Mkcp(mkcp_transport_config_from_kcp_settings(
                     settings.kcp_settings.as_ref(),
                 ))
             }

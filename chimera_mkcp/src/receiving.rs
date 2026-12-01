@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::config::MkcpTransportConfig;
+use crate::MkcpTransportConfig;
 
 use super::MkcpSegment;
 
@@ -81,6 +81,7 @@ impl MkcpReceivingState {
         self.window.contains_key(&self.next_number)
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_ordered_payloads(&mut self) -> Vec<Vec<u8>> {
         let mut payloads = Vec::new();
         while let Some(payload) = self.pop_ordered_payload() {
@@ -103,6 +104,7 @@ impl MkcpReceivingState {
         self.next_number
     }
 
+    #[cfg(test)]
     pub(crate) fn window_size(&self) -> u32 {
         self.window_size
     }

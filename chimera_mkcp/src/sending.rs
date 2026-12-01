@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use crate::config::MkcpTransportConfig;
+use crate::MkcpTransportConfig;
 
 use super::MkcpSegment;
 
@@ -204,6 +204,7 @@ impl MkcpSendingState {
         self.process_receiving_next(u32::MAX);
     }
 
+    #[cfg(test)]
     pub(crate) fn release(&mut self) {
         self.window.clear();
         self.total_in_flight_size = 0;
