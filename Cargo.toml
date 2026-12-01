@@ -9,6 +9,7 @@ members = [
     "chimera_resolver",
     "chimera_reality",
     "chimera_geodata",
+    "chimera_tls_wire",
     "chimera_server_proto",
     "chimera_server_app",
     "chimera_server_lib",
@@ -40,6 +41,7 @@ chimera_traffic = { path = "chimera_traffic", version = "*", default-features = 
 chimera_resolver = { path = "chimera_resolver", version = "*" }
 chimera_reality = { path = "chimera_reality", version = "*", default-features = false }
 chimera_geodata = { path = "chimera_geodata", version = "*" }
+chimera_tls_wire = { path = "chimera_tls_wire", version = "*", default-features = false }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 

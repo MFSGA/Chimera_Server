@@ -560,6 +560,7 @@ dependencies = [
  "chimera_resolver",
  "chimera_server_proto",
  "chimera_stream",
+ "chimera_tls_wire",
  "chimera_traffic",
  "chimera_user_domain",
  "dashmap",
@@ -644,6 +645,13 @@ dependencies = [
  "clap",
  "futures",
  "tokio",
+]
+
+[[package]]
+name = "chimera_tls_wire"
+version = "26.10.26"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]
