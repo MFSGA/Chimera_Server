@@ -1,7 +1,7 @@
 # Chimera Server 架构设计与演进规范
 
-- 文档版本：1.5
-- 更新日期：2026-10-26
+- 文档版本：1.6
+- 更新日期：2026-12-01
 - 定位：后续架构设计与渐进迁移的首要参考；不是已实现功能清单。
 - 实施状态：目标设计已形成，本文不表示代码迁移已经完成。
 - 适用范围：Chimera_Server 服务端，当前以 inbound 为主。
@@ -257,7 +257,8 @@ stateDiagram-v2
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
-| lib.rs 的装配与启动 | server |
+| `lib.rs` 公共入口与装配/启动 | `server` |
+| `server/plan.rs` 的完整服务启动计划编译 | `server` |
 | config 与各入口重复转换 | config 的适配、编译、计划 |
 | beginning 的 listener 创建 | inbound / transport |
 | beginning 的 sniffing、分发、转发 | session |
@@ -271,6 +272,8 @@ stateDiagram-v2
 专用服务入口和公共 library API 是需要保护的使用方，不因为主 CLI 通过就视为迁移完成。优先提取职责和收窄可见性，再移动文件；不做大规模纯重命名。
 
 迁移状态（2026-09-13）：`session` 目录已开始承接会话域职责。第一步将 `beginning::stream_session` 中的 sniffing 解析、目标覆盖与 route-plan 纯逻辑，以及前缀读取/回放 helper 收敛到 `session::sniff`；随后将 setup outcome 规范化、routing identity 投影与核心 `process_stream_with_context` 分发收敛到 `session::dispatcher`。普通 TCP、gRPC transport 与 XHTTP 现已直接调用 `session::dispatcher`；handler setup 与 routed outbound connector 的薄 adapter 也已收进 dispatcher，原 `beginning::stream_session` 过渡模块已删除。TCP/UDP relay helper 仍暂由 `beginning` 窄接口提供，因此 `beginning` 尚未完成迁移，listener、connection/session task owner、响应时机与 relay 行为均未改变。
+
+迁移状态（2026-12-01）：完整 `ValidatedServerPlan` 编译及其 inbound/outbound、DNS、API 和服务检查辅助逻辑已从 `lib.rs` 提取到 `chimera_server_lib/src/server/plan.rs`。`lib.rs` 保留公开配置、检查、准备与启动入口，并继续把计划交给原有运行时装配；计划编译不绑定 listener、不启动后台任务。此次只调整模块归属，不改变配置默认值、验证顺序、启动顺序或协议行为。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_server_lib --all-features`、`cargo clippy -p chimera_server_lib --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 均通过；两个减配构建在未修改的 `metrics.rs` 报 `unused_mut` 警告。测试未运行。
 
 ### 11.1 功能隔离：模块、Cargo feature 与运行时配置
 

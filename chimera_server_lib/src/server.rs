@@ -1,3 +1,5 @@
+pub(crate) mod plan;
+
 use std::time::Duration;
 
 use tokio::task::{AbortHandle, JoinHandle};
