@@ -11,6 +11,10 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 
+mod prefixed_stream;
+
+pub use prefixed_stream::PrefixedStream;
+
 #[cfg(feature = "tls")]
 use tokio_rustls::{client::TlsStream as ClientTlsStream, server::TlsStream};
 
