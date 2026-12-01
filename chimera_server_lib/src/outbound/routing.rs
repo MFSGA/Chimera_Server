@@ -502,7 +502,7 @@ pub(crate) fn select_direct_outbound(
     select_direct_outbound_with_policy_identities(runtime, input, network_name, &[])
 }
 
-#[cfg(any(test, feature = "hysteria"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
 pub(crate) fn select_direct_outbound_with_policy_identities(
     runtime: &DataPlaneRuntime,
     input: &RoutingInput,
