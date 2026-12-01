@@ -11,12 +11,11 @@ chimera_user_domain = { workspace = true }
 chimera_traffic = { workspace = true }
 chimera_resolver = { workspace = true }
 chimera_reality = { workspace = true, optional = true }
+chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, optional = true }
-tonic-prost = { workspace = true, optional = true }
 prost = { workspace = true }
-prost-types = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 
 serde = { workspace = true }
@@ -91,7 +90,6 @@ watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", pack
 rtnetlink = { workspace = true, optional = true }
 
 [build-dependencies]
-tonic-build = { workspace = true }
 tonic-prost-build = { workspace = true }
 protoc-bin-vendored = { workspace = true }
 
@@ -122,7 +120,7 @@ tun-gateway = ["tun-runtime"]
 xray-tun = ["tun-runtime"]
 tuic = ["dashmap", "lru", "uuid"]
 traffic = ["chimera_traffic/traffic"]
-api = ["tonic", "tonic-prost", "prost-types", "tokio-stream"]
+api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 
 full = [
     "hysteria",
