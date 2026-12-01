@@ -13,6 +13,7 @@ chimera_resolver = { workspace = true }
 chimera_reality = { workspace = true, optional = true }
 chimera_geodata = { workspace = true }
 chimera_tls_wire = { workspace = true }
+chimera_mkcp = { workspace = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -313,7 +313,7 @@ pub(super) fn plan_mkcp_transport(
     }
 
     let plan =
-        crate::config::MkcpTransportConfig::from_kcp_settings(Some(&settings));
+        crate::config::mkcp_transport_config_from_kcp_settings(Some(&settings));
 
     if plan.mtu < 21 {
         return Err(Error::InvalidConfig("mKCP Mtu must be at least 21".into()));

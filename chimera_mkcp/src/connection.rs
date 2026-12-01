@@ -1,4 +1,4 @@
-use crate::config::MkcpTransportConfig;
+use crate::MkcpTransportConfig;
 
 use super::{
     COMMAND_PING, COMMAND_TERMINATE, MkcpSegment, receiving::MkcpReceivingState,
@@ -7,13 +7,20 @@ use super::{
 
 const SEGMENT_OPTION_CLOSE: u8 = 1;
 
+/// Lifecycle phase of one mKCP conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MkcpConnectionPhase {
+pub enum MkcpConnectionPhase {
+    /// The connection can send and receive application data.
     Active,
+    /// The local byte-stream write side closed; queued data is being drained.
     ReadyToClose,
+    /// The peer closed its write side while the local side remains active.
     PeerClosed,
+    /// The local endpoint is sending termination commands.
     Terminating,
+    /// A peer termination command was received and is being acknowledged.
     PeerTerminating,
+    /// The conversation has completed its transport shutdown.
     Terminated,
 }
 
@@ -111,14 +118,17 @@ impl MkcpConnectionState {
         self.phase
     }
 
+    #[cfg(test)]
     pub(crate) fn receiving_mut(&mut self) -> &mut MkcpReceivingState {
         &mut self.receiving
     }
 
+    #[cfg(test)]
     pub(crate) fn sending_mut(&mut self) -> &mut MkcpSendingState {
         &mut self.sending
     }
 
+    #[cfg(test)]
     pub(crate) fn drain_ordered_payloads(&mut self) -> Vec<Vec<u8>> {
         self.receiving.drain_ordered_payloads()
     }
