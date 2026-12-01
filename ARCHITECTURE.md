@@ -253,7 +253,7 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十二项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包和 `chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十三项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包和 `chimera_proxy_protocol` PROXY v1/v2 codec 包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
@@ -265,6 +265,7 @@ stateDiagram-v2
 | `transport/mkcp/` 的 segment 编解码、可靠传输状态与字节流 runtime | `chimera_mkcp` |
 | `handler/xudp/frame.rs` 的 XUDP metadata framing | `chimera_xudp_wire` |
 | `handler/vless_reverse/mux_frame.rs` 与 `mux_io.rs` 的 Mux metadata/frame I/O | `chimera_reverse_mux_wire` |
+| PROXY protocol v1/v2 ingress parser 与 outbound header codec | `chimera_proxy_protocol` |
 | `user_domain.rs` 的 user-domain policy 校验、存储与决策 | `chimera_user_domain` |
 | `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
 | `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
@@ -314,7 +315,29 @@ crate 提取状态（2026-12-01 至 2026-12-02）：`chimera_address` 独立拥�
 
 本轮 `chimera_xudp_wire` 提取：将 XUDP metadata 的类型、编码/增量解码和原有字节级测试从 `handler/xudp/frame.rs` 移入独立 crate，直接依赖仅 `bytes` 与 `chimera_address`。VLESS 与 VMess features 显式启用这个可选依赖；核心库保留 `handler::xudp::frame` facade。XUDP message stream、GlobalID registry、UDP worker 和会话 owner 继续留在 server，因为它们依赖 `SessionMessage`、routing/policy 与跨连接生命周期。编解码算法、错误分类、未完成帧的缓冲保留行为和 GlobalID 规则没有变更；此边界不单独声明新增协议支持。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_xudp_wire --all-targets`、`RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_xudp_wire --no-deps`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_lib --no-default-features --features vmess`、`cargo check -p chimera_server_lib --no-default-features`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、crate direct-dependency tree，以及 VLESS/VMess feature 反向依赖树均通过。VLESS 精简编译出现未修改 `metrics.rs` 的 `unused_mut`；VMess-only 与无 feature 编译出现未修改 server 的 unused/dead-code warnings。未在本地运行测试；提交 `d7b3bbf19f12ad5f2d26fa7890d3fe42d77443d1` 的 [CI run 46722533213](https://github.com/MFSGA/Chimera_Server/actions/runs/46722533213) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。未做新 Xray 互通，因为 wire 实现与测试 fixture 只迁移位置。
 
-本轮 `chimera_reverse_mux_wire` 提取：将 VLESS Reverse 的 Xray Mux metadata codec、异步 frame 编解码和原 wire/frame I/O 用例迁入独立 crate；生产直接依赖限于 `bytes`、`chimera_address` 和只启用 `io-util` 的 Tokio，并由 `vless-reverse` feature 显式引入。核心库保留 `handler::vless_reverse::mux_frame` 与 `mux_io` 路径 facade。`SessionIdTracker` 留在 server，因为它维护单条 Reverse 连接的活动 session ID 状态；它目前没有运行时调用方。Mux worker、数据转发、Portal/Bridge owner、重连、路由与跨连接 session 生命周期也继续归 server。Xray frame 格式、错误类别、增量 metadata 读取、payload 边界、Reverse source/local metadata 和 Chimera half-close 扩展均只迁移实现归属；未扩大兼容声明。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reverse_mux_wire --all-targets`、带 broken-link deny 的 crate rustdoc、`vless-reverse`、`vless-reverse-tls` 和 `minimal-vless` app feature 编译、`cargo check --workspace --all-features`、全 workspace all-target Clippy、直接依赖树、VLESS Reverse/VLESS-only feature tree 和 `git diff --check` 均通过。减配 app 检查只报告未修改 `metrics.rs` 的 `unused_mut`；本地没有执行测试，`--all-targets` 与 Clippy 仅编译测试代码。提交后的 CI 状态待确认。未做新的 Xray 互通，因为此次没有改变 codec 或 wire 行为。
+本轮 `chimera_reverse_mux_wire` 提取：将 VLESS Reverse 的 Xray Mux metadata codec、异步 frame 编解码和原 wire/frame I/O 用例迁入独立 crate；生产直接依赖限于 `bytes`、`chimera_address` 和只启用 `io-util` 的 Tokio，并由 `vless-reverse` feature 显式引入。核心库保留 `handler::vless_reverse::mux_frame` 与 `mux_io` 路径 facade。`SessionIdTracker` 留在 server，因为它维护单条 Reverse 连接的活动 session ID 状态；它目前没有运行时调用方。Mux worker、数据转发、Portal/Bridge owner、重连、路由与跨连接 session 生命周期也继续归 server。Xray frame 格式、错误类别、增量 metadata 读取、payload 边界、Reverse source/local metadata 和 Chimera half-close 扩展均只迁移实现归属；未扩大兼容声明。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reverse_mux_wire --all-targets`、带 broken-link deny 的 crate rustdoc、`vless-reverse`、`vless-reverse-tls` 和 `minimal-vless` app feature 编译、`cargo check --workspace --all-features`、全 workspace all-target Clippy、直接依赖树、VLESS Reverse/VLESS-only feature tree 和 `git diff --check` 均通过。减配 app 检查只报告未修改 `metrics.rs` 的 `unused_mut`；本地没有执行测试，`--all-targets` 与 Clippy 仅编译测试代码。GitHub push 曾绕过期望的 `Required checks` 状态；提交 `548bf38d7ac776a368bca84a208a91c47ef2cdbe` 的 [CI run 46728064111](https://github.com/MFSGA/Chimera_Server/actions/runs/46728064111) 随后通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。未做新的 Xray 互通，因为此次没有改变 codec 或 wire 行为。
+
+本轮 `chimera_proxy_protocol` 提取：将 PROXY protocol v1/v2 source parser 和 outbound TCP header encoder 移入独立 crate。server 始终依赖无默认 feature 的 crate，因为 Freedom outbound 可以独立配置写 PROXY header；该 crate 的 `inbound` feature 才编入 Tokio `io-util` parser，并由 server 的 `ws` / `httpupgrade` features 显式转发。核心库保留 `handler::proxy_protocol::read_proxy_protocol` 与 `transport::tcp::build_proxy_protocol_header` facade，继续拥有 `acceptProxyProtocol` 决策、handshake timeout 与 peer address override。PROXY frame、字段校验、错误类别与本地/UNKNOWN 表现均未改变；v1/v2 编码字节测试随 encoder 移入 crate。Parser 行为用例仍在 [HTTPUpgrade handler 测试](chimera_server_lib/src/handler/httpupgrade/tests.rs)，通过 server facade 调入新 crate；新 crate 自身当前仅含 encoder byte-vector tests。
+
+本地以下命令均通过：
+
+- `cargo fmt --all -- --check`
+- `cargo check -p chimera_proxy_protocol --all-targets`
+- `cargo check -p chimera_proxy_protocol --all-targets --features inbound`
+- `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_proxy_protocol --all-features --no-deps`
+- `cargo check -p chimera_server_lib --no-default-features --features httpupgrade`
+- `cargo check -p chimera_server_lib --no-default-features --features ws`
+- `cargo check -p chimera_server_app --no-default-features --features minimal-vless`
+- `cargo check --workspace --all-features`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo tree -p chimera_proxy_protocol --edges normal --depth 1`
+- `cargo tree -p chimera_proxy_protocol --no-default-features --features inbound --edges normal --depth 1`
+- `cargo tree -p chimera_server_lib -e features -i chimera_proxy_protocol --no-default-features --features httpupgrade`
+- `cargo tree -p chimera_server_lib -e features -i chimera_proxy_protocol --no-default-features --features ws`
+- `cargo tree -p chimera_server_lib -e features --no-default-features --features vless`
+- `git diff --check`
+
+`minimal-vless` 只报告未修改 `metrics.rs` 的 `unused_mut`；`httpupgrade` / `ws` 单 feature 检查只报告未修改 config/identity/session 文件的 unused/dead-code warnings。测试未在本地执行；`--all-targets` 与 Clippy 只编译测试代码。该切片推送后的 CI 待确认。未做新的 Xray 互通，因为此次没有改变 parser/writer 语义。
 
 本轮 `chimera_resolver` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_resolver --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 和 `cargo tree -p chimera_resolver --depth 1` 均通过。树中无 server crate 反向依赖。两个 minimal 构建的 `metrics.rs` `unused_mut` 警告以及 server 测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`metrics.rs` 和 `session/tcp_relay.rs` unused/dead-code 警告均来自未修改文件。解析器行为用例现归 `chimera_resolver`，聚焦执行时应运行 `cargo test -p chimera_resolver --lib`。本轮没有在本地执行测试；package `--all-targets`、Clippy 和 `cargo check --tests` 只编译测试目标。
 
