@@ -579,7 +579,7 @@ pub(crate) async fn connect_tcp_outbound(
     .await
 }
 
-#[cfg(any(test, feature = "hysteria"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
 pub(crate) async fn connect_tcp_outbound_with_vless_route(
     resolver: &Arc<dyn Resolver>,
     remote_location: &NetLocation,

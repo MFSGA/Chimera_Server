@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261201-001 | 2026-12-01 | Feature | TUIC 单 feature 构建缺少其调用的出站函数 | 本地编译修复已验证；CI 待验证 | [基线 f092908](https://github.com/MFSGA/Chimera_Server/commit/f092908ca63f41822d86b815bc12050c876077ab)，本地单 feature 复现 |
 | LESSON-20261026-006 | 2026-10-26 | Workflow | 分支刷新用 PR 列表中不存在的 `changed_files` 字段，导致静默跳过 | Fix and CI verified; no sibling PR remained for live refresh | [candidate CI 40357296127](https://github.com/MFSGA/Chimera_Server/actions/runs/40357296127), [PR #33 CI 40358997828](https://github.com/MFSGA/Chimera_Server/actions/runs/40358997828), [auto-merge and refresh 40360401512](https://github.com/MFSGA/Chimera_Server/actions/runs/40360401512), [merged PR #33](https://github.com/MFSGA/Chimera_Server/pull/33) |
 | LESSON-20261026-005 | 2026-10-26 | Workflow | 非必需检查失败阻止必需 CI 全绿的依赖 PR 自动合并 | Verified | [PR #57 CI run 40350145110](https://github.com/MFSGA/Chimera_Server/actions/runs/40350145110), [auto-merge run 40351798054](https://github.com/MFSGA/Chimera_Server/actions/runs/40351798054), [merged PR #57](https://github.com/MFSGA/Chimera_Server/pull/57) |
 | LESSON-20261026-004 | 2026-10-26 | Workflow | 合法的 `- uses: owner/action@SHA` 行未通过 Actions 依赖范围检查 | Verified | [PR #57 CI run 40350145110](https://github.com/MFSGA/Chimera_Server/actions/runs/40350145110), [auto-merge run 40351798054](https://github.com/MFSGA/Chimera_Server/actions/runs/40351798054), [merged PR #57](https://github.com/MFSGA/Chimera_Server/pull/57) |
@@ -45,6 +46,21 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261201-001: TUIC 单 feature 构建的出站函数条件不一致
+- 发现日期（UTC）：2026-12-01
+- 分类：Platform / Feature
+- 严重度：Medium
+- 状态：本地编译修复已验证；CI 待验证。
+- 证据：以 `f092908ca63f41822d86b815bc12050c876077ab` 为基线的工作树中，执行 `cargo check -p chimera_server_lib --no-default-features --features tuic`，编译器分别报告找不到 `connect_tcp_outbound_with_vless_route` 和 `select_direct_outbound_with_policy_identities`。当时工作树还有 VLESS wire 提取，但 TUIC 单 feature 没有启用 VLESS；两个出站文件在复现时未修改。
+- 影响范围：未同时启用 Hysteria 的 TUIC 精简构建；不据此推断运行时故障或其他平台结果。
+- 观察到的失败：TUIC 包装函数参与编译，但其直接调用的两个共享函数被排除，产生 `E0425`。
+- 根本原因：两个包装函数启用 `tuic`，而对应的共享函数只启用 `hysteria` 或测试；完整 feature 构建同时打开 Hysteria，掩盖了依赖条件不一致。
+- 修复措施：将共享函数的条件扩展到 `tuic`，保持原函数体与调用参数不变。
+- 预防措施：改动共享函数或调用链的 feature 条件时，核对每个调用方的独立 feature 构建，不能用 all-features 结果代替。
+- 回归验证：Linux 本地执行相同的 `cargo check -p chimera_server_lib --no-default-features --features tuic` 通过；该检查不执行 TUIC 网络互通测试。包含修复的最终提交的 CI 结果待确认，CI 不替代该单 feature 编译检查。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；现有 feature 隔离工作规范已覆盖此问题。
 
 ### LESSON-20261026-006: 分支刷新使用 PR 列表中不存在的 `changed_files` 字段
 - 发现日期（UTC）：2026-10-26
