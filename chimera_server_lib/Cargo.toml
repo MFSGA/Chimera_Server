@@ -12,6 +12,7 @@ chimera_traffic = { workspace = true }
 chimera_resolver = { workspace = true }
 chimera_reality = { workspace = true, optional = true }
 chimera_geodata = { workspace = true }
+chimera_tls_wire = { workspace = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -106,7 +107,7 @@ grpc_transport = []
 trojan = []
 ws = []
 tls = ["x509-parser", "chimera_stream/tls"]
-reality = ["dep:chimera_reality", "chimera_reality/reality"]
+reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
 vless = []
 vless-reverse = ["vless"]
