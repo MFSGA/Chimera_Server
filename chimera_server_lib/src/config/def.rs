@@ -1,5 +1,6 @@
 use std::{collections::HashMap, net::IpAddr, path::PathBuf, str::FromStr};
 
+use chimera_resolver::{CompiledDnsServer, DnsQueryStrategy, DnsServerTransport};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -153,39 +154,6 @@ pub struct DnsConfig {
     pub enable_parallel_query: Option<bool>,
     #[serde(default)]
     pub use_system_hosts: Option<bool>,
-}
-
-/// Xray's DNS query-family selection for the supported plain UDP/TCP resolver.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DnsQueryStrategy {
-    #[default]
-    UseIp,
-    UseIpv4,
-    UseIpv6,
-    UseSystem,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DnsServerTransport {
-    #[default]
-    Udp,
-    Tcp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompiledDnsServer {
-    pub address: std::net::SocketAddr,
-    pub transport: DnsServerTransport,
-    pub client_ip: Option<IpAddr>,
-    pub query_strategy: Option<DnsQueryStrategy>,
-    pub domains: Vec<String>,
-    pub skip_fallback: bool,
-    pub final_query: bool,
-    pub timeout_ms: Option<u64>,
-    pub expected_ips: Vec<String>,
-    pub expected_ips_prefer: bool,
-    pub unexpected_ips: Vec<String>,
-    pub unexpected_ips_prefer: bool,
 }
 
 #[derive(Deserialize, Debug, Clone)]

@@ -1,0 +1,16 @@
+[package]
+name = "chimera_resolver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera_address = { workspace = true }
+futures = { workspace = true }
+idna = { workspace = true }
+regex = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt"] }

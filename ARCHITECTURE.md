@@ -1,7 +1,7 @@
 # Chimera Server 架构设计与演进规范
 
-- 文档版本：1.10
-- 更新日期：2026-12-01
+- 文档版本：1.11
+- 更新日期：2026-12-02
 - 定位：后续架构设计与渐进迁移的首要参考；不是已实现功能清单。
 - 实施状态：目标设计已形成，本文不表示代码迁移已经完成。
 - 适用范围：Chimera_Server 服务端，当前以 inbound 为主。
@@ -253,7 +253,7 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 的四项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约包、`chimera_user_domain` 策略包和 `chimera_traffic` 流量计量包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的五项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包和 `chimera_resolver` DNS 运行时解析包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
@@ -263,6 +263,7 @@ stateDiagram-v2
 | `async_stream.rs` 的通用异步流契约与基础适配 | `chimera_stream` |
 | `user_domain.rs` 的 user-domain policy 校验、存储与决策 | `chimera_user_domain` |
 | `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
+| `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
 | config 与各入口重复转换 | config 的适配、编译、计划 |
 | beginning 的 listener 创建 | inbound / transport |
 | beginning 的 sniffing、分发、转发 | session |
@@ -284,6 +285,10 @@ crate 提取状态（2026-12-01）：`chimera_address` 独立拥有 `Address`、
 `chimera_user_domain` 独立拥有策略 publication 校验、checksum/域名规范化、版本存储、决策统计和有界审计；直接依赖为 `idna`、`serde`、`serde_json`、`sha2`、`tracing`，不依赖 server crate。`chimera_server_lib::user_domain` 保留原内部路径作为 facade，`RuntimeState` 仍持有该 crate 的 `UserDomainAccessStore`，gRPC 继续负责 API 映射。部署 UUID 的环境输入留在 server facade：仍按 `CHIMERA_NODE_UUID`、`RNODE_NODE_UUID`、`NODE_UUID` 顺序取首个非空 trim 值；policy crate 通过 provider 在原先目标节点校验时读取它，因此环境依赖和校验时序保持在服务边界。Policy publication、store 和 audit context 不实现 `Debug`，因为其中的协议身份或 routing user 可能携带凭据；`DataPlaneState` 的调试输出将 store 字段标为 `[redacted]`，审计事件只保留 routing user 的哈希摘要。
 
 `chimera_traffic` 独立拥有全局计量状态、用户/入站/出站聚合、活动连接登记和 `MeteredStream`；核心库的 `traffic` feature 单向转发至该 crate，server 仍保留 `chimera_server_lib::traffic` facade。服务依赖显式关闭新 crate 的默认 feature，以免未启用 `traffic` 的精简 server 构建意外编入实际计量实现；`minimal-hysteria` 等明确启用计量的构建仍由 library feature 转发。生产依赖只有 `chimera_stream`、Tokio I/O 和 `tracing`，没有回指 server crate。提取不改变统计和连接登记语义。`TrafficContext`、`TrafficSnapshot`、`ActiveConnectionSnapshot` 的 `Debug` 实现会隐藏 identity、policy identity 和用户键，防止 Hysteria2 密码等身份材料意外进入日志。
+
+`chimera_resolver` 独立拥有 `Resolver` 契约、系统与自定义 nameserver 解析、hosts 规则、结果排序、超时及缓存。它直接依赖 `chimera_address`、`futures`、`idna`、`regex`、最小 Tokio 网络/I/O/runtime 能力和 `tracing`，不依赖 server crate。`chimera_server_lib::resolver` 保留旧路径 facade，只重导出 plan、runtime 与数据面调用方实际使用的 `Resolver`、`NativeResolver`、`NativeResolverOptions`、`HostRuleValue`、`resolve_single_address`，以及 `CompiledDnsServer`、`DnsQueryStrategy` 和 `DnsServerTransport`；内部 resolver 包装器不作为 crate 根级 API 扩大公开面。DNS 原始配置解析、Xray 默认值与字段验证仍由核心配置层负责；server plan 仍组装 runtime resolver。提取没有改变 DNS 接受范围、查询顺序、fallback、缓存、超时或 wire 行为，且原 resolver 单元测试随实现移动到新 crate；编译后 DNS 值集中在 `chimera_resolver/src/compiled_dns.rs`，不与原始 Xray 配置 schema 混淆。
+
+本轮 `chimera_resolver` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_resolver --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 和 `cargo tree -p chimera_resolver --depth 1` 均通过。树中无 server crate 反向依赖。两个 minimal 构建的 `metrics.rs` `unused_mut` 警告以及 server 测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`metrics.rs` 和 `session/tcp_relay.rs` unused/dead-code 警告均来自未修改文件。解析器行为用例现归 `chimera_resolver`，聚焦执行时应运行 `cargo test -p chimera_resolver --lib`。本轮没有在本地执行测试；package `--all-targets`、Clippy 和 `cargo check --tests` 只编译测试目标。
 
 本轮 `chimera_stream` 验证：`cargo fmt --all`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 和 `cargo check -p chimera_server_lib --tests --no-default-features --features vless` 均通过。减配构建只报告未修改的 `metrics.rs` `unused_mut`；最后一条测试目标编译还报告未修改的 `beginning/udp.rs`、`session/udp/mod.rs` 和 `session/tcp_relay.rs` 的 unused/dead-code 警告。`cargo tree -p chimera_stream --depth 1` 确认默认直接依赖只有 Tokio；`cargo tree -p chimera_stream --no-default-features --features tls --depth 1` 显示启用 TLS 后额外依赖 `tokio-rustls`。测试未运行；Clippy 与 `cargo check --tests` 只编译测试目标，没有执行测试。
 
