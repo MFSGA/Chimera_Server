@@ -17,6 +17,7 @@ chimera_mkcp = { workspace = true }
 chimera_xudp_wire = { workspace = true, optional = true }
 chimera_reverse_mux_wire = { workspace = true, optional = true }
 chimera_proxy_protocol = { workspace = true }
+chimera_vless_wire = { workspace = true, optional = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -113,7 +114,7 @@ ws = ["chimera_proxy_protocol/inbound"]
 tls = ["x509-parser", "chimera_stream/tls"]
 reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
-vless = ["dep:chimera_xudp_wire"]
+vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire"]
 vless-reverse = ["vless", "dep:chimera_reverse_mux_wire"]
 vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire"]
 wireguard = ["dep:boringtun", "dep:tun"]

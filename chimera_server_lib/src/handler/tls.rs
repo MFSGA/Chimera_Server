@@ -489,9 +489,7 @@ mod tests {
             Transport,
             server_config::{ServerConfig, ServerProxyConfig},
         },
-        handler::vless_handler::protocol::{
-            COMMAND_TCP, XTLS_VISION_FLOW, encode_flow_addon_data,
-        },
+        handler::vless_handler::protocol::{COMMAND_TCP, XTLS_VISION_FLOW},
         runtime::RuntimeState,
     };
     #[cfg(feature = "vless")]
@@ -529,8 +527,7 @@ mod tests {
 
     #[cfg(feature = "vless")]
     fn vision_vless_tcp_request(user_id: [u8; 16]) -> Vec<u8> {
-        let addon = encode_flow_addon_data(XTLS_VISION_FLOW)
-            .expect("valid VLESS Vision addon");
+        let addon = [b"\x0a\x10".as_slice(), XTLS_VISION_FLOW.as_bytes()].concat();
         let mut request = Vec::with_capacity(32 + addon.len());
         request.push(0);
         request.extend_from_slice(&user_id);

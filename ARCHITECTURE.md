@@ -253,7 +253,7 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十三项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包和 `chimera_proxy_protocol` PROXY v1/v2 codec 包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具和专用 TCP REALITY 服务。2026-12-01 至 2026-12-02 的十四项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包、`chimera_proxy_protocol` PROXY v1/v2 codec 包和 `chimera_vless_wire` 请求头解析包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
@@ -266,6 +266,7 @@ stateDiagram-v2
 | `handler/xudp/frame.rs` 的 XUDP metadata framing | `chimera_xudp_wire` |
 | `handler/vless_reverse/mux_frame.rs` 与 `mux_io.rs` 的 Mux metadata/frame I/O | `chimera_reverse_mux_wire` |
 | PROXY protocol v1/v2 ingress parser 与 outbound header codec | `chimera_proxy_protocol` |
+| VLESS 请求头、地址与 addon 解析 | `chimera_vless_wire` |
 | `user_domain.rs` 的 user-domain policy 校验、存储与决策 | `chimera_user_domain` |
 | `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
 | `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
@@ -337,7 +338,21 @@ crate 提取状态（2026-12-01 至 2026-12-02）：`chimera_address` 独立拥�
 - `cargo tree -p chimera_server_lib -e features --no-default-features --features vless`
 - `git diff --check`
 
-`minimal-vless` 只报告未修改 `metrics.rs` 的 `unused_mut`；`httpupgrade` / `ws` 单 feature 检查只报告未修改 config/identity/session 文件的 unused/dead-code warnings。测试未在本地执行；`--all-targets` 与 Clippy 只编译测试代码。该切片推送后的 CI 待确认。未做新的 Xray 互通，因为此次没有改变 parser/writer 语义。
+`minimal-vless` 只报告未修改 `metrics.rs` 的 `unused_mut`；`httpupgrade` / `ws` 单 feature 检查只报告未修改 config/identity/session 文件的 unused/dead-code warnings。提交 `f092908ca63f41822d86b815bc12050c876077ab` 后，本地 `cargo test -p chimera_proxy_protocol --all-features` 通过 3 个编码用例，`cargo test -p chimera_server_lib --lib handler::httpupgrade::tests::` 通过 30 个用例。该提交的 [CI run 46733082508](https://github.com/MFSGA/Chimera_Server/actions/runs/46733082508) 首次 Linux workspace tests 在未改动的 `routing_process::tests::finds_current_process_for_an_open_tcp_socket` 上失败；该用例本地精确重跑通过，CI 失败 job 重跑后通过，且 Linux/Windows 测试、Clippy、GNU/musl/MSVC builds、feature compatibility 和 `Required checks` 最终均通过。首次失败的根因尚未确定。GitHub push 绕过了当时预期的 `Required checks` 状态。未做新的 Xray 互通，因为此次没有改变 parser/writer 语义。
+
+本轮 `chimera_vless_wire` 提取：将 VLESS inbound 请求头、目标地址与 addon 解析和原有解析用例移入独立 crate；直接依赖只有 `chimera_address` 与启用 `io-util` 的 Tokio，server 的 `vless` feature 显式启用该可选依赖。旧的 `handler::vless_handler::protocol` 保留 facade，用户认证、flow 授权、fallback、Vision、会话与转发仍由 server 持有。原解析逻辑只把 `allocate_vec` 替换为等价的零初始化 `vec!`；TLS 单测中原仅供测试的 addon encoder 调用改用相同的固定 Vision 字节。新增测试检查已读取认证前缀后的入口保留 user ID、目标和后续 payload。server 剩余 `allocate_vec` 调用来自 `ws`、`vmess` 和 `tuic`，该 helper 现只在这些 feature 下编译。
+
+Linux 本地验证：
+
+- 提取前 `cargo test -p chimera_server_lib --lib handler::vless_handler::protocol::tests::`：18 个通过；提取后 `cargo test -p chimera_vless_wire`：19 个通过。
+- `cargo test -p chimera_server_lib --lib handler::vless_handler::`：61 个通过、1 个手动探针 ignored；`cargo test -p chimera_server_lib --lib handler::tls::tests::`：7 个通过；`cargo test -p chimera_server_lib --lib`：1383 个通过、4 个 ignored。
+- `cargo check -p chimera_vless_wire --all-targets` 和 `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_vless_wire --no-deps` 通过。
+- `cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`minimal-vless-tls`、`vless-reverse` 均通过；对应命令分别将最后一个 feature 参数替换为所列名称。它们只报告既有的 `metrics.rs` `unused_mut`。
+- `cargo check -p chimera_server_lib --no-default-features --features ws`、`vmess`、`tuic` 均通过；这些单 feature 构建仍有未修改代码的 unused/dead-code 等警告。首次 TUIC-only 检查发现并修复了原有条件编译问题，详见 [LESSON-20261201-001](LESSONS.md#lesson-20261201-001-tuic-单-feature-构建的出站函数条件不一致)。
+- `cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过；`cargo tree -p chimera_vless_wire --edges normal --depth 1` 和 `cargo tree -p chimera_server_lib -e features -i chimera_vless_wire --no-default-features --features vless` 确认依赖方向。
+- 实际客户端为本地 Xray 26.9.9，参考源码为 `ref/xray-core` 提交 `701af60772cda123492f86e383e1fdba066614a9`。`cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_vless_tcp -- --ignored --exact` 和 `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision -- --ignored --exact` 各通过 1 个用例；后者运行后检查 server 日志，确认其中包含安全的 `invalid VLESS user id` 诊断。`cargo test -p chimera_server_app --test xray_client_proxy_e2e unauthenticated_plain_tcp_reaches_vless_fallback -- --ignored --exact` 也通过，覆盖 fallback 及 PROXY v1/v2。上述有限用例不扩大已有兼容声明，其他传输组合和平台未做新的真实客户端验证。
+
+该切片推送后的 CI 待确认。
 
 本轮 `chimera_resolver` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_resolver --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 和 `cargo tree -p chimera_resolver --depth 1` 均通过。树中无 server crate 反向依赖。两个 minimal 构建的 `metrics.rs` `unused_mut` 警告以及 server 测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`metrics.rs` 和 `session/tcp_relay.rs` unused/dead-code 警告均来自未修改文件。解析器行为用例现归 `chimera_resolver`，聚焦执行时应运行 `cargo test -p chimera_resolver --lib`。本轮没有在本地执行测试；package `--all-targets`、Clippy 和 `cargo check --tests` 只编译测试目标。
 
