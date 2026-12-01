@@ -11,6 +11,7 @@ chimera_user_domain = { workspace = true }
 chimera_traffic = { workspace = true }
 chimera_resolver = { workspace = true }
 chimera_reality = { workspace = true, optional = true }
+chimera_geodata = { workspace = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -88,10 +89,6 @@ x509-parser = { version = "0.18", optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", package = "watfaq-netstack", optional = true }
 rtnetlink = { workspace = true, optional = true }
-
-[build-dependencies]
-tonic-prost-build = { workspace = true }
-protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs"] }

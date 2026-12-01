@@ -185,7 +185,8 @@ Paths below are relative to the repository root.
 | `chimera_server_lib/src/grpc/`, `chimera_server_lib/src/mcp.rs` | Control-plane APIs and streams |
 | `chimera_server_lib/src/reality/` | REALITY handshake and cryptographic helpers |
 | `chimera_server_proto/proto/`, `chimera_server_proto/build.rs` | Xray and Chimera management protobuf sources and binding generation |
-| `chimera_server_lib/proto/common/geodata/geodat.proto`, `chimera_server_lib/build.rs`, `chimera_server_lib/src/geodata.rs` | Data-plane geodata schema, generated types and routing/outbound support |
+| `chimera_geodata/proto/common/geodata/geodat.proto`, `chimera_geodata/build.rs`, `chimera_geodata/src/lib.rs` | Xray GeoIP/GeoSite schema, generated types, asset loading and rule expansion |
+| `chimera_server_lib/src/geodata.rs` | Internal facade for the data-plane geodata crate |
 | `chimera_server_proto/src/lib.rs`, `chimera_server_lib/src/grpc/proto.rs` | Generated management wire types and the server compatibility facade |
 | `chimera_cli/` | CLI utilities |
 | `chimera_tcp_reality_server/` | Dedicated TCP REALITY server crate |
@@ -305,7 +306,7 @@ Paths below are relative to the repository root.
 
 Run commands from the repository root unless stated otherwise. The root workspace contains
 `chimera_address`, `chimera_stream`, `chimera_user_domain`, `chimera_traffic`, `chimera_resolver`,
-`chimera_reality`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
+`chimera_reality`, `chimera_geodata`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
 and `chimera_tcp_reality_server`.
 `--all-features` enables all features of selected packages; it is not the default feature set.
 
