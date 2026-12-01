@@ -477,6 +477,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_geodata"
+version = "26.10.26"
+dependencies = [
+ "prost",
+ "protoc-bin-vendored",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "chimera_reality"
 version = "26.10.26"
 dependencies = [
@@ -546,6 +555,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "chimera_address",
+ "chimera_geodata",
  "chimera_reality",
  "chimera_resolver",
  "chimera_server_proto",
@@ -572,7 +582,6 @@ dependencies = [
  "memchr",
  "mime_guess",
  "prost",
- "protoc-bin-vendored",
  "quinn",
  "quinn-proto",
  "rand 0.10.4",
@@ -599,7 +608,6 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
- "tonic-prost-build",
  "tracing",
  "tracing-subscriber",
  "tun",
