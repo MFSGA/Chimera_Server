@@ -14,6 +14,7 @@ chimera_reality = { workspace = true, optional = true }
 chimera_geodata = { workspace = true }
 chimera_tls_wire = { workspace = true }
 chimera_mkcp = { workspace = true }
+chimera_xudp_wire = { workspace = true, optional = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -110,9 +111,9 @@ ws = []
 tls = ["x509-parser", "chimera_stream/tls"]
 reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
-vless = []
+vless = ["dep:chimera_xudp_wire"]
 vless-reverse = ["vless"]
-vmess = ["md-5", "shake", "sha1"]
+vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire"]
 wireguard = ["dep:boringtun", "dep:tun"]
 tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:rtnetlink"]
 tun-gateway = ["tun-runtime"]
