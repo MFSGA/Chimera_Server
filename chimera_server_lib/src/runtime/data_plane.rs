@@ -127,7 +127,7 @@ impl std::fmt::Debug for DataPlaneState {
             .field("inbound_manager", &self.inbound_manager)
             .field("routing_publication", &self.routing_publication)
             .field("policy", &self.policy)
-            .field("user_domain_access", &self.user_domain_access)
+            .field("user_domain_access", &"[redacted]")
             .field("balancer_overrides", &self.balancer_overrides)
             .field("routing_events", &self.routing_events)
             .field("connection_tasks", &self.connection_tasks);
