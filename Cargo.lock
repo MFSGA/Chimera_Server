@@ -574,6 +574,7 @@ dependencies = [
  "chimera_tls_wire",
  "chimera_traffic",
  "chimera_user_domain",
+ "chimera_xudp_wire",
  "dashmap",
  "etherparse 0.21.1",
  "flate2",
@@ -683,6 +684,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "tracing",
+]
+
+[[package]]
+name = "chimera_xudp_wire"
+version = "26.10.26"
+dependencies = [
+ "bytes",
+ "chimera_address",
 ]
 
 [[package]]

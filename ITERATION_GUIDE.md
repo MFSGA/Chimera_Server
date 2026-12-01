@@ -199,7 +199,8 @@ chimera_server_lib/src/
 | handler/ws、httpupgrade、proxy_protocol | transport | 包装边界和安全上下文 |
 | handler/tls、reality | security 与传输装配 | fallback、Vision、底层能力 |
 | handler 中代理协议 | protocol | 认证、codec、Outcome |
-| xudp frame/stream 与 registry | protocol/xudp 与 session | framing 与跨连接生命周期分别归属 |
+| xudp metadata frame | `chimera_xudp_wire` | 纯字节格式，不持有消息流或生命周期 |
+| xudp message stream 与 registry | protocol/xudp 与 session | server 消息/策略类型与跨连接生命周期归属 |
 | gRPC 服务文件 | control/grpc | 编解码保留，业务事务移交已有 manager |
 | user_domain | policy | 访问规则而非通用用户存储 |
 | socket util、prefixed stream | transport 或 io | 只移动真实共享原语 |
