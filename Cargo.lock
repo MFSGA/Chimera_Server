@@ -459,6 +459,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_address"
+version = "26.10.26"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "chimera_cli"
 version = "26.10.26"
 dependencies = [
@@ -508,6 +515,7 @@ dependencies = [
  "boringtun",
  "bytes",
  "chacha20poly1305",
+ "chimera_address",
  "dashmap",
  "etherparse 0.21.1",
  "flate2",
