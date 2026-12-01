@@ -12,6 +12,7 @@ members = [
     "chimera_tls_wire",
     "chimera_mkcp",
     "chimera_xudp_wire",
+    "chimera_reverse_mux_wire",
     "chimera_server_proto",
     "chimera_server_app",
     "chimera_server_lib",
@@ -46,6 +47,7 @@ chimera_geodata = { path = "chimera_geodata", version = "*" }
 chimera_tls_wire = { path = "chimera_tls_wire", version = "*", default-features = false }
 chimera_mkcp = { path = "chimera_mkcp", version = "*" }
 chimera_xudp_wire = { path = "chimera_xudp_wire", version = "*" }
+chimera_reverse_mux_wire = { path = "chimera_reverse_mux_wire", version = "*" }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 
