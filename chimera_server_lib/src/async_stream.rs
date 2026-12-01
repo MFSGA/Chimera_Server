@@ -4,27 +4,11 @@ use std::{
     task::{Context, Poll},
 };
 
-#[cfg(unix)]
-use std::os::fd::{AsRawFd, RawFd};
-
 use crate::address::NetLocation;
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpStream, UdpSocket},
-};
-#[cfg(feature = "tls")]
-use tokio_rustls::{client::TlsStream as ClientTlsStream, server::TlsStream};
+use tokio::{io::ReadBuf, net::UdpSocket};
 
-#[allow(dead_code)] // Optional transport heartbeat capability; not all builds use ping frames.
-pub trait AsyncPing {
-    fn supports_ping(&self) -> bool;
-
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>>;
-}
+pub use chimera_stream::{AsyncPing, AsyncStream, RawTcpRelayState};
 
 pub trait AsyncReadMessage {
     fn poll_read_message(
@@ -54,25 +38,6 @@ pub trait AsyncShutdownMessage {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>>;
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RawTcpRelayState {
-    Unavailable,
-    #[allow(dead_code)] // Used by raw-relay tests and platform-specific adapters.
-    Pending,
-    Ready,
-}
-
-pub trait AsyncStream: AsyncRead + AsyncWrite + AsyncPing + Unpin + Send {
-    fn raw_tcp_relay_state(&self) -> RawTcpRelayState {
-        RawTcpRelayState::Unavailable
-    }
-
-    #[cfg(unix)]
-    fn raw_tcp_fd(&self) -> Option<RawFd> {
-        None
-    }
 }
 
 pub trait AsyncMessageStream:
@@ -163,43 +128,6 @@ pub trait AsyncSessionMessageStream:
 {
 }
 
-impl AsyncPing for TcpStream {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
-
-impl AsyncStream for TcpStream {
-    fn raw_tcp_relay_state(&self) -> RawTcpRelayState {
-        RawTcpRelayState::Ready
-    }
-
-    #[cfg(unix)]
-    fn raw_tcp_fd(&self) -> Option<RawFd> {
-        Some(self.as_raw_fd())
-    }
-}
-
-impl AsyncPing for UdpSocket {
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
-
 impl AsyncReadMessage for UdpSocket {
     fn poll_read_message(
         self: Pin<&mut Self>,
@@ -254,66 +182,70 @@ impl AsyncShutdownMessage for UdpSocket {
 
 impl AsyncMessageStream for UdpSocket {}
 
-impl<T: ?Sized + AsyncStream> AsyncPing for Box<T> {
-    fn supports_ping(&self) -> bool {
-        (**self).supports_ping()
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::{AsyncPing, AsyncStream};
+
+    pub struct TestDuplexStream(tokio::io::DuplexStream);
+
+    impl AsyncRead for TestDuplexStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_read(cx, buffer)
+        }
     }
 
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        unsafe { self.map_unchecked_mut(|boxed| &mut **boxed) }.poll_write_ping(cx)
+    impl AsyncWrite for TestDuplexStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().0).poll_write(cx, buffer)
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        }
+    }
+
+    impl AsyncPing for TestDuplexStream {
+        fn supports_ping(&self) -> bool {
+            false
+        }
+
+        fn poll_write_ping(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<bool>> {
+            Poll::Ready(Ok(false))
+        }
+    }
+
+    impl AsyncStream for TestDuplexStream {}
+
+    pub fn duplex(capacity: usize) -> (TestDuplexStream, TestDuplexStream) {
+        let (left, right) = tokio::io::duplex(capacity);
+        (TestDuplexStream(left), TestDuplexStream(right))
     }
 }
-
-impl<T: ?Sized + AsyncStream> AsyncStream for Box<T> {
-    fn raw_tcp_relay_state(&self) -> RawTcpRelayState {
-        (**self).raw_tcp_relay_state()
-    }
-
-    #[cfg(unix)]
-    fn raw_tcp_fd(&self) -> Option<RawFd> {
-        (**self).raw_tcp_fd()
-    }
-}
-
-#[cfg(feature = "tls")]
-impl<S> AsyncPing for TlsStream<S>
-where
-    S: AsyncPing + AsyncRead + AsyncWrite + Unpin + Send,
-{
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
-
-#[cfg(feature = "tls")]
-impl<S> AsyncStream for TlsStream<S> where S: AsyncStream {}
-
-#[cfg(feature = "tls")]
-impl<S> AsyncPing for ClientTlsStream<S>
-where
-    S: AsyncPing + AsyncRead + AsyncWrite + Unpin + Send,
-{
-    fn supports_ping(&self) -> bool {
-        false
-    }
-
-    fn poll_write_ping(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<bool>> {
-        Poll::Ready(Ok(false))
-    }
-}
-
-#[cfg(feature = "tls")]
-impl<S> AsyncStream for ClientTlsStream<S> where S: AsyncStream {}

@@ -1946,7 +1946,8 @@ mod tests {
             outbound_tag: Some("vless-out".into()),
         };
         let (sender, receiver) = mpsc::channel(2);
-        let (proxy_stream, mut peer_stream) = tokio::io::duplex(16 * 1024);
+        let (proxy_stream, mut peer_stream) =
+            crate::async_stream::test_support::duplex(16 * 1024);
         let proxy = crate::outbound::VlessUdpOutboundStream::new(
             Box::new(proxy_stream),
             target.clone(),

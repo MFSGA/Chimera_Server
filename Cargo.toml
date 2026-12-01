@@ -3,6 +3,7 @@ resolver = "2"
 
 members = [
     "chimera_address",
+    "chimera_stream",
     "chimera_server_app",
     "chimera_server_lib",
     "chimera_cli",
@@ -27,6 +28,7 @@ strip = true
 
 [workspace.dependencies]
 chimera_address = { path = "chimera_address", version = "*" }
+chimera_stream = { path = "chimera_stream", version = "*" }
 structopt = "0.3"
 
 tokio = { version = "1", features = ["full"] }

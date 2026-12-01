@@ -72,7 +72,7 @@ impl VlessUdpOutboundStream {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::duplex;
+    use crate::async_stream::test_support::duplex;
 
     use super::*;
 

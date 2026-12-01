@@ -569,7 +569,10 @@ mod tests {
     }
 
     #[cfg(feature = "vless-reverse")]
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::AsyncWriteExt;
+
+    #[cfg(feature = "vless-reverse")]
+    use crate::async_stream::test_support::duplex;
 
     #[cfg(feature = "vless-reverse")]
     use super::VisionVlessTcpHandler;

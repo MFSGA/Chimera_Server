@@ -516,6 +516,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "chimera_address",
+ "chimera_stream",
  "dashmap",
  "etherparse 0.21.1",
  "flate2",
@@ -573,6 +574,14 @@ dependencies = [
  "uuid",
  "watfaq-netstack",
  "x509-parser",
+]
+
+[[package]]
+name = "chimera_stream"
+version = "26.10.26"
+dependencies = [
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
