@@ -6,7 +6,7 @@
 use std::io::{self, Read};
 
 use super::slide_buffer::SlideBuffer;
-use crate::address::{Address, NetLocation};
+use chimera_address::{Address, NetLocation};
 
 use super::common::{
     CIPHERTEXT_READ_BUF_CAPACITY, CONTENT_TYPE_APPLICATION_DATA,

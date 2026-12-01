@@ -10,6 +10,7 @@ chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }
 chimera_traffic = { workspace = true }
 chimera_resolver = { workspace = true }
+chimera_reality = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, optional = true }
@@ -79,7 +80,6 @@ aes = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 shake = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
-rcgen = { workspace = true, optional = true }
 subtle = { workspace = true }
 x509-parser = { version = "0.18", optional = true }
 
@@ -111,7 +111,7 @@ grpc_transport = []
 trojan = []
 ws = []
 tls = ["x509-parser", "chimera_stream/tls"]
-reality = ["rcgen", "x509-parser"]
+reality = ["dep:chimera_reality", "chimera_reality/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
 vless = []
 vless-reverse = ["vless"]
