@@ -496,6 +496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_proxy_protocol"
+version = "26.10.26"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "chimera_reality"
 version = "26.10.26"
 dependencies = [
@@ -576,6 +583,7 @@ dependencies = [
  "chimera_address",
  "chimera_geodata",
  "chimera_mkcp",
+ "chimera_proxy_protocol",
  "chimera_reality",
  "chimera_resolver",
  "chimera_reverse_mux_wire",
