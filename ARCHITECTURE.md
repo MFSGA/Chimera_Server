@@ -257,6 +257,8 @@ stateDiagram-v2
 
 2026-12-03：`chimera_hysteria2_server` 提供独立的 Hysteria2 性能测试可执行入口，只启用 `hysteria` 与 `traffic` Cargo features。应用显式调用 `Hysteria2Plan::compile`、`prepare`、`start` 和 `supervise`；底层复用生产配置编译器、inbound owner、QUIC/H3、转发和 traffic 计量。启动失败回滚及关闭排空由既有 server 生命周期实现负责。专用入口只接受 HY2 QUIC inbound，拒绝 API、MCP、metrics、observatory 和 TUN gateway 配置。它补充现有 `minimal-hysteria` 档位，不取代 `bench/chimera_perf` 的负载发生器；性能结论仍需固定客户端、目标、负载和网络并记录二进制与环境。
 
+2026-12-03：`chimera_tcp_reality_server` 入口改为显式配置编译、运行态准备、listener 启动和关闭监督。它只接受 TCP REALITY / TCP REALITY + Vision inbound，并复用生产 `ValidatedServerPlan`、`start_server_resources` 与 `supervise_server`；失败启动会回滚已启动 listener，正常退出执行既有排空。相较旧入口只编译 inbound 并逐个 detached listener task 的方式，新入口也使用配置中的 outbounds、DNS、routing 和策略；控制面/TUN 配置被明确拒绝。server-lib `reality` feature 显式包含 `vless`，因为 REALITY handler 直接依赖 VLESS 用户和 Vision 会话实现；专用入口 facade 仅在二者同时启用时导出。协议握手和 REALITY wire 实现未改。验证：`cargo fmt --all -- --check`、`cargo check --locked -p chimera_tcp_reality_server`、`cargo check --locked -p chimera_server_lib --no-default-features --features reality`、`cargo check --locked -p chimera_server_lib --no-default-features --features vless,reality,traffic`、`cargo test --locked -p chimera_server_lib --lib tcp_reality_server::tests`（3 passed）、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 和 `cargo build --locked -p chimera_tcp_reality_server` 均通过；`python3 scripts/test_tcp_reality_server_lifecycle.py target/debug/chimera_tcp_reality_server` 在 Linux 通过配置检查、listener 就绪、SIGTERM drain/端口释放和第二 listener 绑定冲突后的首 listener 回滚。未运行 Xray 客户端互通或 REALITY 性能基准。
+
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
 | `lib.rs` 公共入口与装配/启动 | `server` |

@@ -202,6 +202,7 @@ Paths below are relative to the repository root.
 | `chimera_server_proto/src/lib.rs`, `chimera_server_lib/src/grpc/proto.rs` | Generated management wire types and the server compatibility facade |
 | `chimera_cli/` | CLI utilities |
 | `chimera_hysteria2_server/` | Dedicated Hysteria2 performance-test server binary and example configuration |
+| `chimera_server_lib/src/tcp_reality_server.rs` | Explicit config, runtime preparation, listener startup and supervision API for the dedicated TCP REALITY binary |
 | `chimera_tcp_reality_server/` | Dedicated TCP REALITY server crate |
 | `chimera_server_lib/tests/`, `chimera_server_app/tests/` | Integration tests |
 | `chimera_server_lib/src/config/README.md`, `examples/xray-compatible/` | Configuration documentation and examples |

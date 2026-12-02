@@ -421,6 +421,7 @@ WireGuard 和 TUN 可能复用包处理接口、网络栈适配代码或地址�
 | app 默认 feature | 启用 `full`，转发到 library 的 `full` |
 | app `minimal-hysteria` | 编译 Hysteria2 与生产流量计量，不启用其他可选协议或 library gRPC `api` feature；MCP 是否运行仍由配置决定。本机结果见[精简 HY2 基线](bench/chimera_perf/MINIMAL_HYSTERIA_LOCAL_BASELINE_2026-11-28.md) |
 | `chimera_hysteria2_server` | 独立 HY2 性能测试入口，只启用 library `hysteria` 与 `traffic`，显式编译计划、准备 runtime、启动并监督 listener，复用生产实现；不启动控制面，不替代 `chimera_perf` 负载发生器 |
+| `chimera_tcp_reality_server` | 专用 TCP REALITY / Vision 入口，显式编译计划、准备 runtime、启动并监督 listener，复用生产配置和生命周期；不启动控制面 |
 | app `minimal-vless` | 转发 library `vless` |
 | app `minimal-vless-tls` | 转发 library `vless`、`tls` |
 | library `grpc_transport` | gRPC 入站传输能力 |

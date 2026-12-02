@@ -733,7 +733,6 @@ version = "26.10.26"
 dependencies = [
  "chimera_server_lib",
  "clap",
- "futures",
  "tokio",
 ]
 
