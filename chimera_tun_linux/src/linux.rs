@@ -1,67 +1,91 @@
-//! Linux address and route transactions used by the TUN ingress owners.
-//!
-//! This module owns only netlink setup and rollback; packet processing and
-//! device/task lifetime remain in the parent TUN service.
+//! Linux address and route transactions used by TUN ingress owners.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::Error;
 use futures::TryStreamExt;
 use rtnetlink::{Handle as NetlinkHandle, RouteMessageBuilder};
 use tokio::task::JoinHandle;
 
-#[cfg(any(feature = "tun-gateway", test))]
-use super::TunGatewayPlan;
-#[cfg(feature = "xray-tun")]
-use super::XrayTunPlan;
-use super::{IpPrefix, TunInterfaceAddress};
-
-#[derive(Debug)]
-#[cfg(any(feature = "tun-gateway", test))]
-pub(super) struct TunIpv6AddressConfigureError {
-    device_name: String,
-    address: Ipv6Addr,
-    prefix_len: u8,
-    source: std::io::Error,
+/// An IPv4 or IPv6 network prefix used by TUN route configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpPrefix {
+    V4(Ipv4Addr, u8),
+    V6(Ipv6Addr, u8),
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
-impl TunIpv6AddressConfigureError {
-    pub(super) fn new(
-        device_name: String,
-        address: Ipv6Addr,
-        prefix_len: u8,
-        source: std::io::Error,
-    ) -> Self {
-        Self {
-            device_name,
-            address,
-            prefix_len,
-            source,
+impl IpPrefix {
+    /// Returns whether `address` is inside this prefix.
+    ///
+    /// Prefix lengths outside the address family's valid range do not match.
+    pub fn contains(self, address: IpAddr) -> bool {
+        match (self, address) {
+            (Self::V4(network, 0), IpAddr::V4(_)) => network.is_unspecified(),
+            (Self::V6(network, 0), IpAddr::V6(_)) => network.is_unspecified(),
+            (Self::V4(network, prefix), IpAddr::V4(address))
+                if (1..=32).contains(&prefix) =>
+            {
+                let mask = u32::MAX << (32 - prefix);
+                u32::from(network) == u32::from(address) & mask
+            }
+            (Self::V6(network, prefix), IpAddr::V6(address))
+                if (1..=128).contains(&prefix) =>
+            {
+                let mask = u128::MAX << (128 - prefix);
+                u128::from(network) == u128::from(address) & mask
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `4` for IPv4 prefixes and `6` for IPv6 prefixes.
+    pub fn family(self) -> u8 {
+        match self {
+            Self::V4(..) => 4,
+            Self::V6(..) => 6,
         }
     }
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
-impl std::fmt::Display for TunIpv6AddressConfigureError {
+/// An IP address and prefix length to install on a TUN interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunInterfaceAddress {
+    pub address: IpAddr,
+    pub prefix_len: u8,
+}
+
+/// An error returned while validating or applying Linux TUN netlink changes.
+#[derive(Debug)]
+pub enum TunNetlinkError {
+    InvalidConfig(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for TunNetlinkError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "failed to configure tunGateway IPv6 address {}/{} on {}: {}",
-            self.address, self.prefix_len, self.device_name, self.source
-        )
+        match self {
+            Self::InvalidConfig(message) => formatter.write_str(message),
+            Self::Io(error) => error.fmt(formatter),
+        }
     }
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
-impl std::error::Error for TunIpv6AddressConfigureError {
+impl std::error::Error for TunNetlinkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
+        match self {
+            Self::InvalidConfig(_) => None,
+            Self::Io(error) => Some(error),
+        }
     }
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
-pub(super) async fn configure_ipv6_tun_address(
+impl From<std::io::Error> for TunNetlinkError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Configures an IPv6 address on a TUN interface using a one-shot netlink connection.
+pub async fn configure_ipv6_tun_address(
     device_name: &str,
     address: Ipv6Addr,
     prefix_len: u8,
@@ -104,28 +128,44 @@ impl Drop for AbortOnDropNetlinkTask {
     }
 }
 
-pub(super) struct ManagedTunRouting {
+/// Owns the routes and source-policy rules installed for a TUN gateway.
+///
+/// This value must be explicitly removed with [`ManagedTunRouting::remove`]. Dropping it
+/// only stops its netlink connection task and leaves the kernel routes and rules installed.
+#[must_use = "call remove().await to delete the installed TUN routes and rules"]
+pub struct ManagedTunRouting {
     handle: NetlinkHandle,
     _connection: AbortOnDropNetlinkTask,
     routes: Vec<rtnetlink::packet_route::route::RouteMessage>,
     rules: Vec<rtnetlink::packet_route::rule::RuleMessage>,
 }
 
-pub(super) struct ManagedTunAddresses {
+/// Owns addresses installed on an Xray TUN interface.
+///
+/// This value must be explicitly removed with [`ManagedTunAddresses::remove`]. Dropping it
+/// only stops its netlink connection task and leaves the addresses installed.
+#[must_use = "call remove().await to delete the installed TUN addresses"]
+pub struct ManagedTunAddresses {
     handle: NetlinkHandle,
     _connection: AbortOnDropNetlinkTask,
     interface_index: u32,
     addresses: Vec<TunInterfaceAddress>,
 }
 
-pub(super) struct ManagedTunSystemRoutes {
+/// Owns system routes installed for an Xray TUN interface.
+///
+/// This value must be explicitly removed with [`ManagedTunSystemRoutes::remove`]. Dropping
+/// it only stops its netlink connection task and leaves the routes installed.
+#[must_use = "call remove().await to delete the installed Xray TUN system routes"]
+pub struct ManagedTunSystemRoutes {
     handle: NetlinkHandle,
     _connection: AbortOnDropNetlinkTask,
     routes: Vec<rtnetlink::packet_route::route::RouteMessage>,
 }
 
 impl ManagedTunSystemRoutes {
-    pub(super) async fn remove(mut self) -> std::io::Result<()> {
+    /// Removes the installed system routes in reverse installation order.
+    pub async fn remove(mut self) -> std::io::Result<()> {
         let mut first_error = None;
         for route in self.routes.drain(..).rev() {
             if let Err(error) = self.handle.route().del(route).execute().await {
@@ -138,7 +178,8 @@ impl ManagedTunSystemRoutes {
 }
 
 impl ManagedTunAddresses {
-    pub(super) async fn remove(mut self) -> std::io::Result<()> {
+    /// Removes the installed interface addresses in reverse installation order.
+    pub async fn remove(mut self) -> std::io::Result<()> {
         let mut first_error = None;
         for address in self.addresses.drain(..).rev() {
             let message = tun_address_message(self.interface_index, address);
@@ -155,42 +196,50 @@ impl ManagedTunAddresses {
     }
 }
 
-#[cfg(feature = "xray-tun")]
-pub(super) async fn install_xray_tun_addresses(
-    plan: &XrayTunPlan,
-) -> Result<Option<ManagedTunAddresses>, Error> {
-    if plan.gateway.is_empty() {
+/// Installs the configured gateway addresses and returns an owner for explicit cleanup.
+///
+/// If installation fails partway through, already-added addresses are removed before
+/// returning the original error.
+pub async fn install_xray_tun_addresses(
+    device_name: &str,
+    addresses: &[TunInterfaceAddress],
+) -> Result<Option<ManagedTunAddresses>, TunNetlinkError> {
+    if addresses.is_empty() {
         return Ok(None);
     }
     let (connection, handle, _) = rtnetlink::new_connection().map_err(|source| {
-        Error::Io(std::io::Error::other(format!(
+        TunNetlinkError::Io(std::io::Error::other(format!(
             "failed to open route-netlink for Xray TUN inbound: {source}"
         )))
     })?;
     let connection = AbortOnDropNetlinkTask(tokio::spawn(connection));
-    let mut links = handle.link().get().match_name(plan.name.clone()).execute();
+    let mut links = handle
+        .link()
+        .get()
+        .match_name(device_name.to_string())
+        .execute();
     let link = links
         .try_next()
         .await
         .map_err(|source| {
-            Error::Io(std::io::Error::other(format!(
+            TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to find Xray TUN interface {}: {source}",
-                plan.name
+                device_name
             )))
         })?
         .ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            TunNetlinkError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("Xray TUN interface {} was not found", plan.name),
+                format!("Xray TUN interface {device_name} was not found"),
             ))
         })?;
     let mut managed = ManagedTunAddresses {
         handle,
         _connection: connection,
         interface_index: link.header.index,
-        addresses: Vec::with_capacity(plan.gateway.len()),
+        addresses: Vec::with_capacity(addresses.len()),
     };
-    for address in &plan.gateway {
+    for address in addresses {
         if let Err(source) = managed
             .handle
             .address()
@@ -198,7 +247,7 @@ pub(super) async fn install_xray_tun_addresses(
             .execute()
             .await
         {
-            let error = Error::Io(std::io::Error::other(format!(
+            let error = TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to add Xray TUN gateway address {}/{}: {source}",
                 address.address, address.prefix_len
             )));
@@ -229,8 +278,7 @@ fn tun_address_message(
     }
 }
 
-#[cfg(feature = "xray-tun")]
-pub(super) fn build_xray_system_route(
+fn build_xray_system_route(
     prefix: IpPrefix,
     interface_index: u32,
 ) -> rtnetlink::packet_route::route::RouteMessage {
@@ -248,51 +296,58 @@ pub(super) fn build_xray_system_route(
     }
 }
 
-#[cfg(feature = "xray-tun")]
-pub(super) async fn install_xray_tun_system_routes(
-    plan: &XrayTunPlan,
-) -> Result<Option<ManagedTunSystemRoutes>, Error> {
-    if plan.system_routes.is_empty() {
+/// Installs Xray TUN system routes and returns an owner for explicit cleanup.
+///
+/// If installation fails partway through, already-added routes are removed before
+/// returning the original error.
+pub async fn install_xray_tun_system_routes(
+    device_name: &str,
+    prefixes: &[IpPrefix],
+) -> Result<Option<ManagedTunSystemRoutes>, TunNetlinkError> {
+    if prefixes.is_empty() {
         return Ok(None);
     }
 
     let (connection, handle, _) = rtnetlink::new_connection().map_err(|source| {
-        Error::Io(std::io::Error::other(format!(
+        TunNetlinkError::Io(std::io::Error::other(format!(
             "failed to open route-netlink for Xray TUN system routes: {source}"
         )))
     })?;
     let connection = AbortOnDropNetlinkTask(tokio::spawn(connection));
-    let mut links = handle.link().get().match_name(plan.name.clone()).execute();
+    let mut links = handle
+        .link()
+        .get()
+        .match_name(device_name.to_string())
+        .execute();
     let link = links
         .try_next()
         .await
         .map_err(|source| {
-            Error::Io(std::io::Error::other(format!(
+            TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to find Xray TUN interface {} for system routes: {source}",
-                plan.name
+                device_name
             )))
         })?
         .ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            TunNetlinkError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "Xray TUN interface {} was not found for system routes",
-                    plan.name
+                    "Xray TUN interface {device_name} was not found for system routes"
                 ),
             ))
         })?;
     let mut managed = ManagedTunSystemRoutes {
         handle,
         _connection: connection,
-        routes: Vec::with_capacity(plan.system_routes.len()),
+        routes: Vec::with_capacity(prefixes.len()),
     };
 
-    for prefix in &plan.system_routes {
+    for prefix in prefixes {
         let route = build_xray_system_route(*prefix, link.header.index);
         if let Err(source) =
             managed.handle.route().add(route.clone()).execute().await
         {
-            let error = Error::Io(std::io::Error::other(format!(
+            let error = TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to install Xray TUN system route {prefix:?}: {source}"
             )));
             if let Err(cleanup_error) = managed.remove().await {
@@ -306,7 +361,8 @@ pub(super) async fn install_xray_tun_system_routes(
 }
 
 impl ManagedTunRouting {
-    pub(super) async fn remove(mut self) -> std::io::Result<()> {
+    /// Removes installed source-policy rules and routes in reverse installation order.
+    pub async fn remove(mut self) -> std::io::Result<()> {
         let mut first_error = None;
         for rule in self.rules.drain(..).rev() {
             if let Err(error) = self.handle.rule().del(rule).execute().await {
@@ -324,7 +380,6 @@ impl ManagedTunRouting {
     }
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
 fn build_tun_route(
     prefix: IpPrefix,
     interface_index: u32,
@@ -348,7 +403,6 @@ fn build_tun_route(
     }
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
 fn build_tun_source_rule(
     prefix: IpPrefix,
     input_interface: &str,
@@ -398,46 +452,55 @@ fn build_tun_source_rule(
     message
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
-pub(super) async fn install_tun_routing(
-    plan: &TunGatewayPlan,
-) -> Result<Option<ManagedTunRouting>, Error> {
-    if plan.routes.is_empty() {
+/// Installs TUN routes and source-policy rules and returns an owner for explicit cleanup.
+///
+/// If installation fails partway through, already-added rules and routes are removed before
+/// returning the original error.
+pub async fn install_tun_routing(
+    device_name: &str,
+    input_interface: Option<&str>,
+    routes: &[IpPrefix],
+    route_from: &[IpPrefix],
+    route_table: u32,
+    route_rule_priority: u32,
+) -> Result<Option<ManagedTunRouting>, TunNetlinkError> {
+    if routes.is_empty() {
         return Ok(None);
     }
 
     let (connection, handle, _) = rtnetlink::new_connection().map_err(|source| {
-        Error::Io(std::io::Error::other(format!(
+        TunNetlinkError::Io(std::io::Error::other(format!(
             "failed to open route-netlink for tunGateway: {source}"
         )))
     })?;
     let connection = AbortOnDropNetlinkTask(tokio::spawn(connection));
-    let mut links = handle.link().get().match_name(plan.name.clone()).execute();
+    let mut links = handle
+        .link()
+        .get()
+        .match_name(device_name.to_string())
+        .execute();
     let link = links
         .try_next()
         .await
         .map_err(|source| {
-            Error::Io(std::io::Error::other(format!(
+            TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to find TUN interface {} for managed routes: {source}",
-                plan.name
+                device_name
             )))
         })?
         .ok_or_else(|| {
-            Error::Io(std::io::Error::new(
+            TunNetlinkError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "TUN interface {} was not found for managed routes",
-                    plan.name
+                    "TUN interface {device_name} was not found for managed routes"
                 ),
             ))
         })?;
-    let input_interface =
-        plan.route_input_interface.as_deref().ok_or_else(|| {
-            Error::InvalidConfig(
-                "tunGateway.routeInputInterface is required with managed routes"
-                    .into(),
-            )
-        })?;
+    let input_interface = input_interface.ok_or_else(|| {
+        TunNetlinkError::InvalidConfig(
+            "tunGateway.routeInputInterface is required with managed routes".into(),
+        )
+    })?;
     let mut input_links = handle
         .link()
         .get()
@@ -447,12 +510,12 @@ pub(super) async fn install_tun_routing(
         .try_next()
         .await
         .map_err(|source| {
-            Error::Io(std::io::Error::other(format!(
+            TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to find tunGateway.routeInputInterface {input_interface}: {source}"
             )))
         })?;
     if input_link.is_none() {
-        return Err(Error::Io(std::io::Error::new(
+        return Err(TunNetlinkError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!(
                 "tunGateway.routeInputInterface {input_interface} was not found"
@@ -462,27 +525,27 @@ pub(super) async fn install_tun_routing(
     let mut managed = ManagedTunRouting {
         handle,
         _connection: connection,
-        routes: Vec::with_capacity(plan.routes.len()),
-        rules: Vec::with_capacity(plan.route_from.len()),
+        routes: Vec::with_capacity(routes.len()),
+        rules: Vec::with_capacity(route_from.len()),
     };
 
     if let Err(source) =
-        verify_managed_route_table_is_empty(&managed.handle, plan.route_table).await
+        verify_managed_route_table_is_empty(&managed.handle, route_table).await
     {
-        return Err(Error::Io(std::io::Error::other(format!(
+        return Err(TunNetlinkError::Io(std::io::Error::other(format!(
             "tunGateway.routeTable {} must be empty before startup: {source}",
-            plan.route_table
+            route_table
         ))));
     }
 
-    for prefix in &plan.routes {
-        let route = build_tun_route(*prefix, link.header.index, plan.route_table);
+    for prefix in routes {
+        let route = build_tun_route(*prefix, link.header.index, route_table);
         if let Err(source) =
             managed.handle.route().add(route.clone()).execute().await
         {
-            let error = Error::Io(std::io::Error::other(format!(
+            let error = TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to install tunGateway route {prefix:?} in table {}: {source}",
-                plan.route_table
+                route_table
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial TUN route setup");
@@ -493,12 +556,11 @@ pub(super) async fn install_tun_routing(
     }
 
     if let Err(source) =
-        verify_rule_priority_is_available(&managed.handle, plan.route_rule_priority)
-            .await
+        verify_rule_priority_is_available(&managed.handle, route_rule_priority).await
     {
-        let error = Error::Io(std::io::Error::other(format!(
+        let error = TunNetlinkError::Io(std::io::Error::other(format!(
             "tunGateway.routeRulePriority {} is already in use: {source}",
-            plan.route_rule_priority
+            route_rule_priority
         )));
         if let Err(cleanup_error) = managed.remove().await {
             tracing::error!(%cleanup_error, "failed to roll back TUN routes after a rule-priority conflict");
@@ -506,19 +568,19 @@ pub(super) async fn install_tun_routing(
         return Err(error);
     }
 
-    for prefix in &plan.route_from {
+    for prefix in route_from {
         let rule = build_tun_source_rule(
             *prefix,
             input_interface,
-            plan.route_table,
-            plan.route_rule_priority,
+            route_table,
+            route_rule_priority,
         );
         let mut add_rule = managed.handle.rule().add();
         *add_rule.message_mut() = rule.clone();
         if let Err(source) = add_rule.execute().await {
-            let error = Error::Io(std::io::Error::other(format!(
+            let error = TunNetlinkError::Io(std::io::Error::other(format!(
                 "failed to install tunGateway source rule {prefix:?} at priority {}: {source}",
-                plan.route_rule_priority
+                route_rule_priority
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial TUN route setup");
@@ -531,7 +593,6 @@ pub(super) async fn install_tun_routing(
     Ok(Some(managed))
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
 async fn verify_managed_route_table_is_empty(
     handle: &NetlinkHandle,
     table_id: u32,
@@ -564,7 +625,6 @@ async fn verify_managed_route_table_is_empty(
     Ok(())
 }
 
-#[cfg(any(feature = "tun-gateway", test))]
 async fn verify_rule_priority_is_available(
     handle: &NetlinkHandle,
     priority: u32,
@@ -591,4 +651,67 @@ async fn verify_rule_priority_is_available(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtnetlink::packet_route::{AddressFamily, route::RouteAttribute};
+
+    #[test]
+    fn xray_tun_auto_routes_use_main_table_and_xray_metric() {
+        let route = build_xray_system_route(
+            IpPrefix::V4("192.0.2.0".parse().unwrap(), 24),
+            42,
+        );
+        assert_eq!(route.header.address_family, AddressFamily::Inet);
+        assert_eq!(route.header.table, 254);
+        assert_eq!(route.header.destination_prefix_length, 24);
+        assert!(route.attributes.contains(&RouteAttribute::Destination(
+            rtnetlink::packet_route::route::RouteAddress::Inet(
+                "192.0.2.0".parse().unwrap()
+            )
+        )));
+        assert!(route.attributes.contains(&RouteAttribute::Oif(42)));
+        assert!(route.attributes.contains(&RouteAttribute::Priority(1)));
+
+        let default_route =
+            build_xray_system_route(IpPrefix::V6(Ipv6Addr::UNSPECIFIED, 0), 43);
+        assert_eq!(default_route.header.address_family, AddressFamily::Inet6);
+        assert_eq!(default_route.header.destination_prefix_length, 0);
+        assert!(default_route.attributes.contains(&RouteAttribute::Oif(43)));
+        assert!(
+            default_route
+                .attributes
+                .contains(&RouteAttribute::Priority(1))
+        );
+    }
+
+    #[test]
+    fn ip_prefix_contains_default_and_specific_routes_without_shift_overflow() {
+        assert!(
+            IpPrefix::V4(Ipv4Addr::UNSPECIFIED, 0)
+                .contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert!(
+            IpPrefix::V6(Ipv6Addr::UNSPECIFIED, 0)
+                .contains(IpAddr::V6(Ipv6Addr::LOCALHOST))
+        );
+        assert!(
+            IpPrefix::V4("192.0.2.0".parse().unwrap(), 24)
+                .contains("192.0.2.42".parse().unwrap())
+        );
+        assert!(
+            !IpPrefix::V4("192.0.2.0".parse().unwrap(), 24)
+                .contains("198.51.100.1".parse().unwrap())
+        );
+        assert!(
+            !IpPrefix::V4(Ipv4Addr::UNSPECIFIED, 33)
+                .contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert!(
+            !IpPrefix::V4("192.0.2.0".parse().unwrap(), 0)
+                .contains(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+    }
 }

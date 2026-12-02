@@ -1,0 +1,11 @@
+[package]
+name = "chimera_tun_linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures.workspace = true
+rtnetlink.workspace = true
+tokio.workspace = true
+tracing.workspace = true

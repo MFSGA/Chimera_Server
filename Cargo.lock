@@ -643,6 +643,7 @@ dependencies = [
  "chimera_tls_wire",
  "chimera_traffic",
  "chimera_trojan_udp_wire",
+ "chimera_tun_linux",
  "chimera_user_domain",
  "chimera_vless_wire",
  "chimera_xudp_wire",
@@ -672,7 +673,6 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
- "rtnetlink",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
@@ -758,6 +758,16 @@ version = "26.10.26"
 dependencies = [
  "chimera_address",
  "tokio",
+]
+
+[[package]]
+name = "chimera_tun_linux"
+version = "26.10.26"
+dependencies = [
+ "futures",
+ "rtnetlink",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -259,6 +259,27 @@ stateDiagram-v2
 
 2026-12-03：`chimera_tcp_reality_server` 入口改为显式配置编译、运行态准备、listener 启动和关闭监督。它只接受 TCP REALITY / TCP REALITY + Vision inbound，并复用生产 `ValidatedServerPlan`、`start_server_resources` 与 `supervise_server`；失败启动会回滚已启动 listener，正常退出执行既有排空。相较旧入口只编译 inbound 并逐个 detached listener task 的方式，新入口也使用配置中的 outbounds、DNS、routing 和策略；控制面/TUN 配置被明确拒绝。server-lib `reality` feature 显式包含 `vless`，因为 REALITY handler 直接依赖 VLESS 用户和 Vision 会话实现；专用入口 facade 仅在二者同时启用时导出。协议握手和 REALITY wire 实现未改。验证：`cargo fmt --all -- --check`、`cargo check --locked -p chimera_tcp_reality_server`、`cargo check --locked -p chimera_server_lib --no-default-features --features reality`、`cargo check --locked -p chimera_server_lib --no-default-features --features vless,reality,traffic`、`cargo test --locked -p chimera_server_lib --lib tcp_reality_server::tests`（3 passed）、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 和 `cargo build --locked -p chimera_tcp_reality_server` 均通过；`python3 scripts/test_tcp_reality_server_lifecycle.py target/debug/chimera_tcp_reality_server` 在 Linux 通过配置检查、listener 就绪、SIGTERM drain/端口释放和第二 listener 绑定冲突后的首 listener 回滚。未运行 Xray 客户端互通或 REALITY 性能基准。
 
+2026-12-03：Linux TUN 的 interface address、system route、source-policy route 安装及部分失败回滚从 `chimera_server_lib/src/tun_gateway/system.rs` 提取到 `chimera_tun_linux`。该 crate 提供 IP prefix/address 值类型、netlink 事务和显式 `remove()` 资源 owner；站点网关与 Xray TUN 入口仍在 server 内编译配置、创建设备、驱动 packet stack、拥有 task 并决定关闭顺序。新 crate 不依赖 server，Linux netlink 依赖由 `tun-runtime` feature 单向引入，因此默认/最小 VLESS 构建不会编入 `rtnetlink`。合法 `tunGateway` 配置的验证、路由表/metric、回滚次序、错误上下文和转发行为保持不变；`IpPrefix::contains` 对无效 prefix length 和非规范 `/0` 值增加了安全处理，这些值不会由 `tunGateway` 配置编译器产生。
+
+新 crate 为 netlink resource owner 添加了 `must_use` 与明确的清理文档：调用方需显式 `remove().await`；直接丢弃 owner 只停止 netlink task，不会删除内核资源。多步安装在显式错误时执行回滚，但取消安装 future 仍可能留下已安装资源，这是从旧实现继承的限制；调用方必须监督安装 future 完成。
+
+验证通过：
+
+```sh
+cargo fmt --all -- --check
+git diff --check
+CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_tun_linux
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --no-default-features --features tun-gateway
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --no-default-features --features xray-tun
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib --no-default-features --features tun-gateway tun_gateway::tests::managed_tun_routes
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib --no-default-features --features xray-tun tun_gateway::tests::xray_tun_config
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo check --locked -p chimera_tun_linux --target x86_64-pc-windows-msvc
+CARGO_BUILD_JOBS=4 bash scripts/test_tun_gateway_netns.sh --hub-policy-only
+```
+
+crate 内测试为 2 passed，tunGateway 路由配置测试为 2 passed，Xray TUN 配置测试为 4 passed。feature dependency-tree 检查确认普通 VLESS 构建不含 `chimera_tun_linux`/`rtnetlink`，Linux TUN build 启用这些依赖；Windows MSVC 目标下新 crate 不启用 Linux netlink 实现。隔离 namespace 实测覆盖双栈 TCP/UDP allow/deny、身份策略和动态 RoutingService 更新。Windows MSVC 下 `chimera_server_lib` feature-path 检查未能在本机完成：Linux Nix 环境缺少 Windows SDK `windows.h` 和 MSVC 交叉编译器。未单独运行 Xray TUN 的真实设备/auto-route namespace smoke，也未声明跨平台 TUN 支持。
+
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
 | `lib.rs` 公共入口与装配/启动 | `server` |
@@ -267,6 +288,7 @@ stateDiagram-v2
 | `async_stream.rs` 的通用异步流契约与基础适配 | `chimera_stream` |
 | `util/prefixed_stream.rs` 的通用前缀重放字节流适配 | `chimera_stream` |
 | `transport/mkcp/` 的 segment 编解码、可靠传输状态与字节流 runtime | `chimera_mkcp` |
+| Linux TUN address、system route 与 source-policy route 的 netlink 事务 | `chimera_tun_linux` |
 | `handler/xudp/frame.rs` 的 XUDP metadata framing | `chimera_xudp_wire` |
 | `handler/vless_reverse/mux_frame.rs` 与 `mux_io.rs` 的 Mux metadata/frame I/O | `chimera_reverse_mux_wire` |
 | PROXY protocol v1/v2 ingress parser 与 outbound header codec | `chimera_proxy_protocol` |

@@ -182,6 +182,7 @@ Paths below are relative to the repository root.
 | `chimera_proxy_protocol/src/` | PROXY protocol v1/v2 parser and outbound header encoder |
 | `chimera_server_lib/src/handler/proxy_protocol.rs`, `transport/tcp.rs` | PROXY protocol facades for inbound adapters and Freedom outbound |
 | `chimera_server_config/src/` | Literal configuration schema, parsing, routing schema, logging schema and config errors |
+| `chimera_tun_linux/src/` | Linux TUN interface-address, system-route and source-policy netlink transactions with explicit cleanup owners |
 | `chimera_server_lib/src/lib.rs` | Library entry points, runtime preparation and server lifecycle |
 | `chimera_server_lib/src/config_loader.rs` | Local and external configuration loading |
 | `chimera_server_lib/src/config/mod.rs` | Compatibility facade over `chimera_server_config` plus server-side compiler modules |
@@ -320,7 +321,7 @@ Paths below are relative to the repository root.
 
 Run commands from the repository root unless stated otherwise. The root workspace contains
 `chimera_address`, `chimera_stream`, `chimera_user_domain`, `chimera_traffic`, `chimera_resolver`,
-`chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_server_config`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
+`chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_server_config`, `chimera_tun_linux`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
 `chimera_hysteria2_server`, and `chimera_tcp_reality_server`.
 `--all-features` enables all features of selected packages; it is not the default feature set.
 
