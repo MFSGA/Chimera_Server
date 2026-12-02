@@ -48,6 +48,8 @@ mod inbound;
 
 mod resolver;
 
+#[cfg(feature = "hysteria")]
+pub mod hysteria2_server;
 mod routing_observer;
 mod routing_process;
 mod routing_state;

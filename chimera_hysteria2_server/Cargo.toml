@@ -1,0 +1,13 @@
+[package]
+name = "chimera_hysteria2_server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = [
+    "hysteria",
+    "traffic",
+] }
+clap = { workspace = true }
+tokio = { workspace = true }

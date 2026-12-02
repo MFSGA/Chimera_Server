@@ -24,6 +24,7 @@ members = [
     "chimera_server_app",
     "chimera_server_lib",
     "chimera_cli",
+    "chimera_hysteria2_server",
     "chimera_tcp_reality_server",
 ]
 # Keep the source snapshot out of the Server workspace; its upstream tests run separately.
