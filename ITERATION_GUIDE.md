@@ -207,6 +207,7 @@ chimera_server_lib/src/
 | Trojan UDP 地址与包编解码 | `chimera_trojan_udp_wire` | 只负责 wire；入站与出站共用的流、队列、任务与会话仍归 server |
 | xudp message stream 与 registry | protocol/xudp 与 session | server 消息/策略类型与跨连接生命周期归属 |
 | gRPC 服务文件 | control/grpc | 编解码保留，业务事务移交已有 manager |
+| MCP WebSocket/JSON-RPC | `chimera_mcp` | 注入连接数读取，server 负责装配和 owner；gRPC 后端仍需能力与失败语义设计 |
 | user_domain | policy | 访问规则而非通用用户存储 |
 | socket 创建及平台选项原语 | `chimera_socket` | 配置、listener 生命周期与自定义选项解释仍归 server |
 | prefixed stream | `chimera_stream` | 保留原 server facade，只移动真实共享原语 |
