@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
@@ -31,17 +31,13 @@ use crate::{
     config::{def::PolicyConfig, server_config::ServerConfig},
     inbound::{InboundFailure, InboundManager},
     resolver::{NativeResolver, Resolver},
-    routing_state::{
-        BalancerTargetMap, OutboundObservation, RouteMatch, RoutingEvent,
-        RoutingInput, RoutingState,
-    },
+    routing_state::{OutboundObservation, RoutingEvent, RoutingInput, RoutingState},
     session_tasks::{ConnectionTaskOwner, ConnectionTaskShutdown},
     traffic::TrafficContext,
     user_domain::{
         UserDomainAccessAuditContext, UserDomainAccessAuditEvent,
         UserDomainAccessFailure, UserDomainAccessPublication,
-        UserDomainAccessRevision, UserDomainAccessStatus, UserDomainAccessStore,
-        parse_publication,
+        UserDomainAccessRevision, UserDomainAccessStatus, parse_publication,
     },
 };
 
@@ -87,27 +83,6 @@ pub struct OutboundSummary {
     pub sender_settings_value: Option<Vec<u8>>,
 }
 
-#[derive(Debug)]
-struct RoutingPublication {
-    routing: Arc<RoutingState>,
-    outbounds: Arc<Vec<OutboundSummary>>,
-    balancer_targets: BalancerTargetMap,
-}
-
-impl RoutingPublication {
-    fn new(
-        routing: Arc<RoutingState>,
-        outbounds: Arc<Vec<OutboundSummary>>,
-    ) -> Self {
-        let balancer_targets = routing.compile_balancer_targets(&outbounds);
-        Self {
-            routing,
-            outbounds,
-            balancer_targets,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum RuntimeLifecycleState {
@@ -143,8 +118,10 @@ impl RuntimeLifecycleState {
 
 mod data_plane;
 use data_plane::DataPlaneState;
+mod outbound_routing;
+pub(crate) use outbound_routing::OutboundRoutingRuntime;
+use outbound_routing::RoutingPublication;
 mod traffic_policy;
-pub(crate) use data_plane::OutboundRoutingRuntime;
 pub use data_plane::{DataPlaneRuntime, InboundHandshakeRuntime};
 #[cfg(feature = "hysteria")]
 pub(crate) use traffic_policy::TrafficPolicyRuntime;
@@ -152,7 +129,6 @@ pub(crate) use traffic_policy::TrafficPolicyRuntime;
 #[derive(Debug, Clone)]
 pub struct RuntimeState {
     data_plane: DataPlaneRuntime,
-    routing_updates: Arc<Mutex<()>>,
     lifecycle: Arc<AtomicU8>,
 }
 
@@ -176,10 +152,6 @@ impl RuntimeState {
         outbounds: Vec<OutboundSummary>,
         resolver: Arc<dyn Resolver>,
     ) -> Self {
-        let (routing_events, _) = broadcast::channel(256);
-        let routing = Arc::new(RoutingState::default());
-        let outbounds = Arc::new(outbounds);
-        let routing_updates = Arc::new(Mutex::new(()));
         #[cfg(feature = "vless-reverse")]
         let reverse_portals =
             crate::handler::vless_reverse::portal::ReversePortalRegistry::new(
@@ -190,23 +162,18 @@ impl RuntimeState {
             );
         let data_plane = DataPlaneRuntime(Arc::new(DataPlaneState {
             inbound_manager: Arc::new(InboundManager::new(inbounds)),
-            routing_publication: Arc::new(RwLock::new(Arc::new(
-                RoutingPublication::new(routing, outbounds),
-            ))),
-            #[cfg(feature = "vless-reverse")]
-            routing_updates: routing_updates.clone(),
+            outbound_routing: OutboundRoutingRuntime::new(
+                RoutingState::default(),
+                outbounds,
+            ),
             policy: Arc::new(RwLock::new(PolicyConfig::default())),
             resolver,
-            user_domain_access: UserDomainAccessStore::default(),
-            balancer_overrides: Arc::new(RwLock::new(Arc::new(HashMap::new()))),
-            routing_events,
             connection_tasks: ConnectionTaskOwner::default(),
             #[cfg(feature = "vless-reverse")]
             reverse_portals,
         }));
         Self {
             data_plane,
-            routing_updates,
             lifecycle: Arc::new(AtomicU8::new(
                 RuntimeLifecycleState::Starting as u8,
             )),
@@ -627,18 +594,11 @@ impl RuntimeState {
     }
 
     fn routing_publication(&self) -> Arc<RoutingPublication> {
-        Arc::clone(
-            &self
-                .data_plane
-                .0
-                .routing_publication
-                .read()
-                .expect("runtime routing publication lock poisoned"),
-        )
+        self.data_plane.0.outbound_routing.routing_publication()
     }
 
     fn outbound_snapshot(&self) -> Arc<Vec<OutboundSummary>> {
-        Arc::clone(&self.data_plane.0.routing_publication().outbounds)
+        self.data_plane.0.outbound_routing.outbound_snapshot()
     }
 
     pub fn select_outbound(&self, input: &RoutingInput) -> Option<OutboundSummary> {
@@ -649,91 +609,51 @@ impl RuntimeState {
         &self,
         input: &RoutingInput,
     ) -> Result<Option<OutboundSummary>, String> {
-        self.select_outbound_checked_internal(input, true)
+        self.data_plane
+            .0
+            .outbound_routing
+            .select_outbound_checked(input)
     }
 
     pub(crate) fn match_outbound_checked(
         &self,
         input: &RoutingInput,
     ) -> Result<Option<OutboundSummary>, String> {
-        self.select_outbound_checked_internal(input, false)
-    }
-
-    fn select_outbound_checked_internal(
-        &self,
-        input: &RoutingInput,
-        use_default: bool,
-    ) -> Result<Option<OutboundSummary>, String> {
-        let publication = self.data_plane.0.routing_publication();
-        let outbounds = &publication.outbounds;
-        let overrides = self.balancer_override_snapshot();
-        let Some(route) = publication.routing.route_with_balancer_targets(
-            input,
-            outbounds.as_ref(),
-            overrides.as_ref(),
-            &publication.balancer_targets,
-        ) else {
-            if !use_default {
-                return Ok(None);
-            }
-            let selected = outbounds.first().cloned();
-            if let Some(outbound) = selected.as_ref() {
-                self.publish_routing_event(RoutingEvent {
-                    input: input.clone(),
-                    route: RouteMatch {
-                        outbound_tag: outbound.tag.clone(),
-                        outbound_group_tags: Vec::new(),
-                        rule_tag: String::new(),
-                        resolution_error: None,
-                    },
-                });
-            }
-            return Ok(selected);
-        };
-        if let Some(error) = route.resolution_error.clone() {
-            return Err(error);
-        }
-        let selected = outbounds
-            .iter()
-            .find(|outbound| outbound.tag == route.outbound_tag)
-            .cloned()
-            .ok_or_else(|| {
-                format!("routing selected missing outbound {}", route.outbound_tag)
-            })?;
-        self.publish_routing_event(RoutingEvent {
-            input: input.clone(),
-            route,
-        });
-        Ok(Some(selected))
+        self.data_plane
+            .0
+            .outbound_routing
+            .match_outbound_checked(input)
     }
 
     pub(crate) fn subscribe_routing_events(
         &self,
     ) -> broadcast::Receiver<RoutingEvent> {
-        self.data_plane.0.routing_events.subscribe()
+        self.data_plane
+            .0
+            .outbound_routing
+            .subscribe_routing_events()
     }
 
     pub(crate) fn publish_routing_event(&self, event: RoutingEvent) {
-        let _ = self.data_plane.0.routing_events.send(event);
+        self.data_plane
+            .0
+            .outbound_routing
+            .publish_observed_routing_event(event);
     }
 
     pub(crate) fn balancer_overrides(&self) -> HashMap<String, String> {
-        self.balancer_override_snapshot().as_ref().clone()
+        self.data_plane.0.outbound_routing.balancer_overrides()
     }
 
     fn balancer_override_snapshot(&self) -> Arc<HashMap<String, String>> {
-        Arc::clone(
-            &self
-                .data_plane
-                .0
-                .balancer_overrides
-                .read()
-                .expect("runtime balancer overrides lock poisoned"),
-        )
+        self.data_plane
+            .0
+            .outbound_routing
+            .balancer_override_snapshot()
     }
 
     pub(crate) fn balancer_override(&self, tag: &str) -> Option<String> {
-        self.balancer_override_snapshot().get(tag).cloned()
+        self.data_plane.0.outbound_routing.balancer_override(tag)
     }
 
     pub(crate) fn set_balancer_override(
@@ -741,100 +661,33 @@ impl RuntimeState {
         balancer_tag: impl Into<String>,
         outbound_tag: impl Into<String>,
     ) {
-        let mut current = self
-            .data_plane
+        self.data_plane
             .0
-            .balancer_overrides
-            .write()
-            .expect("runtime balancer overrides lock poisoned");
-        let mut next = current.as_ref().clone();
-        next.insert(balancer_tag.into(), outbound_tag.into());
-        *current = Arc::new(next);
+            .outbound_routing
+            .set_balancer_override(balancer_tag, outbound_tag);
     }
 
     pub(crate) fn remove_balancer_override(&self, tag: &str) -> bool {
-        let mut current = self
-            .data_plane
+        self.data_plane
             .0
-            .balancer_overrides
-            .write()
-            .expect("runtime balancer overrides lock poisoned");
-        let mut next = current.as_ref().clone();
-        let removed = next.remove(tag).is_some();
-        if removed {
-            *current = Arc::new(next);
-        }
-        removed
+            .outbound_routing
+            .remove_balancer_override(tag)
     }
 
     pub fn remove_outbound(&self, tag: &str) -> Option<OutboundSummary> {
-        let _update = self
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
-        let current = self.data_plane.0.routing_publication();
-        let mut outbounds = current.outbounds.as_ref().clone();
-        let index = outbounds.iter().position(|cfg| cfg.tag == tag)?;
-        let removed = outbounds.remove(index);
-        current.routing.remove_observation(tag);
-        self.publish_routing_publication(RoutingPublication::new(
-            Arc::clone(&current.routing),
-            Arc::new(outbounds),
-        ));
-        Some(removed)
+        self.data_plane.0.outbound_routing.remove_outbound(tag)
     }
 
     pub fn add_outbound(&self, outbound: OutboundSummary) -> Result<(), String> {
-        let _update = self
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
-        let current = self.data_plane.0.routing_publication();
-        if current.outbounds.iter().any(|cfg| cfg.tag == outbound.tag) {
-            return Err(format!("outbound {} already exists", outbound.tag));
-        }
-        let mut outbounds = current.outbounds.as_ref().clone();
-        outbounds.push(outbound);
-        self.publish_routing_publication(RoutingPublication::new(
-            Arc::clone(&current.routing),
-            Arc::new(outbounds),
-        ));
-        Ok(())
+        self.data_plane.0.outbound_routing.add_outbound(outbound)
     }
 
     pub fn routing(&self) -> Arc<RoutingState> {
-        Arc::clone(&self.data_plane.0.routing_publication().routing)
+        self.data_plane.0.outbound_routing.routing()
     }
 
     pub fn replace_routing(&self, routing: RoutingState) {
-        let _update = self
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
-        let current = self.data_plane.0.routing_publication();
-        self.publish_routing_against(&current, routing);
-    }
-
-    fn publish_routing_against(
-        &self,
-        current: &RoutingPublication,
-        mut routing: RoutingState,
-    ) {
-        routing.inherit_observations_from(&current.routing);
-        self.publish_routing_publication(RoutingPublication::new(
-            Arc::new(routing),
-            Arc::clone(&current.outbounds),
-        ));
-    }
-
-    fn publish_routing_publication(&self, publication: RoutingPublication) {
-        *self
-            .data_plane
-            .0
-            .routing_publication
-            .write()
-            .expect("runtime routing publication lock poisoned") =
-            Arc::new(publication);
+        self.data_plane.0.outbound_routing.replace_routing(routing);
     }
 
     pub(crate) fn record_outbound_observation(
@@ -842,7 +695,10 @@ impl RuntimeState {
         tag: impl Into<String>,
         observation: OutboundObservation,
     ) {
-        self.routing().record_observation(tag, observation);
+        self.data_plane
+            .0
+            .outbound_routing
+            .record_outbound_observation(tag, observation);
     }
 
     pub(crate) fn record_passive_outbound_observation(
@@ -850,41 +706,39 @@ impl RuntimeState {
         tag: impl Into<String>,
         observation: OutboundObservation,
     ) {
-        self.routing().record_passive_observation(tag, observation);
+        self.data_plane
+            .0
+            .outbound_routing
+            .record_passive_outbound_observation(tag, observation);
     }
 
     pub(crate) fn outbound_observation(
         &self,
         tag: &str,
     ) -> Option<OutboundObservation> {
-        self.routing().observation(tag)
+        self.data_plane.0.outbound_routing.outbound_observation(tag)
     }
 
     pub(crate) fn outbound_observations(
         &self,
     ) -> HashMap<String, OutboundObservation> {
-        self.routing().observations()
+        self.data_plane.0.outbound_routing.outbound_observations()
     }
 
     pub(crate) fn active_outbound_observations(
         &self,
     ) -> HashMap<String, OutboundObservation> {
-        self.routing().active_observations()
+        self.data_plane
+            .0
+            .outbound_routing
+            .active_outbound_observations()
     }
 
     pub fn with_routing_mut<R, F>(&self, mutator: F) -> R
     where
         F: FnOnce(&mut RoutingState) -> R,
     {
-        let _update = self
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
-        let current = self.data_plane.0.routing_publication();
-        let mut next = (*current.routing).clone();
-        let result = mutator(&mut next);
-        self.publish_routing_against(&current, next);
-        result
+        self.data_plane.0.outbound_routing.with_routing_mut(mutator)
     }
 
     pub(crate) fn apply_user_domain_policy(
@@ -899,25 +753,37 @@ impl RuntimeState {
         &self,
         publication: UserDomainAccessPublication,
     ) -> Result<UserDomainAccessRevision, UserDomainAccessFailure> {
-        self.data_plane.0.user_domain_access.apply(publication)
+        self.data_plane
+            .0
+            .outbound_routing
+            .apply_user_domain_publication(publication)
     }
 
     pub(crate) fn rollback_user_domain_policy(
         &self,
         version: u64,
     ) -> Result<UserDomainAccessRevision, UserDomainAccessFailure> {
-        self.data_plane.0.user_domain_access.rollback(version)
+        self.data_plane
+            .0
+            .outbound_routing
+            .rollback_user_domain_policy(version)
     }
 
     pub(crate) fn user_domain_policy_status(&self) -> UserDomainAccessStatus {
-        self.data_plane.0.user_domain_access.status()
+        self.data_plane
+            .0
+            .outbound_routing
+            .user_domain_policy_status()
     }
 
     pub(crate) fn user_domain_audit_events(
         &self,
         limit: usize,
     ) -> Vec<UserDomainAccessAuditEvent> {
-        self.data_plane.0.user_domain_access.audit_events(limit)
+        self.data_plane
+            .0
+            .outbound_routing
+            .user_domain_audit_events(limit)
     }
 
     #[cfg(test)]
@@ -928,8 +794,8 @@ impl RuntimeState {
     ) -> bool {
         self.data_plane
             .0
-            .user_domain_access
-            .allows(identity, target_domain)
+            .outbound_routing
+            .allows_user_domain_access(identity, target_domain)
     }
 
     pub(crate) fn allows_user_domain_access_with_context(
@@ -938,11 +804,14 @@ impl RuntimeState {
         target_domain: &str,
         audit_context: UserDomainAccessAuditContext<'_>,
     ) -> bool {
-        self.data_plane.0.user_domain_access.allows_with_context(
-            identity,
-            target_domain,
-            audit_context,
-        )
+        self.data_plane
+            .0
+            .outbound_routing
+            .allows_user_domain_access_with_context(
+                identity,
+                target_domain,
+                audit_context,
+            )
     }
 
     #[cfg(test)]
@@ -953,6 +822,7 @@ impl RuntimeState {
     ) -> bool {
         self.data_plane
             .0
+            .outbound_routing
             .allows_user_domain_access_with_identities(identities, target_domain)
     }
 
@@ -964,8 +834,8 @@ impl RuntimeState {
     ) -> bool {
         self.data_plane
             .0
-            .user_domain_access
-            .allows_with_identities_and_context(
+            .outbound_routing
+            .allows_user_domain_access_with_identities_and_context(
                 identities,
                 target_domain,
                 audit_context,
