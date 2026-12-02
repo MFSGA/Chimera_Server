@@ -26,6 +26,7 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 default = ["reality"]
 reality = [
     "dep:aws-lc-rs",
+    "aws-lc-rs/aws-lc-sys",
     "dep:base64",
     "dep:bytes",
     "dep:chimera_address",

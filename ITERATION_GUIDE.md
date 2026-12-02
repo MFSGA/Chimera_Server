@@ -187,6 +187,8 @@ chimera_server_lib/src/
 
 这是责任地图，不是本次 mkdir/rename 清单。高度内聚的域可以暂用单个 `.rs`，不为目录形式添加空文件。后期 WireGuard/TUN 不在此提前规定内部文件树。
 
+当前配置输入边界已有 `chimera_server_config` crate，负责 LiteralConfig、schema、routing 输入类型与格式解析；`chimera_server_lib::config` 保留兼容 facade、来源加载和服务端编译器。schema crate 不依赖 server lib，server feature 显式转发其协议字段 gates。编译器仍留在 server lib，因为它需要 `SniffExclusionMatcher` 和 Shadowsocks 用户校验；只有这两个依赖形成稳定、可验证的接口后，才决定编译器是否整体迁移。
+
 ### 6.2 既有代码的迁移归属
 
 | 现有位置 | 目标 | 需要先验证的边界 |

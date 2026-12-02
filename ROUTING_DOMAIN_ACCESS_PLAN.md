@@ -139,7 +139,7 @@ bob@example.com   → example.com       按 bob 的规则处理
 
 当前项目已经具备 routing 基础：
 
-1. `RuleConfig` 已包含 `domain`、`user`、`ip`、端口、网络、协议、属性、进程和 outbound 等字段，见 [chimera_server_lib/src/config/rule/mod.rs](chimera_server_lib/src/config/rule/mod.rs)。
+1. `RuleConfig` 已包含 `domain`、`user`、`ip`、端口、网络、协议、属性、进程和 outbound 等字段，见 [chimera_server_config/src/config/rule/mod.rs](chimera_server_config/src/config/rule/mod.rs)。
 2. `CompiledRule` 已有域名、IP、用户、端口、网络、协议和属性 matcher，见 [chimera_server_lib/src/routing_state/rule.rs](chimera_server_lib/src/routing_state/rule.rs)。
 3. `RoutingState` 已实现有序规则匹配及 `AsIs`、`IpIfNonMatch`、`IpOnDemand` 三种域名策略，见 [chimera_server_lib/src/routing_state.rs](chimera_server_lib/src/routing_state.rs)。
 4. `select_direct_outbound_for_location` 已在 outbound 选择前执行用户域名策略，见 [chimera_server_lib/src/outbound/routing.rs](chimera_server_lib/src/outbound/routing.rs)。

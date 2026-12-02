@@ -3,16 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    Error,
-    config::{def::LiteralConfig, parse_error},
-};
+use crate::{Error, config::def::LiteralConfig};
 
-#[derive(Debug, Clone, Copy)]
-pub enum ConfigFormat {
-    Json,
-    Json5,
-}
+pub use chimera_server_config::ConfigFormat;
 
 pub fn resolve_config_source(
     raw: &str,
@@ -143,41 +136,7 @@ pub(crate) fn parse_config_content(
     content: &str,
     format: Option<ConfigFormat>,
 ) -> Result<LiteralConfig, Error> {
-    match format {
-        Some(ConfigFormat::Json) => serde_json::from_str(content).map_err(|err| {
-            Error::InvalidConfig(format!(
-                "could not parse JSON: {}",
-                parse_error::json(
-                    &err,
-                    parse_error::json_field_path::<LiteralConfig>(content),
-                )
-            ))
-        }),
-        Some(ConfigFormat::Json5) => json5::from_str(content).map_err(|err| {
-            Error::InvalidConfig(format!(
-                "could not parse JSON5: {}",
-                parse_error::json5(
-                    &err,
-                    parse_error::json5_field_path::<LiteralConfig>(content),
-                )
-            ))
-        }),
-        None => serde_json::from_str(content).or_else(|json_err| {
-            json5::from_str(content).map_err(|json5_err| {
-                Error::InvalidConfig(format!(
-                    "could not parse config as JSON ({}) or JSON5 ({})",
-                    parse_error::json(
-                        &json_err,
-                        parse_error::json_field_path::<LiteralConfig>(content),
-                    ),
-                    parse_error::json5(
-                        &json5_err,
-                        parse_error::json5_field_path::<LiteralConfig>(content),
-                    )
-                ))
-            })
-        }),
-    }
+    chimera_server_config::parse_config_content(content, format)
 }
 
 #[cfg(unix)]
@@ -368,6 +327,14 @@ mod tests {
         is_external_config_source, parse_config_content, parse_unix_socket_target,
         safe_config_source_label,
     };
+
+    #[test]
+    fn literal_config_parse_errors_keep_public_error_type() {
+        let _: fn(&str) -> Result<crate::LiteralConfig, crate::Error> =
+            <crate::LiteralConfig as std::str::FromStr>::from_str;
+        let _: fn(std::path::PathBuf) -> Result<crate::LiteralConfig, crate::Error> =
+            <crate::LiteralConfig as TryFrom<std::path::PathBuf>>::try_from;
+    }
 
     #[test]
     fn config_parse_errors_redact_input_and_keep_format_location() {

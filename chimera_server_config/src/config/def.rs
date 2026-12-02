@@ -5,10 +5,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Error, log::LogConfig};
-
 use super::{
-    Protocol, SettingObject, StreamSettings, Transport,
+    ConfigError, LogConfig, Protocol, SettingObject, StreamSettings, Transport,
     mkcp_transport_config_from_kcp_settings, parse_error, rule::RoutingConfig,
 };
 
@@ -752,7 +750,7 @@ fn normalize_dns_host_rule(value: &str) -> Result<String, String> {
 }
 
 impl TryFrom<PathBuf> for LiteralConfig {
-    type Error = Error;
+    type Error = ConfigError;
 
     fn try_from(value: PathBuf) -> Result<Self, Self::Error> {
         let content = std::fs::read_to_string(&value)?;
@@ -762,7 +760,7 @@ impl TryFrom<PathBuf> for LiteralConfig {
                 Some(ext) => match ext.to_str() {
                     Some("json") => LiteralConfig::from_str(&content)?,
                     Some("json5") => json5::from_str(&content).map_err(|e| {
-                        Error::InvalidConfig(format!(
+                        ConfigError::InvalidConfig(format!(
                             "Could not parse JSON5: {}",
                             parse_error::json5(
                                 &e,
@@ -774,19 +772,19 @@ impl TryFrom<PathBuf> for LiteralConfig {
                     })?,
                     Some("yaml") | Some("yml") => parse_yaml_config(&content)?,
                     Some("toml") => {
-                        return Err(Error::InvalidConfig(
+                        return Err(ConfigError::InvalidConfig(
                             "TOML config format is not yet supported".into(),
                         ));
                     }
                     _ => {
-                        return Err(Error::InvalidConfig(format!(
+                        return Err(ConfigError::InvalidConfig(format!(
                             "unsupported file type: {:?}",
                             value.extension()
                         )));
                     }
                 },
                 None => {
-                    return Err(Error::InvalidConfig(format!(
+                    return Err(ConfigError::InvalidConfig(format!(
                         "unknown file type {:?}",
                         value.extension()
                     )));
@@ -798,11 +796,11 @@ impl TryFrom<PathBuf> for LiteralConfig {
 }
 
 impl FromStr for LiteralConfig {
-    type Err = Error;
+    type Err = ConfigError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         serde_json::from_str(s).map_err(|x| {
-            Error::InvalidConfig(format!(
+            ConfigError::InvalidConfig(format!(
                 "Could not parse JSON: {}",
                 parse_error::json(
                     &x,
@@ -813,9 +811,9 @@ impl FromStr for LiteralConfig {
     }
 }
 
-fn parse_yaml_config(content: &str) -> Result<LiteralConfig, Error> {
+fn parse_yaml_config(content: &str) -> Result<LiteralConfig, ConfigError> {
     serde_yaml::from_str(content).map_err(|error| {
-        Error::InvalidConfig(format!(
+        ConfigError::InvalidConfig(format!(
             "Could not parse YAML: {}",
             parse_error::yaml(
                 &error,

@@ -10,9 +10,10 @@ pub use config::{
 pub use config_loader::{ConfigFormat, resolve_config_source};
 pub use runtime::{OutboundSummary, RuntimeState};
 use std::net::SocketAddr;
-use thiserror::Error;
 use tokio_rustls::rustls;
 use user_domain::UserDomainAccessPublication;
+
+pub use config::{ConfigError, Error};
 
 mod address;
 
@@ -125,14 +126,6 @@ pub struct Options {
     pub cwd: Option<String>,
     pub rt: Option<TokioRuntime>,
     pub log_file: Option<String>,
-}
-
-#[derive(Error, Debug)]
-pub enum Error {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("invalid config: {0}")]
-    InvalidConfig(String),
 }
 
 pub struct ServerRuntime {
