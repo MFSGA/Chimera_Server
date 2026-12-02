@@ -38,24 +38,22 @@ use crate::{
         OutboundObservation, RouteMatch, RoutingEvent, RoutingInput, RoutingState,
     },
     session_tasks::ConnectionTaskOwner,
-    traffic::TrafficContext,
     user_domain::{UserDomainAccessAuditContext, UserDomainAccessStore},
 };
 
 use super::{
-    OutboundSummary, PolicyRelayTimeouts, PolicySystemStats, PolicyUserStats,
-    RoutingPublication,
+    OutboundSummary, RoutingPublication, traffic_policy::TrafficPolicyRuntime,
 };
 
 #[derive(Debug, Clone)]
 pub struct InboundHandshakeRuntime {
     inbound_manager: Arc<InboundManager>,
-    policy: Arc<RwLock<PolicyConfig>>,
+    policy: TrafficPolicyRuntime,
 }
 
 impl InboundHandshakeRuntime {
     pub fn xray_handshake_timeout_for_level(&self, level: u32) -> Duration {
-        xray_handshake_timeout_for_policy(&self.policy, level)
+        self.policy.xray_handshake_timeout_for_level(level)
     }
 
     #[cfg(feature = "vless")]
@@ -86,23 +84,6 @@ impl InboundHandshakeRuntime {
     ) -> Option<Arc<ShadowsocksUserStore>> {
         self.inbound_manager.shadowsocks_user_store(tag)
     }
-}
-
-fn xray_handshake_timeout_for_policy(
-    policy: &RwLock<PolicyConfig>,
-    level: u32,
-) -> Duration {
-    const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 60;
-    let seconds = policy
-        .read()
-        .expect("runtime policy lock poisoned")
-        .levels
-        .get(&level)
-        .and_then(Option::as_ref)
-        .and_then(|policy| policy.handshake)
-        .map(u64::from)
-        .unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT_SECS);
-    Duration::from_secs(seconds)
 }
 
 pub(super) struct DataPlaneState {
@@ -151,102 +132,6 @@ impl DataPlaneState {
     #[cfg(test)]
     pub(super) fn tracked_inbound_connection_count(&self) -> usize {
         self.connection_tasks.len()
-    }
-
-    pub(super) fn xray_handshake_timeout_for_level(&self, level: u32) -> Duration {
-        xray_handshake_timeout_for_policy(&self.policy, level)
-    }
-
-    pub(super) fn xray_connection_idle_timeout_for_level(
-        &self,
-        level: u32,
-    ) -> Duration {
-        const DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 300;
-        let seconds = self
-            .policy
-            .read()
-            .expect("runtime policy lock poisoned")
-            .levels
-            .get(&level)
-            .and_then(Option::as_ref)
-            .and_then(|policy| policy.connection_idle)
-            .map(u64::from)
-            .unwrap_or(DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS);
-        Duration::from_secs(seconds)
-    }
-
-    pub(super) fn policy_user_stats(&self, level: u32) -> PolicyUserStats {
-        let policy = self.policy.read().expect("runtime policy lock poisoned");
-        let level_policy = policy.levels.get(&level).and_then(Option::as_ref);
-        PolicyUserStats {
-            uplink: level_policy.is_some_and(|policy| policy.stats_user_uplink),
-            downlink: level_policy.is_some_and(|policy| policy.stats_user_downlink),
-            online: level_policy.is_some_and(|policy| policy.stats_user_online),
-        }
-    }
-
-    pub(super) fn policy_system_stats(&self) -> PolicySystemStats {
-        let policy = self.policy.read().expect("runtime policy lock poisoned");
-        let system = policy.system.as_ref();
-        PolicySystemStats {
-            inbound_uplink: system.is_some_and(|policy| policy.stats_inbound_uplink),
-            inbound_downlink: system
-                .is_some_and(|policy| policy.stats_inbound_downlink),
-            outbound_uplink: system
-                .is_some_and(|policy| policy.stats_outbound_uplink),
-            outbound_downlink: system
-                .is_some_and(|policy| policy.stats_outbound_downlink),
-        }
-    }
-
-    pub(super) fn apply_traffic_stats_policy(&self, context: &mut TrafficContext) {
-        let user = self.policy_user_stats(context.user_level);
-        let system = self.policy_system_stats();
-        context.set_user_stats_policy(user.uplink, user.downlink, user.online);
-        context.set_system_stats_policy(
-            system.inbound_uplink,
-            system.inbound_downlink,
-            system.outbound_uplink,
-            system.outbound_downlink,
-        );
-    }
-
-    pub(super) fn policy_relay_timeouts(&self, level: u32) -> PolicyRelayTimeouts {
-        const DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 300;
-        const DEFAULT_UPLINK_ONLY_TIMEOUT_SECS: u64 = 1;
-        const DEFAULT_DOWNLINK_ONLY_TIMEOUT_SECS: u64 = 1;
-        let policy = self.policy.read().expect("runtime policy lock poisoned");
-        let level_policy = policy.levels.get(&level).and_then(Option::as_ref);
-        let buffer_size = level_policy
-            .and_then(|policy| policy.buffer_size)
-            .filter(|size| *size >= 0)
-            .map(|kibibytes| {
-                usize::try_from(kibibytes)
-                    .unwrap_or(usize::MAX)
-                    .saturating_mul(1024)
-                    .max(1)
-            });
-        PolicyRelayTimeouts {
-            connection_idle: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.connection_idle)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS),
-            )),
-            uplink_only: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.uplink_only)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_UPLINK_ONLY_TIMEOUT_SECS),
-            )),
-            downlink_only: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.downlink_only)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_DOWNLINK_ONLY_TIMEOUT_SECS),
-            )),
-            buffer_size,
-        }
     }
 
     pub(super) fn routing_publication(&self) -> Arc<RoutingPublication> {
@@ -470,6 +355,10 @@ impl DataPlaneRuntime {
         OutboundRoutingRuntime(Arc::clone(&self.0))
     }
 
+    pub(crate) fn traffic_policy(&self) -> TrafficPolicyRuntime {
+        TrafficPolicyRuntime::new(Arc::clone(&self.0.policy))
+    }
+
     pub(crate) fn resolver(&self) -> Arc<dyn Resolver> {
         Arc::clone(&self.0.resolver)
     }
@@ -500,7 +389,7 @@ impl DataPlaneRuntime {
     pub fn inbound_handshake_runtime(&self) -> InboundHandshakeRuntime {
         InboundHandshakeRuntime {
             inbound_manager: Arc::clone(&self.0.inbound_manager),
-            policy: Arc::clone(&self.0.policy),
+            policy: self.traffic_policy(),
         }
     }
 
@@ -516,24 +405,16 @@ impl DataPlaneRuntime {
         self.0.tracked_inbound_connection_count()
     }
 
+    /// Compatibility query retained for callers using `data_plane()`.
     pub fn xray_handshake_timeout_for_level(&self, level: u32) -> Duration {
-        self.0.xray_handshake_timeout_for_level(level)
+        self.traffic_policy()
+            .xray_handshake_timeout_for_level(level)
     }
 
+    /// Compatibility query retained for callers using `data_plane()`.
     pub fn xray_connection_idle_timeout_for_level(&self, level: u32) -> Duration {
-        self.0.xray_connection_idle_timeout_for_level(level)
-    }
-
-    pub(crate) fn policy_user_stats(&self, level: u32) -> PolicyUserStats {
-        self.0.policy_user_stats(level)
-    }
-
-    pub(crate) fn apply_traffic_stats_policy(&self, context: &mut TrafficContext) {
-        self.0.apply_traffic_stats_policy(context)
-    }
-
-    pub(crate) fn policy_relay_timeouts(&self, level: u32) -> PolicyRelayTimeouts {
-        self.0.policy_relay_timeouts(level)
+        self.traffic_policy()
+            .xray_connection_idle_timeout_for_level(level)
     }
 
     #[cfg(feature = "vless")]

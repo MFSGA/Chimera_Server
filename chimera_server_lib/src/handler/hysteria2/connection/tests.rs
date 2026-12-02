@@ -129,7 +129,7 @@ fn traffic_context_applies_client_level_and_stats_policy() {
         &client,
         "hysteria-policy",
         "127.0.0.1:12345".parse().unwrap(),
-        &runtime.data_plane(),
+        &runtime.data_plane().traffic_policy(),
     );
 
     assert_eq!(context.user_level, 7);
@@ -255,11 +255,19 @@ fn tcp_request_timeout_uses_xray_user_level_policy_only() {
 
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     assert_eq!(
-        configured_tcp_request_timeout(true, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(60))
     );
     assert_eq!(
-        configured_tcp_request_timeout(false, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            false,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         None
     );
 
@@ -276,11 +284,19 @@ fn tcp_request_timeout_uses_xray_user_level_policy_only() {
         ..PolicyConfig::default()
     }));
     assert_eq!(
-        configured_tcp_request_timeout(true, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(2))
     );
     assert_eq!(
-        configured_tcp_request_timeout(true, 8, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            8,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(60))
     );
 }

@@ -124,14 +124,19 @@ async fn stopping_inbound_tasks_releases_listener_before_return() {
 fn data_plane_capability_observes_live_policy_updates() {
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     let data_plane = runtime.data_plane();
+    let traffic_policy = data_plane.traffic_policy();
     let handshake = data_plane.inbound_handshake_runtime();
     assert_eq!(
-        data_plane.xray_handshake_timeout_for_level(7),
+        traffic_policy.xray_handshake_timeout_for_level(7),
         Duration::from_secs(60)
     );
     assert_eq!(
         handshake.xray_handshake_timeout_for_level(7),
         Duration::from_secs(60)
+    );
+    assert_eq!(
+        traffic_policy.xray_connection_idle_timeout_for_level(7),
+        Duration::from_secs(300)
     );
 
     let mut levels = HashMap::new();
@@ -139,6 +144,8 @@ fn data_plane_capability_observes_live_policy_updates() {
         7,
         Some(PolicyLevelConfig {
             handshake: Some(5),
+            connection_idle: Some(11),
+            stats_user_uplink: true,
             ..PolicyLevelConfig::default()
         }),
     );
@@ -148,13 +155,18 @@ fn data_plane_capability_observes_live_policy_updates() {
     }));
 
     assert_eq!(
-        data_plane.xray_handshake_timeout_for_level(7),
+        traffic_policy.xray_handshake_timeout_for_level(7),
         Duration::from_secs(5)
     );
     assert_eq!(
         handshake.xray_handshake_timeout_for_level(7),
         Duration::from_secs(5)
     );
+    assert_eq!(
+        traffic_policy.xray_connection_idle_timeout_for_level(7),
+        Duration::from_secs(11)
+    );
+    assert!(traffic_policy.policy_user_stats(7).uplink);
 }
 
 #[test]

@@ -829,7 +829,9 @@ async fn relay_dokodemo_udp_datagram(
         .with_inbound_tag(inbound_tag)
         .with_client_ip(client_addr.ip())
         .with_user_level(user_level);
-    runtime.apply_traffic_stats_policy(&mut traffic_context);
+    runtime
+        .traffic_policy()
+        .apply_traffic_stats_policy(&mut traffic_context);
 
     match outbound_action {
         UdpOutboundAction::Blackhole { tag } => {
