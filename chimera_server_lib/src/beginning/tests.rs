@@ -162,7 +162,7 @@ async fn mkcp_transport_binds_udp_and_tracks_protocol_session() {
         tcp_socket_policy: None,
     };
     let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
-    let bound = start_bound_servers(config, runtime.clone())
+    let bound = start_bound_servers(config, runtime.data_plane())
         .await
         .expect("start mKCP UDP listener");
 
@@ -225,7 +225,7 @@ async fn mkcp_follow_redirect_fails_closed_without_original_destination() {
         tcp_socket_policy: None,
     };
     let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
-    let error = match start_bound_servers(config, runtime).await {
+    let error = match start_bound_servers(config, runtime.data_plane()).await {
         Ok(_) => {
             panic!("mKCP followRedirect must fail without original destination")
         }
@@ -348,7 +348,7 @@ async fn bound_inbound_tasks_drop_releases_ready_listener() {
         tcp_socket_policy: None,
     };
     let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
-    let bound = start_bound_servers(config, runtime)
+    let bound = start_bound_servers(config, runtime.data_plane())
         .await
         .expect("bind inbound before returning readiness token");
 

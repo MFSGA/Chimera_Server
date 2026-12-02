@@ -625,7 +625,7 @@ impl InboundManager {
             return;
         }
 
-        match start_bound_servers(original.clone(), runtime).await {
+        match start_bound_servers(original.clone(), runtime.data_plane()).await {
             Ok(bound) => {
                 let handles = bound.into_handles();
                 let pending = PendingTasks::new(handles);

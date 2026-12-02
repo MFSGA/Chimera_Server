@@ -339,7 +339,7 @@ impl InboundManager {
             PendingAddGuard::new(Arc::clone(self), tag.clone(), generation);
 
         let pending = PendingTasks::new(
-            start_bound_servers(config.clone(), runtime)
+            start_bound_servers(config.clone(), runtime.data_plane())
                 .await
                 .map_err(AddInboundError::Start)?
                 .into_handles(),
@@ -447,14 +447,15 @@ impl InboundManager {
                 tag.clone(),
                 generation,
             );
-            let handles = match start_bound_servers(config, runtime.clone()).await {
-                Ok(bound) => bound.into_handles(),
-                Err(error) => {
-                    drop(starting);
-                    rollback.rollback().await;
-                    return Err(error);
-                }
-            };
+            let handles =
+                match start_bound_servers(config, runtime.data_plane()).await {
+                    Ok(bound) => bound.into_handles(),
+                    Err(error) => {
+                        drop(starting);
+                        rollback.rollback().await;
+                        return Err(error);
+                    }
+                };
             let pending = PendingTasks::new(handles);
             let published = self.register_tasks_for_generation(
                 &tag,
@@ -804,7 +805,7 @@ impl InboundManager {
             ));
         }
 
-        match start_bound_servers(updated.clone(), runtime.clone()).await {
+        match start_bound_servers(updated.clone(), runtime.data_plane()).await {
             Ok(bound) => {
                 let handles = bound.into_handles();
                 let pending = PendingTasks::new(handles);
@@ -825,7 +826,9 @@ impl InboundManager {
                     InboundLifecycleState::Recovering,
                 );
                 tokio::task::yield_now().await;
-                match start_bound_servers(original.clone(), runtime).await {
+                match start_bound_servers(original.clone(), runtime.data_plane())
+                    .await
+                {
                     Ok(bound) => {
                         let handles = bound.into_handles();
                         let pending = PendingTasks::new(handles);

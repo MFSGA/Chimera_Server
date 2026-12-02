@@ -879,13 +879,20 @@ XHTTP session，不复制或改变用户域名策略；VLESS UUID 仍是策略�
 
 2026-09-16 数据面启动入口收窄决策：`beginning` 的 TCP、UDP、gRPC transport、XHTTP、QUIC
 和 mKCP listener/会话启动函数现在只接收 `DataPlaneRuntime`；`RuntimeState` 仅在 server、
-inbound manager 和 control 管理边界保留。`start_bound_servers` 与 `start_tcp_server` 继续
-保留原有 facade，在进入具体 listener 前完成一次 capability 投影。这样避免传输层通过
-`RuntimeState` 间接获得配置、生命周期或控制面操作，同时复用同一个共享 resolver、策略、
-用户运行时存储和连接任务 owner。该切片不改变 listener bind、协议握手、路由、计量或关闭
-语义。验证：`git diff --check`、`cargo check --workspace --all-targets --all-features`、
-`cargo test -p chimera_server_lib --lib`（1477 passed）；最小 feature 和真实客户端对 QUIC/
-mKCP 的互通仍待后续受影响组合单独验证。
+inbound manager 和 control 管理边界保留。`start_bound_servers` 直接接收
+`DataPlaneRuntime`；inbound manager 在进入 listener 工厂前投影该 capability。公开的
+`start_servers` 兼容入口和独立 `start_tcp_server` 仍接收 `RuntimeState`，并在调用 listener
+实现前投影数据面句柄。这样避免传输层通过 `RuntimeState` 间接获得配置、生命周期或控制面
+操作，同时复用同一个共享 resolver、策略、用户运行时存储和连接任务 owner。该切片不改变
+listener bind、协议握手、路由、计量或关闭语义。
+
+2026-12-02 边界收窄复核：生产 inbound 启动、动态 add/alter 和取消恢复路径现在都把
+`DataPlaneRuntime` 传给 `start_bound_servers`。验证：`cargo check -p chimera_server_lib
+--all-features --locked`；`cargo test -p chimera_server_lib --lib beginning:: --locked`
+（75 passed）；`cargo test -p chimera_server_lib --lib inbound:: --locked`（26 passed）；
+`cargo test -p chimera_server_lib --lib --locked`（1365 passed，4 ignored）；app 的
+`minimal-vless` 与 `minimal-vless-tls` locked checks；以及全 workspace all-targets/all-features
+Clippy，均通过。QUIC/mKCP 的真实客户端互通仍需按受影响组合单独验证。
 
 2026-09-16 observatory 能力边界决策：后台 routing observatory 现在接收 `DataPlaneRuntime`，
 通过窄接口读取 outbound 快照、查询观测结果并发布主动探测结果；探测目标连接复用数据面
