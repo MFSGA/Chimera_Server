@@ -1,12 +1,7 @@
-#[cfg(feature = "vless-reverse")]
-use std::sync::Mutex;
 use std::{
-    collections::HashMap,
     sync::{Arc, RwLock},
     time::Duration,
 };
-
-use tokio::sync::broadcast;
 
 #[cfg(feature = "hysteria")]
 use crate::handler::hysteria2::connection::HysteriaUserStore;
@@ -31,18 +26,12 @@ use crate::{
     },
 };
 use crate::{
-    config::def::PolicyConfig,
-    inbound::InboundManager,
-    resolver::Resolver,
-    routing_state::{
-        OutboundObservation, RouteMatch, RoutingEvent, RoutingInput, RoutingState,
-    },
-    session_tasks::ConnectionTaskOwner,
-    user_domain::{UserDomainAccessAuditContext, UserDomainAccessStore},
+    config::def::PolicyConfig, inbound::InboundManager, resolver::Resolver,
+    routing_state::OutboundObservation, session_tasks::ConnectionTaskOwner,
 };
 
 use super::{
-    OutboundSummary, RoutingPublication, traffic_policy::TrafficPolicyRuntime,
+    OutboundRoutingRuntime, OutboundSummary, traffic_policy::TrafficPolicyRuntime,
 };
 
 #[derive(Debug, Clone)]
@@ -88,14 +77,9 @@ impl InboundHandshakeRuntime {
 
 pub(super) struct DataPlaneState {
     pub(super) inbound_manager: Arc<InboundManager>,
-    pub(super) routing_publication: Arc<RwLock<Arc<RoutingPublication>>>,
-    #[cfg(feature = "vless-reverse")]
-    pub(super) routing_updates: Arc<Mutex<()>>,
+    pub(super) outbound_routing: OutboundRoutingRuntime,
     pub(super) policy: Arc<RwLock<PolicyConfig>>,
     pub(super) resolver: Arc<dyn Resolver>,
-    pub(super) user_domain_access: UserDomainAccessStore,
-    pub(super) balancer_overrides: Arc<RwLock<Arc<HashMap<String, String>>>>,
-    pub(super) routing_events: broadcast::Sender<RoutingEvent>,
     pub(super) connection_tasks: ConnectionTaskOwner,
     #[cfg(feature = "vless-reverse")]
     pub(super) reverse_portals: ReversePortalRegistry,
@@ -106,11 +90,8 @@ impl std::fmt::Debug for DataPlaneState {
         let mut debug = formatter.debug_struct("DataPlaneState");
         debug
             .field("inbound_manager", &self.inbound_manager)
-            .field("routing_publication", &self.routing_publication)
+            .field("outbound_routing", &"[shared]")
             .field("policy", &self.policy)
-            .field("user_domain_access", &"[redacted]")
-            .field("balancer_overrides", &self.balancer_overrides)
-            .field("routing_events", &self.routing_events)
             .field("connection_tasks", &self.connection_tasks);
         #[cfg(feature = "vless-reverse")]
         debug.field("reverse_portals", &self.reverse_portals);
@@ -133,226 +114,15 @@ impl DataPlaneState {
     pub(super) fn tracked_inbound_connection_count(&self) -> usize {
         self.connection_tasks.len()
     }
-
-    pub(super) fn routing_publication(&self) -> Arc<RoutingPublication> {
-        Arc::clone(
-            &self
-                .routing_publication
-                .read()
-                .expect("runtime routing publication lock poisoned"),
-        )
-    }
-
-    pub(super) fn routing(&self) -> Arc<RoutingState> {
-        Arc::clone(&self.routing_publication().routing)
-    }
-
-    pub(super) fn balancer_override_snapshot(&self) -> Arc<HashMap<String, String>> {
-        Arc::clone(
-            &self
-                .balancer_overrides
-                .read()
-                .expect("runtime balancer overrides lock poisoned"),
-        )
-    }
-
-    fn publish_routing_event(&self, event: RoutingEvent) {
-        let _ = self.routing_events.send(event);
-    }
-
-    fn select_outbound_checked_internal(
-        &self,
-        input: &RoutingInput,
-        use_default: bool,
-    ) -> Result<Option<OutboundSummary>, String> {
-        let publication = self.routing_publication();
-        let outbounds = &publication.outbounds;
-        let overrides = self.balancer_override_snapshot();
-        let Some(route) = publication.routing.route_with_balancer_targets(
-            input,
-            outbounds.as_ref(),
-            overrides.as_ref(),
-            &publication.balancer_targets,
-        ) else {
-            if !use_default {
-                return Ok(None);
-            }
-            let selected = outbounds.first().cloned();
-            if let Some(outbound) = selected.as_ref() {
-                self.publish_routing_event(RoutingEvent {
-                    input: input.clone(),
-                    route: RouteMatch {
-                        outbound_tag: outbound.tag.clone(),
-                        outbound_group_tags: Vec::new(),
-                        rule_tag: String::new(),
-                        resolution_error: None,
-                    },
-                });
-            }
-            return Ok(selected);
-        };
-        if let Some(error) = route.resolution_error.clone() {
-            return Err(error);
-        }
-        let selected = outbounds
-            .iter()
-            .find(|outbound| outbound.tag == route.outbound_tag)
-            .cloned()
-            .ok_or_else(|| {
-                format!("routing selected missing outbound {}", route.outbound_tag)
-            })?;
-        self.publish_routing_event(RoutingEvent {
-            input: input.clone(),
-            route,
-        });
-        Ok(Some(selected))
-    }
-
-    pub(super) fn select_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.select_outbound_checked_internal(input, true)
-    }
-
-    pub(super) fn match_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.select_outbound_checked_internal(input, false)
-    }
-
-    #[cfg(test)]
-    pub(super) fn allows_user_domain_access(
-        &self,
-        identity: &str,
-        target_domain: &str,
-    ) -> bool {
-        self.user_domain_access.allows(identity, target_domain)
-    }
-
-    pub(super) fn allows_user_domain_access_with_context(
-        &self,
-        identity: &str,
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.user_domain_access.allows_with_context(
-            identity,
-            target_domain,
-            audit_context,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn allows_user_domain_access_with_identities(
-        &self,
-        identities: &[String],
-        target_domain: &str,
-    ) -> bool {
-        self.user_domain_access
-            .allows_with_identities(identities, target_domain)
-    }
-
-    pub(super) fn allows_user_domain_access_with_identities_and_context(
-        &self,
-        identities: &[String],
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.user_domain_access.allows_with_identities_and_context(
-            identities,
-            target_domain,
-            audit_context,
-        )
-    }
-
-    pub(super) fn record_passive_outbound_observation(
-        &self,
-        tag: impl Into<String>,
-        observation: OutboundObservation,
-    ) {
-        self.routing().record_passive_observation(tag, observation);
-    }
 }
 
 #[derive(Debug, Clone)]
 pub struct DataPlaneRuntime(pub(super) Arc<DataPlaneState>);
 
-/// Routing and user-domain policy capability for outbound target selection.
-/// It shares the data-plane owner's published state without exposing inbound
-/// user stores, traffic policy, connection tasks, or Reverse portal controls.
-#[derive(Debug, Clone)]
-pub(crate) struct OutboundRoutingRuntime(Arc<DataPlaneState>);
-
-impl OutboundRoutingRuntime {
-    pub(crate) fn record_user_domain_dns_failure(&self) {
-        self.0.user_domain_access.record_dns_failure();
-    }
-
-    pub(crate) fn select_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.0.select_outbound_checked(input)
-    }
-
-    pub(crate) fn match_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.0.match_outbound_checked(input)
-    }
-
-    pub(crate) fn routing_domain_strategy(
-        &self,
-    ) -> crate::routing_state::DomainStrategy {
-        self.0.routing().domain_strategy()
-    }
-
-    pub(crate) fn routing_needs_target_ip_resolution(
-        &self,
-        input: &RoutingInput,
-    ) -> bool {
-        self.0.routing().needs_target_ip_resolution(input)
-    }
-
-    pub(crate) fn routing_needs_process_lookup(&self, input: &RoutingInput) -> bool {
-        self.0.routing().needs_process_lookup(input)
-    }
-
-    pub(crate) fn allows_user_domain_access_with_context(
-        &self,
-        identity: &str,
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.0.allows_user_domain_access_with_context(
-            identity,
-            target_domain,
-            audit_context,
-        )
-    }
-
-    pub(crate) fn allows_user_domain_access_with_identities_and_context(
-        &self,
-        identities: &[String],
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.0
-            .allows_user_domain_access_with_identities_and_context(
-                identities,
-                target_domain,
-                audit_context,
-            )
-    }
-}
-
 #[allow(dead_code)]
 impl DataPlaneRuntime {
     pub(crate) fn outbound_routing(&self) -> OutboundRoutingRuntime {
-        OutboundRoutingRuntime(Arc::clone(&self.0))
+        self.0.outbound_routing.clone()
     }
 
     pub(crate) fn traffic_policy(&self) -> TrafficPolicyRuntime {
@@ -364,14 +134,14 @@ impl DataPlaneRuntime {
     }
 
     pub(crate) fn outbounds(&self) -> Vec<OutboundSummary> {
-        self.0.routing_publication().outbounds.as_ref().clone()
+        self.0.outbound_routing.outbound_snapshot().as_ref().clone()
     }
 
     pub(crate) fn outbound_observation(
         &self,
         tag: &str,
     ) -> Option<OutboundObservation> {
-        self.0.routing().observation(tag)
+        self.0.outbound_routing.outbound_observation(tag)
     }
 
     pub(crate) fn record_outbound_observation(
@@ -379,11 +149,13 @@ impl DataPlaneRuntime {
         tag: impl Into<String>,
         observation: OutboundObservation,
     ) {
-        self.0.routing().record_observation(tag, observation);
+        self.0
+            .outbound_routing
+            .record_outbound_observation(tag, observation);
     }
 
     pub(crate) fn record_user_domain_dns_failure(&self) {
-        self.0.user_domain_access.record_dns_failure();
+        self.0.outbound_routing.record_user_domain_dns_failure();
     }
 
     pub fn inbound_handshake_runtime(&self) -> InboundHandshakeRuntime {
@@ -467,22 +239,16 @@ impl DataPlaneRuntime {
         tag: impl Into<String>,
         observation: OutboundObservation,
     ) {
-        self.0.record_passive_outbound_observation(tag, observation);
+        self.0
+            .outbound_routing
+            .record_passive_outbound_observation(tag, observation);
     }
 
     #[cfg(feature = "vless-reverse")]
     pub(crate) fn ensure_reverse_portal(&self, tag: &str) -> std::io::Result<()> {
-        let _update = self
-            .0
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
-        let current = self.0.routing_publication();
-        if let Some(existing) = current
-            .outbounds
-            .iter()
-            .find(|outbound| outbound.tag == tag)
-        {
+        let routing = &self.0.outbound_routing;
+        let _update = routing.update_guard();
+        if let Some(existing) = routing.outbound(tag) {
             if existing.protocol != "vless-reverse" {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -496,7 +262,7 @@ impl DataPlaneRuntime {
             return Ok(());
         }
 
-        let mut outbounds = current.outbounds.as_ref().clone();
+        let mut outbounds = routing.outbound_snapshot().as_ref().clone();
         outbounds.push(OutboundSummary {
             tag: tag.to_string(),
             protocol: "vless-reverse".to_string(),
@@ -506,44 +272,16 @@ impl DataPlaneRuntime {
             sender_settings_value: None,
         });
         self.0.reverse_portals.ensure_tag(tag);
-        *self
-            .0
-            .routing_publication
-            .write()
-            .expect("runtime routing publication lock poisoned") =
-            Arc::new(RoutingPublication::new(
-                Arc::clone(&current.routing),
-                Arc::new(outbounds),
-            ));
+        routing.replace_outbounds_locked(outbounds);
         Ok(())
     }
 
     #[cfg(feature = "vless-reverse")]
     pub(crate) fn remove_reverse_portal(&self, tag: &str) -> bool {
-        let _update = self
-            .0
-            .routing_updates
-            .lock()
-            .expect("runtime routing update lock poisoned");
+        let routing = &self.0.outbound_routing;
+        let _update = routing.update_guard();
         let removed_portal = self.0.reverse_portals.remove_tag(tag);
-        let current = self.0.routing_publication();
-        let mut outbounds = current.outbounds.as_ref().clone();
-        let Some(index) = outbounds.iter().position(|outbound| outbound.tag == tag)
-        else {
-            return removed_portal;
-        };
-        outbounds.remove(index);
-        current.routing.remove_observation(tag);
-        *self
-            .0
-            .routing_publication
-            .write()
-            .expect("runtime routing publication lock poisoned") =
-            Arc::new(RoutingPublication::new(
-                Arc::clone(&current.routing),
-                Arc::new(outbounds),
-            ));
-        true
+        routing.remove_outbound_locked(tag).is_some() || removed_portal
     }
 
     #[cfg(feature = "vless-reverse")]

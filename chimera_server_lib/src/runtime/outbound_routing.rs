@@ -1,0 +1,464 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, RwLock},
+};
+
+use tokio::sync::broadcast;
+
+use crate::{
+    routing_state::{
+        OutboundObservation, RouteMatch, RoutingEvent, RoutingInput, RoutingState,
+    },
+    user_domain::{
+        UserDomainAccessAuditContext, UserDomainAccessAuditEvent,
+        UserDomainAccessFailure, UserDomainAccessPublication,
+        UserDomainAccessRevision, UserDomainAccessStatus, UserDomainAccessStore,
+    },
+};
+
+use super::OutboundSummary;
+
+#[derive(Debug)]
+pub(super) struct RoutingPublication {
+    pub(super) routing: Arc<RoutingState>,
+    pub(super) outbounds: Arc<Vec<OutboundSummary>>,
+    pub(super) balancer_targets: crate::routing_state::BalancerTargetMap,
+}
+
+impl RoutingPublication {
+    fn new(
+        routing: Arc<RoutingState>,
+        outbounds: Arc<Vec<OutboundSummary>>,
+    ) -> Self {
+        let balancer_targets = routing.compile_balancer_targets(&outbounds);
+        Self {
+            routing,
+            outbounds,
+            balancer_targets,
+        }
+    }
+}
+
+struct OutboundRoutingState {
+    updates: Mutex<()>,
+    publication: RwLock<Arc<RoutingPublication>>,
+    user_domain_access: UserDomainAccessStore,
+    balancer_overrides: RwLock<Arc<HashMap<String, String>>>,
+    events: broadcast::Sender<RoutingEvent>,
+}
+
+/// Shared route selection and user-domain policy capability. This handle
+/// retains only routing state, not inbound managers, task owners or resolver.
+#[derive(Clone)]
+pub(crate) struct OutboundRoutingRuntime(Arc<OutboundRoutingState>);
+
+impl OutboundRoutingRuntime {
+    pub(super) fn new(
+        routing: RoutingState,
+        outbounds: Vec<OutboundSummary>,
+    ) -> Self {
+        let (events, _) = broadcast::channel(256);
+        Self(Arc::new(OutboundRoutingState {
+            updates: Mutex::new(()),
+            publication: RwLock::new(Arc::new(RoutingPublication::new(
+                Arc::new(routing),
+                Arc::new(outbounds),
+            ))),
+            user_domain_access: UserDomainAccessStore::default(),
+            balancer_overrides: RwLock::new(Arc::new(HashMap::new())),
+            events,
+        }))
+    }
+
+    pub(super) fn update_guard(&self) -> MutexGuard<'_, ()> {
+        self.0
+            .updates
+            .lock()
+            .expect("runtime routing update lock poisoned")
+    }
+
+    pub(super) fn routing_publication(&self) -> Arc<RoutingPublication> {
+        Arc::clone(
+            &self
+                .0
+                .publication
+                .read()
+                .expect("runtime routing publication lock poisoned"),
+        )
+    }
+
+    pub(super) fn publish_routing_publication(
+        &self,
+        publication: RoutingPublication,
+    ) {
+        *self
+            .0
+            .publication
+            .write()
+            .expect("runtime routing publication lock poisoned") =
+            Arc::new(publication);
+    }
+
+    /// Replace outbounds while the caller holds `update_guard`.
+    #[cfg(feature = "vless-reverse")]
+    pub(super) fn replace_outbounds_locked(&self, outbounds: Vec<OutboundSummary>) {
+        let current = self.routing_publication();
+        self.publish_routing_publication(RoutingPublication::new(
+            Arc::clone(&current.routing),
+            Arc::new(outbounds),
+        ));
+    }
+
+    pub(super) fn outbound_snapshot(&self) -> Arc<Vec<OutboundSummary>> {
+        Arc::clone(&self.routing_publication().outbounds)
+    }
+
+    #[cfg(feature = "vless-reverse")]
+    pub(super) fn outbound(&self, tag: &str) -> Option<OutboundSummary> {
+        self.routing_publication()
+            .outbounds
+            .iter()
+            .find(|outbound| outbound.tag == tag)
+            .cloned()
+    }
+
+    pub(super) fn routing(&self) -> Arc<RoutingState> {
+        Arc::clone(&self.routing_publication().routing)
+    }
+
+    pub(super) fn balancer_override_snapshot(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(
+            &self
+                .0
+                .balancer_overrides
+                .read()
+                .expect("runtime balancer overrides lock poisoned"),
+        )
+    }
+
+    pub(crate) fn select_outbound_checked(
+        &self,
+        input: &RoutingInput,
+    ) -> Result<Option<OutboundSummary>, String> {
+        self.select_outbound_checked_internal(input, true)
+    }
+
+    pub(crate) fn match_outbound_checked(
+        &self,
+        input: &RoutingInput,
+    ) -> Result<Option<OutboundSummary>, String> {
+        self.select_outbound_checked_internal(input, false)
+    }
+
+    pub(crate) fn routing_domain_strategy(
+        &self,
+    ) -> crate::routing_state::DomainStrategy {
+        self.routing().domain_strategy()
+    }
+
+    pub(crate) fn routing_needs_target_ip_resolution(
+        &self,
+        input: &RoutingInput,
+    ) -> bool {
+        self.routing().needs_target_ip_resolution(input)
+    }
+
+    pub(crate) fn routing_needs_process_lookup(&self, input: &RoutingInput) -> bool {
+        self.routing().needs_process_lookup(input)
+    }
+
+    fn select_outbound_checked_internal(
+        &self,
+        input: &RoutingInput,
+        use_default: bool,
+    ) -> Result<Option<OutboundSummary>, String> {
+        let publication = self.routing_publication();
+        let outbounds = &publication.outbounds;
+        let overrides = self.balancer_override_snapshot();
+        let Some(route) = publication.routing.route_with_balancer_targets(
+            input,
+            outbounds.as_ref(),
+            overrides.as_ref(),
+            &publication.balancer_targets,
+        ) else {
+            if !use_default {
+                return Ok(None);
+            }
+            let selected = outbounds.first().cloned();
+            if let Some(outbound) = selected.as_ref() {
+                self.publish_routing_event(RoutingEvent {
+                    input: input.clone(),
+                    route: RouteMatch {
+                        outbound_tag: outbound.tag.clone(),
+                        outbound_group_tags: Vec::new(),
+                        rule_tag: String::new(),
+                        resolution_error: None,
+                    },
+                });
+            }
+            return Ok(selected);
+        };
+        if let Some(error) = route.resolution_error.clone() {
+            return Err(error);
+        }
+        let selected = outbounds
+            .iter()
+            .find(|outbound| outbound.tag == route.outbound_tag)
+            .cloned()
+            .ok_or_else(|| {
+                format!("routing selected missing outbound {}", route.outbound_tag)
+            })?;
+        self.publish_routing_event(RoutingEvent {
+            input: input.clone(),
+            route,
+        });
+        Ok(Some(selected))
+    }
+
+    fn publish_routing_event(&self, event: RoutingEvent) {
+        let _ = self.0.events.send(event);
+    }
+
+    pub(super) fn subscribe_routing_events(
+        &self,
+    ) -> broadcast::Receiver<RoutingEvent> {
+        self.0.events.subscribe()
+    }
+
+    pub(super) fn publish_observed_routing_event(&self, event: RoutingEvent) {
+        self.publish_routing_event(event);
+    }
+
+    pub(super) fn balancer_overrides(&self) -> HashMap<String, String> {
+        self.balancer_override_snapshot().as_ref().clone()
+    }
+
+    pub(super) fn balancer_override(&self, tag: &str) -> Option<String> {
+        self.balancer_override_snapshot().get(tag).cloned()
+    }
+
+    pub(super) fn set_balancer_override(
+        &self,
+        balancer_tag: impl Into<String>,
+        outbound_tag: impl Into<String>,
+    ) {
+        let mut current = self
+            .0
+            .balancer_overrides
+            .write()
+            .expect("runtime balancer overrides lock poisoned");
+        let mut next = current.as_ref().clone();
+        next.insert(balancer_tag.into(), outbound_tag.into());
+        *current = Arc::new(next);
+    }
+
+    pub(super) fn remove_balancer_override(&self, tag: &str) -> bool {
+        let mut current = self
+            .0
+            .balancer_overrides
+            .write()
+            .expect("runtime balancer overrides lock poisoned");
+        let mut next = current.as_ref().clone();
+        let removed = next.remove(tag).is_some();
+        if removed {
+            *current = Arc::new(next);
+        }
+        removed
+    }
+
+    pub(super) fn remove_outbound(&self, tag: &str) -> Option<OutboundSummary> {
+        let _update = self.update_guard();
+        self.remove_outbound_locked(tag)
+    }
+
+    /// Update the published outbound list while the caller holds `update_guard`.
+    /// Used by Reverse portal lifecycle so registry and route publication remain
+    /// serialized as one operation.
+    pub(super) fn remove_outbound_locked(
+        &self,
+        tag: &str,
+    ) -> Option<OutboundSummary> {
+        let current = self.routing_publication();
+        let mut outbounds = current.outbounds.as_ref().clone();
+        let index = outbounds.iter().position(|outbound| outbound.tag == tag)?;
+        let removed = outbounds.remove(index);
+        current.routing.remove_observation(tag);
+        self.publish_routing_publication(RoutingPublication::new(
+            Arc::clone(&current.routing),
+            Arc::new(outbounds),
+        ));
+        Some(removed)
+    }
+
+    pub(super) fn add_outbound(
+        &self,
+        outbound: OutboundSummary,
+    ) -> Result<(), String> {
+        let _update = self.update_guard();
+        self.add_outbound_locked(outbound)
+    }
+
+    /// Update the published outbound list while the caller holds `update_guard`.
+    pub(super) fn add_outbound_locked(
+        &self,
+        outbound: OutboundSummary,
+    ) -> Result<(), String> {
+        let current = self.routing_publication();
+        if current
+            .outbounds
+            .iter()
+            .any(|item| item.tag == outbound.tag)
+        {
+            return Err(format!("outbound {} already exists", outbound.tag));
+        }
+        let mut outbounds = current.outbounds.as_ref().clone();
+        outbounds.push(outbound);
+        self.publish_routing_publication(RoutingPublication::new(
+            Arc::clone(&current.routing),
+            Arc::new(outbounds),
+        ));
+        Ok(())
+    }
+
+    pub(super) fn replace_routing(&self, routing: RoutingState) {
+        let _update = self.update_guard();
+        let current = self.routing_publication();
+        self.publish_routing_against(&current, routing);
+    }
+
+    pub(super) fn with_routing_mut<R, F>(&self, mutator: F) -> R
+    where
+        F: FnOnce(&mut RoutingState) -> R,
+    {
+        let _update = self.update_guard();
+        let current = self.routing_publication();
+        let mut next = (*current.routing).clone();
+        let result = mutator(&mut next);
+        self.publish_routing_against(&current, next);
+        result
+    }
+
+    fn publish_routing_against(
+        &self,
+        current: &RoutingPublication,
+        mut routing: RoutingState,
+    ) {
+        routing.inherit_observations_from(&current.routing);
+        self.publish_routing_publication(RoutingPublication::new(
+            Arc::new(routing),
+            Arc::clone(&current.outbounds),
+        ));
+    }
+
+    pub(super) fn record_outbound_observation(
+        &self,
+        tag: impl Into<String>,
+        observation: OutboundObservation,
+    ) {
+        self.routing().record_observation(tag, observation);
+    }
+
+    pub(super) fn record_passive_outbound_observation(
+        &self,
+        tag: impl Into<String>,
+        observation: OutboundObservation,
+    ) {
+        self.routing().record_passive_observation(tag, observation);
+    }
+
+    pub(super) fn outbound_observation(
+        &self,
+        tag: &str,
+    ) -> Option<OutboundObservation> {
+        self.routing().observation(tag)
+    }
+
+    pub(super) fn outbound_observations(
+        &self,
+    ) -> HashMap<String, OutboundObservation> {
+        self.routing().observations()
+    }
+
+    pub(super) fn active_outbound_observations(
+        &self,
+    ) -> HashMap<String, OutboundObservation> {
+        self.routing().active_observations()
+    }
+
+    pub(crate) fn record_user_domain_dns_failure(&self) {
+        self.0.user_domain_access.record_dns_failure();
+    }
+
+    pub(crate) fn allows_user_domain_access_with_context(
+        &self,
+        identity: &str,
+        target_domain: &str,
+        audit_context: UserDomainAccessAuditContext<'_>,
+    ) -> bool {
+        self.0.user_domain_access.allows_with_context(
+            identity,
+            target_domain,
+            audit_context,
+        )
+    }
+
+    pub(crate) fn allows_user_domain_access_with_identities_and_context(
+        &self,
+        identities: &[String],
+        target_domain: &str,
+        audit_context: UserDomainAccessAuditContext<'_>,
+    ) -> bool {
+        self.0
+            .user_domain_access
+            .allows_with_identities_and_context(
+                identities,
+                target_domain,
+                audit_context,
+            )
+    }
+
+    pub(super) fn apply_user_domain_publication(
+        &self,
+        publication: UserDomainAccessPublication,
+    ) -> Result<UserDomainAccessRevision, UserDomainAccessFailure> {
+        self.0.user_domain_access.apply(publication)
+    }
+
+    pub(super) fn rollback_user_domain_policy(
+        &self,
+        version: u64,
+    ) -> Result<UserDomainAccessRevision, UserDomainAccessFailure> {
+        self.0.user_domain_access.rollback(version)
+    }
+
+    pub(super) fn user_domain_policy_status(&self) -> UserDomainAccessStatus {
+        self.0.user_domain_access.status()
+    }
+
+    pub(super) fn user_domain_audit_events(
+        &self,
+        limit: usize,
+    ) -> Vec<UserDomainAccessAuditEvent> {
+        self.0.user_domain_access.audit_events(limit)
+    }
+
+    #[cfg(test)]
+    pub(super) fn allows_user_domain_access(
+        &self,
+        identity: &str,
+        target_domain: &str,
+    ) -> bool {
+        self.0.user_domain_access.allows(identity, target_domain)
+    }
+
+    #[cfg(test)]
+    pub(super) fn allows_user_domain_access_with_identities(
+        &self,
+        identities: &[String],
+        target_domain: &str,
+    ) -> bool {
+        self.0
+            .user_domain_access
+            .allows_with_identities(identities, target_domain)
+    }
+}
