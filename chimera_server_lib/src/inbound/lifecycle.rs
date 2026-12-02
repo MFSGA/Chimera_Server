@@ -4,7 +4,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     beginning::start_bound_servers, config::server_config::ServerConfig,
-    runtime::RuntimeState,
+    runtime::DataPlaneRuntime,
 };
 
 use super::{
@@ -239,7 +239,7 @@ impl Drop for ConfiguredStartingGuard {
 
 pub(super) struct AlterRecoveryGuard {
     manager: Arc<InboundManager>,
-    runtime: RuntimeState,
+    runtime: DataPlaneRuntime,
     tag: String,
     generation: u64,
     original: Option<ServerConfig>,
@@ -248,7 +248,7 @@ pub(super) struct AlterRecoveryGuard {
 impl AlterRecoveryGuard {
     pub(super) fn new(
         manager: Arc<InboundManager>,
-        runtime: RuntimeState,
+        runtime: DataPlaneRuntime,
         tag: String,
         generation: u64,
         original: ServerConfig,
@@ -597,7 +597,7 @@ impl InboundManager {
 
     async fn recover_cancelled_alter(
         &self,
-        runtime: RuntimeState,
+        runtime: DataPlaneRuntime,
         tag: String,
         generation: u64,
         original: ServerConfig,
@@ -625,7 +625,7 @@ impl InboundManager {
             return;
         }
 
-        match start_bound_servers(original.clone(), runtime.data_plane()).await {
+        match start_bound_servers(original.clone(), runtime).await {
             Ok(bound) => {
                 let handles = bound.into_handles();
                 let pending = PendingTasks::new(handles);

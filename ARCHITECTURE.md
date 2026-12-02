@@ -886,13 +886,20 @@ inbound manager 和 control 管理边界保留。`start_bound_servers` 直接接
 操作，同时复用同一个共享 resolver、策略、用户运行时存储和连接任务 owner。该切片不改变
 listener bind、协议握手、路由、计量或关闭语义。
 
-2026-12-02 边界收窄复核：生产 inbound 启动、动态 add/alter 和取消恢复路径现在都把
-`DataPlaneRuntime` 传给 `start_bound_servers`。验证：`cargo check -p chimera_server_lib
---all-features --locked`；`cargo test -p chimera_server_lib --lib beginning:: --locked`
-（75 passed）；`cargo test -p chimera_server_lib --lib inbound:: --locked`（26 passed）；
+2026-12-02 边界收窄复核：`InboundManager` 的配置启动、动态 add/alter 和取消恢复方法也改为
+只接收 `DataPlaneRuntime`；需要异步回滚的调用由 `Arc<InboundManager>` 保持 manager 所有权。
+`RuntimeState` 继续持有服务级状态和组装 control plane，但不再流入 inbound lifecycle 方法或
+listener factory。manager 内的 generation、reservation、task publication、rollback、stop
+顺序均未改变。验证：`cargo check -p chimera_server_lib --all-features --locked`；
+`cargo check -p chimera_server_lib --no-default-features --features api --locked`；
+`cargo test -p chimera_server_lib --lib beginning:: --locked`（75 passed）；
+`cargo test -p chimera_server_lib --lib inbound:: --locked`（26 passed）；
 `cargo test -p chimera_server_lib --lib --locked`（1365 passed，4 ignored）；app 的
-`minimal-vless` 与 `minimal-vless-tls` locked checks；以及全 workspace all-targets/all-features
-Clippy，均通过。QUIC/mKCP 的真实客户端互通仍需按受影响组合单独验证。
+`cargo check -p chimera_server_app --no-default-features --features minimal-vless --locked`、
+`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls --locked`；
+以及 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`，均通过。
+两种 minimal app check 和 no-VLESS API check 有 feature-disabled unused/dead-code warnings。
+QUIC/mKCP 的真实客户端互通仍需按受影响组合单独验证。
 
 2026-09-16 observatory 能力边界决策：后台 routing observatory 现在接收 `DataPlaneRuntime`，
 通过窄接口读取 outbound 快照、查询观测结果并发布主动探测结果；探测目标连接复用数据面

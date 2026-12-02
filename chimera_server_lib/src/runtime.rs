@@ -581,7 +581,7 @@ impl RuntimeState {
         self.data_plane
             .0
             .inbound_manager
-            .alter_users(self.clone(), tag, update_config, update_vless_users)
+            .alter_users(self.data_plane(), tag, update_config, update_vless_users)
             .await
     }
 
@@ -632,7 +632,12 @@ impl RuntimeState {
         self.data_plane
             .0
             .inbound_manager
-            .alter_vmess_users(self.clone(), tag, update_config, update_vmess_users)
+            .alter_vmess_users(
+                self.data_plane(),
+                tag,
+                update_config,
+                update_vmess_users,
+            )
             .await
     }
 
@@ -652,7 +657,7 @@ impl RuntimeState {
             .0
             .inbound_manager
             .alter_trojan_users(
-                self.clone(),
+                self.data_plane(),
                 tag,
                 update_config,
                 update_trojan_users,
@@ -676,7 +681,7 @@ impl RuntimeState {
             .0
             .inbound_manager
             .alter_hysteria_users(
-                self.clone(),
+                self.data_plane(),
                 tag,
                 update_config,
                 update_hysteria_users,
@@ -700,7 +705,7 @@ impl RuntimeState {
             .0
             .inbound_manager
             .alter_shadowsocks_users(
-                self.clone(),
+                self.data_plane(),
                 tag,
                 update_config,
                 update_shadowsocks_users,
