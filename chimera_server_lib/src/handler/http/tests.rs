@@ -98,7 +98,7 @@ async fn http_handshake_policy_covers_first_byte_like_xray() {
     let handler = HttpTcpServerHandler::new(Vec::new(), false, "http-policy")
         .with_user_level(7);
     let context = TcpServerConnectionContext {
-        runtime: Some(runtime.data_plane()),
+        handshake_runtime: Some(runtime.data_plane().inbound_handshake_runtime()),
         ..TcpServerConnectionContext::default()
     };
     assert_eq!(
