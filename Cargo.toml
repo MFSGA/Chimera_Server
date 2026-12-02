@@ -18,6 +18,7 @@ members = [
     "chimera_grpc_wire",
     "chimera_trojan_udp_wire",
     "chimera_socket",
+    "chimera_mcp",
     "chimera_server_proto",
     "chimera_server_app",
     "chimera_server_lib",
@@ -58,6 +59,7 @@ chimera_vless_wire = { path = "chimera_vless_wire", version = "*" }
 chimera_grpc_wire = { path = "chimera_grpc_wire", version = "*" }
 chimera_trojan_udp_wire = { path = "chimera_trojan_udp_wire", version = "*" }
 chimera_socket = { path = "chimera_socket", version = "*" }
+chimera_mcp = { path = "chimera_mcp", version = "*" }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 

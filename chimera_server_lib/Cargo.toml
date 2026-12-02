@@ -21,6 +21,7 @@ chimera_vless_wire = { workspace = true, optional = true }
 chimera_grpc_wire = { workspace = true, optional = true }
 chimera_trojan_udp_wire = { workspace = true, optional = true }
 chimera_socket = { workspace = true }
+chimera_mcp = { workspace = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -493,6 +493,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_mcp"
+version = "26.10.26"
+dependencies = [
+ "axum",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "chimera_mkcp"
 version = "26.10.26"
 dependencies = [
@@ -556,6 +568,7 @@ dependencies = [
  "bytes",
  "chimera_server_lib",
  "clap",
+ "futures",
  "h2",
  "http",
  "hyper-util",
@@ -568,6 +581,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-tungstenite",
  "tonic",
  "tonic-prost",
  "tower",
@@ -590,6 +604,7 @@ dependencies = [
  "chimera_address",
  "chimera_geodata",
  "chimera_grpc_wire",
+ "chimera_mcp",
  "chimera_mkcp",
  "chimera_proxy_protocol",
  "chimera_reality",

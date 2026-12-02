@@ -466,10 +466,11 @@ async fn shutdown_server_runtime(
 
 #[cfg(test)]
 mod tests {
-    use super::{ServerServiceTask, wait_for_service_task};
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
+    use super::shutdown_server_runtime;
     use super::{
-        ServerStartupConfig, shutdown_server_runtime, start_server_resources,
+        ServerServiceTask, ServerStartupConfig, start_server_resources,
+        wait_for_service_task,
     };
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
     use crate::tun_gateway::TunGatewayPlan;
@@ -481,11 +482,14 @@ mod tests {
             def::TunGatewayConfig,
             server_config::{ServerConfig, ServerProxyConfig, SocksUserStore},
         },
-        runtime::RuntimeState,
+    };
+    use crate::{
+        config::def::MetricsConfig, mcp::McpServerConfig, runtime::RuntimeState,
     };
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
+    use std::net::IpAddr;
     use std::{
-        net::{IpAddr, Ipv4Addr, TcpListener},
+        net::{Ipv4Addr, TcpListener},
         time::Duration,
     };
 
@@ -497,6 +501,55 @@ mod tests {
 
         assert!(wait_for_service_task(&mut services).await.is_ok());
         assert!(services[0].joined);
+    }
+
+    #[tokio::test]
+    async fn startup_failure_rolls_back_mcp_listener() {
+        let reserved_mcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve MCP listener port");
+        let mcp_addr = reserved_mcp.local_addr().expect("MCP address");
+        let occupied_metrics = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("occupy metrics listener port");
+        let metrics_addr = occupied_metrics.local_addr().expect("metrics address");
+        drop(reserved_mcp);
+
+        let runtime_state = RuntimeState::new(Vec::new(), Vec::new());
+        let result = start_server_resources(
+            &runtime_state,
+            ServerStartupConfig {
+                mcp: Some(McpServerConfig {
+                    listen: mcp_addr,
+                    path: "/mcp".into(),
+                    update_interval: Duration::from_millis(20),
+                }),
+                mcp_configured_without_listen: false,
+                metrics: Some(MetricsConfig {
+                    listen: Some(metrics_addr.to_string()),
+                    tag: None,
+                }),
+                skip_inbound_tag: None,
+                observatory: None,
+                burst_observatory: None,
+                api: None,
+                #[cfg(feature = "api")]
+                api_listen: None,
+                #[cfg(feature = "vless-reverse")]
+                reverse_bridge_plans: Vec::new(),
+                #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
+                tun_gateway: None,
+                #[cfg(all(feature = "xray-tun", target_os = "linux"))]
+                xray_tuns: Vec::new(),
+            },
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "occupied metrics listener must fail startup"
+        );
+        tokio::net::TcpListener::bind(mcp_addr)
+            .await
+            .expect("MCP listener must be released after startup rollback");
     }
 
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
