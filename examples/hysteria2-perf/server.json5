@@ -1,0 +1,41 @@
+{
+  "inbounds": [
+    {
+      "tag": "hy2-perf",
+      "listen": "127.0.0.1",
+      "port": 8443,
+      "protocol": "hysteria",
+      "settings": {
+        "version": 2,
+        "users": [
+          {
+            "auth": "replace-with-a-benchmark-secret",
+            "email": "hy2-perf"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "hysteria",
+        "security": "tls",
+        "hysteriaSettings": {
+          "version": 2
+        },
+        "tlsSettings": {
+          "alpn": ["h3"],
+          "certificates": [
+            {
+              "certificateFile": "/absolute/path/to/server.crt",
+              "keyFile": "/absolute/path/to/server.key"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}

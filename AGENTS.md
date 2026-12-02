@@ -201,6 +201,7 @@ Paths below are relative to the repository root.
 | `chimera_server_lib/src/tls_client_hello.rs`, `chimera_server_lib/src/handler/tls_deframer.rs` | Internal facades for the TLS wire crate |
 | `chimera_server_proto/src/lib.rs`, `chimera_server_lib/src/grpc/proto.rs` | Generated management wire types and the server compatibility facade |
 | `chimera_cli/` | CLI utilities |
+| `chimera_hysteria2_server/` | Dedicated Hysteria2 performance-test server binary and example configuration |
 | `chimera_tcp_reality_server/` | Dedicated TCP REALITY server crate |
 | `chimera_server_lib/tests/`, `chimera_server_app/tests/` | Integration tests |
 | `chimera_server_lib/src/config/README.md`, `examples/xray-compatible/` | Configuration documentation and examples |
@@ -319,7 +320,7 @@ Paths below are relative to the repository root.
 Run commands from the repository root unless stated otherwise. The root workspace contains
 `chimera_address`, `chimera_stream`, `chimera_user_domain`, `chimera_traffic`, `chimera_resolver`,
 `chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_server_config`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
-and `chimera_tcp_reality_server`.
+`chimera_hysteria2_server`, and `chimera_tcp_reality_server`.
 `--all-features` enables all features of selected packages; it is not the default feature set.
 
 For Rust changes, run formatting, Clippy, and the smallest meaningful tests:

@@ -493,6 +493,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_hysteria2_server"
+version = "26.10.26"
+dependencies = [
+ "chimera_server_lib",
+ "clap",
+ "tokio",
+]
+
+[[package]]
 name = "chimera_mcp"
 version = "26.10.26"
 dependencies = [
