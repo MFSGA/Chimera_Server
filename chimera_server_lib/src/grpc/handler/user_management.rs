@@ -480,7 +480,6 @@ impl HandlerServiceImpl {
         }
     }
 
-    #[cfg(any(feature = "hysteria", feature = "wireguard"))]
     pub(super) fn apply_add_user_to_protocol(
         &self,
         protocol: &mut ServerProxyConfig,
@@ -736,7 +735,10 @@ impl HandlerServiceImpl {
         protocol: &mut ServerProxyConfig,
         operation: proto::xray::app::proxyman::command::RemoveUserOperation,
     ) -> Result<(), Status> {
+        #[cfg(feature = "wireguard")]
         let wireguard = matches!(protocol, ServerProxyConfig::WireGuard { .. });
+        #[cfg(not(feature = "wireguard"))]
+        let wireguard = false;
         let email = if wireguard {
             operation.email.as_str()
         } else {

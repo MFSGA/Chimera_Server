@@ -235,6 +235,7 @@ Hysteria2 is therefore **not currently release-blocked by the previously observe
 
 | Area | Current status |
 | --- | --- |
+| VLESS HandlerService with reduced features | Partial: on Linux, an app built with `--no-default-features --features minimal-vless,chimera_server_lib/api` passed `grpc_vless_multi_user_compat_with_xray_core` against local Xray 26.9.9. Both sides successfully queried, added and removed users, with the expected user sets and counts changing 2→3→2. The feature graph contains `vless` and `api` without the full protocol set. This does not establish other management operations, traffic forwarding or platform coverage; current CI does not execute this reduced API combination. |
 | 3x-ui metrics `/debug/vars` | Runtime-covered by the `3x-ui-default-api.json5` process e2e. The endpoint returns Xray-shaped traffic and outbound-observation data. Linux memory history uses process RSS/virtual-size approximations; Go heap/GC equivalence and the `metrics.tag` outbound path are not implemented. |
 | VLESS + TCP + REALITY + Vision | Runtime and ignored real-client matrices exist; not re-run as release evidence in this round. |
 | VLESS + XHTTP + none/TLS/REALITY | Ordinary XHTTP protocol/security matrices pass; the routing goal has real Xray 26.2.6/Linux allow/reject certification for XHTTP over TCP with `none` and TLS, plus Xray 26.9.9/Linux allow/reject and direct-IP audit certification for XHTTP/3 over TLS (`stream-one`, `packet-up`, and `stream-up`) and XHTTP + REALITY over TCP. |

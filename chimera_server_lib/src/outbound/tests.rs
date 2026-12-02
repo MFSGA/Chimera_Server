@@ -29,7 +29,7 @@ use std::convert::Infallible;
 ))]
 use std::time::Duration;
 use tokio::io::AsyncReadExt as _;
-#[cfg(feature = "grpc_transport")]
+#[cfg(all(feature = "grpc_transport", feature = "trojan"))]
 use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(feature = "trojan")]
@@ -158,7 +158,7 @@ fn socks_outbound(
     }
 }
 
-#[cfg(feature = "grpc_transport")]
+#[cfg(all(feature = "grpc_transport", feature = "trojan"))]
 async fn serve_test_grpc_trojan<IO>(
     io: IO,
     expected_authority: &str,
