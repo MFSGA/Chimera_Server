@@ -95,8 +95,8 @@ x509-parser = { version = "0.18", optional = true }
 # implemented and packet-tested on Linux; widen after target-specific adapters
 # and packet/lifecycle checks exist for another maintained OS.
 [target.'cfg(target_os = "linux")'.dependencies]
+chimera_tun_linux = { workspace = true, optional = true }
 watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", package = "watfaq-netstack", optional = true }
-rtnetlink = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
@@ -121,7 +121,7 @@ vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire", "chimera_server_conf
 vless-reverse = ["vless", "dep:chimera_reverse_mux_wire"]
 vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire", "chimera_server_config/vmess"]
 wireguard = ["dep:boringtun", "dep:tun", "chimera_server_config/wireguard"]
-tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:rtnetlink"]
+tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:chimera_tun_linux"]
 tun-gateway = ["tun-runtime"]
 xray-tun = ["tun-runtime", "chimera_server_config/xray-tun"]
 tuic = ["dashmap", "lru", "uuid", "chimera_server_config/tuic"]

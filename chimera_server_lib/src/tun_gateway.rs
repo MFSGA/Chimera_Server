@@ -30,6 +30,18 @@ use crate::{
     session::dispatcher::process_stream_with_context,
 };
 #[cfg(feature = "xray-tun")]
+use chimera_tun_linux::TunInterfaceAddress;
+use chimera_tun_linux::{
+    IpPrefix, ManagedTunAddresses, ManagedTunRouting, ManagedTunSystemRoutes,
+    TunNetlinkError,
+};
+#[cfg(any(feature = "tun-gateway", test))]
+use chimera_tun_linux::{configure_ipv6_tun_address, install_tun_routing};
+#[cfg(feature = "xray-tun")]
+use chimera_tun_linux::{
+    install_xray_tun_addresses, install_xray_tun_system_routes,
+};
+#[cfg(feature = "xray-tun")]
 use rand::RngExt as _;
 use tokio::task::JoinHandle;
 use tokio::{
@@ -38,16 +50,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use watfaq_netstack::{NetStack, Packet, TcpStream};
-
-mod system;
-
-use system::{ManagedTunAddresses, ManagedTunRouting, ManagedTunSystemRoutes};
-#[cfg(any(feature = "tun-gateway", test))]
-use system::{
-    TunIpv6AddressConfigureError, configure_ipv6_tun_address, install_tun_routing,
-};
-#[cfg(feature = "xray-tun")]
-use system::{install_xray_tun_addresses, install_xray_tun_system_routes};
 
 #[cfg(test)]
 const NETSTACK_MTU: usize = 1500;
@@ -67,37 +69,6 @@ const MAX_MANAGED_TUN_PREFIXES: usize = 128;
 const DEFAULT_TUN_ROUTE_TABLE: u32 = 10_001;
 #[cfg(any(feature = "tun-gateway", test))]
 const DEFAULT_TUN_ROUTE_RULE_PRIORITY: u32 = 10_001;
-
-#[cfg(any(feature = "tun-gateway", feature = "xray-tun", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum IpPrefix {
-    V4(Ipv4Addr, u8),
-    V6(Ipv6Addr, u8),
-}
-
-#[cfg(any(feature = "tun-gateway", test))]
-impl IpPrefix {
-    fn contains(self, address: IpAddr) -> bool {
-        match (self, address) {
-            (Self::V4(network, prefix), IpAddr::V4(address)) => {
-                let mask = u32::MAX << (32 - prefix);
-                u32::from(network) == u32::from(address) & mask
-            }
-            (Self::V6(network, prefix), IpAddr::V6(address)) => {
-                let mask = u128::MAX << (128 - prefix);
-                u128::from(network) == u128::from(address) & mask
-            }
-            _ => false,
-        }
-    }
-
-    fn family(self) -> u8 {
-        match self {
-            Self::V4(..) => 4,
-            Self::V6(..) => 6,
-        }
-    }
-}
 
 #[cfg(any(feature = "tun-gateway", test))]
 fn parse_managed_prefix(value: &str, field: &str) -> Result<IpPrefix, String> {
@@ -184,6 +155,57 @@ impl std::error::Error for TunDeviceCreateError {
 }
 
 #[cfg(any(feature = "tun-gateway", test))]
+#[derive(Debug)]
+struct TunIpv6AddressConfigureError {
+    device_name: String,
+    address: Ipv6Addr,
+    prefix_len: u8,
+    source: std::io::Error,
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl TunIpv6AddressConfigureError {
+    fn new(
+        device_name: String,
+        address: Ipv6Addr,
+        prefix_len: u8,
+        source: std::io::Error,
+    ) -> Self {
+        Self {
+            device_name,
+            address,
+            prefix_len,
+            source,
+        }
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl std::fmt::Display for TunIpv6AddressConfigureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "failed to configure tunGateway IPv6 address {}/{} on {}: {}",
+            self.address, self.prefix_len, self.device_name, self.source
+        )
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl std::error::Error for TunIpv6AddressConfigureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn map_tun_netlink_error(error: TunNetlinkError) -> Error {
+    match error {
+        TunNetlinkError::InvalidConfig(message) => Error::InvalidConfig(message),
+        TunNetlinkError::Io(error) => Error::Io(error),
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct TunGatewayPlan {
     name: String,
@@ -207,12 +229,6 @@ use crate::{
     config::def::{InboudItem, XrayTunConfig},
     config::server_config::collect_sniffing_config,
 };
-
-#[derive(Debug, Clone, Copy)]
-struct TunInterfaceAddress {
-    address: IpAddr,
-    prefix_len: u8,
-}
 
 #[cfg(feature = "xray-tun")]
 #[derive(Debug, Clone)]
@@ -735,7 +751,16 @@ pub(crate) async fn start_server(
                 )))
             })?;
     }
-    let managed_routing = install_tun_routing(&plan).await?;
+    let managed_routing = install_tun_routing(
+        &plan.name,
+        plan.route_input_interface.as_deref(),
+        &plan.routes,
+        &plan.route_from,
+        plan.route_table,
+        plan.route_rule_priority,
+    )
+    .await
+    .map_err(map_tun_netlink_error)?;
     tracing::info!(
         tun_name = %plan.name,
         address = %format_args!("{}/{}", plan.address, plan.prefix_len),
@@ -809,8 +834,15 @@ pub(crate) async fn start_xray_tun_server(
             },
         ))
     })?;
-    let addresses = install_xray_tun_addresses(&plan).await?;
-    let system_routes = match install_xray_tun_system_routes(&plan).await {
+    let addresses = install_xray_tun_addresses(&plan.name, &plan.gateway)
+        .await
+        .map_err(map_tun_netlink_error)?;
+    let system_routes = match install_xray_tun_system_routes(
+        &plan.name,
+        &plan.system_routes,
+    )
+    .await
+    {
         Ok(routes) => routes,
         Err(error) => {
             if let Some(addresses) = addresses
@@ -818,7 +850,7 @@ pub(crate) async fn start_xray_tun_server(
             {
                 tracing::error!(%cleanup_error, "failed to roll back Xray TUN addresses after route setup error");
             }
-            return Err(error);
+            return Err(map_tun_netlink_error(error));
         }
     };
     tracing::info!(
@@ -1483,40 +1515,6 @@ mod tests {
         assert_eq!(plan.mtu, 1500);
         assert!(plan.gateway.is_empty());
         assert_eq!(plan.user_level, 0);
-    }
-
-    #[cfg(feature = "xray-tun")]
-    #[test]
-    fn xray_tun_auto_routes_use_main_table_and_xray_metric() {
-        use rtnetlink::packet_route::{AddressFamily, route::RouteAttribute};
-
-        let route = system::build_xray_system_route(
-            IpPrefix::V4("192.0.2.0".parse().unwrap(), 24),
-            42,
-        );
-        assert_eq!(route.header.address_family, AddressFamily::Inet);
-        assert_eq!(route.header.table, 254);
-        assert_eq!(route.header.destination_prefix_length, 24);
-        assert!(route.attributes.contains(&RouteAttribute::Destination(
-            rtnetlink::packet_route::route::RouteAddress::Inet(
-                "192.0.2.0".parse().unwrap()
-            )
-        )));
-        assert!(route.attributes.contains(&RouteAttribute::Oif(42)));
-        assert!(route.attributes.contains(&RouteAttribute::Priority(1)));
-
-        let default_route = system::build_xray_system_route(
-            IpPrefix::V6(Ipv6Addr::UNSPECIFIED, 0),
-            43,
-        );
-        assert_eq!(default_route.header.address_family, AddressFamily::Inet6);
-        assert_eq!(default_route.header.destination_prefix_length, 0);
-        assert!(default_route.attributes.contains(&RouteAttribute::Oif(43)));
-        assert!(
-            default_route
-                .attributes
-                .contains(&RouteAttribute::Priority(1))
-        );
     }
 
     #[cfg(feature = "xray-tun")]
