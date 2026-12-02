@@ -718,11 +718,23 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
     let (echo_addr, target_accepts) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
+    let valid_socks_port = loop {
+        let port = free_localhost_port();
+        if port != xray_socks_port
+            && port != chimera_port
+            && port != echo_addr.port()
+        {
+            break port;
+        }
+    };
     let cert_path = workspace.join("cert/cert.pem");
     let key_path = workspace.join("cert/key.pem");
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera-tls-vision-wrong-uuid.json");
     let xray_config_path = work_dir.join("xray-tls-vision-wrong-uuid-client.json");
+    let valid_config_path = work_dir.join("xray-tls-vision-valid-uuid-client.json");
+    let valid_work_dir = work_dir.join("valid-client");
+    fs::create_dir_all(&valid_work_dir).expect("create valid client log directory");
 
     write_json(
         &chimera_config_path,
@@ -754,48 +766,61 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
             }],
             "outbounds": [{
                 "tag": "direct",
-                "protocol": "freedom"
-            }]
-        }),
-    );
-    write_json(
-        &xray_config_path,
-        json!({
-            "log": {"loglevel": "warning"},
-            "inbounds": [{
-                "listen": "127.0.0.1",
-                "port": xray_socks_port,
-                "protocol": "socks",
-                "tag": "socks-in",
-                "settings": {"auth": "noauth"}
-            }],
-            "outbounds": [{
-                "tag": "to-chimera",
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": WRONG_TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
-                },
-                "streamSettings": {
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
                     "network": "tcp",
-                    "security": "tls",
-                    "tlsSettings": {
-                        "serverName": "localhost",
-                        "pinnedPeerCertSha256": pinned_peer_cert_sha256
-                    }
-                }
+                    "port": echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
             }]
         }),
     );
+    let mut xray_config = json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": xray_socks_port,
+            "protocol": "socks",
+            "tag": "socks-in",
+            "settings": {"auth": "noauth"}
+        }],
+        "outbounds": [{
+            "tag": "to-chimera",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "users": [{
+                        "id": WRONG_TEST_UUID,
+                        "encryption": "none",
+                        "flow": "xtls-rprx-vision"
+                    }]
+                }]
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "localhost",
+                    "pinnedPeerCertSha256": pinned_peer_cert_sha256
+                }
+            }
+        }]
+    });
+    write_json(&xray_config_path, xray_config.clone());
+    xray_config["inbounds"][0]["port"] = json!(valid_socks_port);
+    xray_config["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
+        json!(TEST_UUID);
+    write_json(&valid_config_path, xray_config);
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "error")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
 
@@ -803,14 +828,32 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port)));
     xray.assert_running();
 
+    let mut valid_xray = start_xray(&workspace, &valid_work_dir, &valid_config_path);
+    let valid_socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, valid_socks_port));
+    wait_for_tcp(valid_socks_addr);
+    valid_xray.assert_running();
+    assert_socks5_echo(
+        valid_socks_addr,
+        echo_addr,
+        b"valid UUID through TLS Vision",
+    );
+    wait_for_counter(&target_accepts, 1);
+
     assert_socks5_echo_does_not_succeed(
         SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port)),
         echo_addr,
     );
-    thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !read_lossy(&chimera.stderr_path).contains("invalid VLESS user id") {
+        assert!(
+            Instant::now() < deadline,
+            "Chimera must report the VLESS authentication rejection"
+        );
+        thread::sleep(CONNECT_RETRY_INTERVAL);
+    }
     assert_eq!(
         target_accepts.load(Ordering::SeqCst),
-        0,
+        1,
         "wrong VLESS UUID must be rejected before Chimera dials the requested target"
     );
     chimera.assert_running();
