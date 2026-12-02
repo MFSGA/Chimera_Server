@@ -76,9 +76,9 @@ impl Drop for BoundInboundTasks {
 
 pub(crate) async fn start_bound_servers(
     config: ServerConfig,
-    runtime: RuntimeState,
+    runtime: DataPlaneRuntime,
 ) -> std::io::Result<BoundInboundTasks> {
-    start_server_tasks(config, runtime.data_plane())
+    start_server_tasks(config, runtime)
         .await
         .map(BoundInboundTasks::new)
 }
@@ -88,7 +88,9 @@ pub async fn start_servers(
     config: ServerConfig,
     runtime: RuntimeState,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    Ok(start_bound_servers(config, runtime).await?.into_handles())
+    Ok(start_bound_servers(config, runtime.data_plane())
+        .await?
+        .into_handles())
 }
 
 async fn start_server_tasks(
