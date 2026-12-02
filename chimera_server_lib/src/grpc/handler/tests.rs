@@ -3411,6 +3411,40 @@ async fn handler_alter_inbound_rejects_socks_user_manager_operations() {
     assert_eq!(err.message(), ERR_PROXY_NOT_USER_MANAGER);
 }
 
+#[cfg(any(
+    not(feature = "vless"),
+    not(feature = "vmess"),
+    not(feature = "trojan")
+))]
+#[test]
+fn handler_rejects_uncompiled_inbound_protocols() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    let unavailable = [
+        #[cfg(not(feature = "vless"))]
+        "xray.proxy.vless.inbound.Config",
+        #[cfg(not(feature = "vmess"))]
+        "xray.proxy.vmess.inbound.Config",
+        #[cfg(not(feature = "trojan"))]
+        "xray.proxy.trojan.ServerConfig",
+    ];
+
+    for protocol_type in unavailable {
+        let config = proto::xray::common::serial::TypedMessage {
+            r#type: protocol_type.to_string(),
+            value: Vec::new(),
+        };
+        let error = service
+            .parse_add_inbound_protocol(&config)
+            .expect_err("uncompiled inbound must be rejected");
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(
+            error
+                .message()
+                .contains("unsupported inbound proxy settings type")
+        );
+    }
+}
+
 #[cfg(feature = "trojan")]
 #[test]
 fn trojan_user_reads_hide_empty_email_and_preserve_level() {

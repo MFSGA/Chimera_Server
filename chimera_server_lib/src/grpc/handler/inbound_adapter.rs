@@ -289,7 +289,7 @@ impl HandlerServiceImpl {
         })
     }
 
-    #[cfg(feature = "vless")]
+    #[cfg(feature = "vmess")]
     pub(super) fn parse_vmess_inbound_config(
         &self,
         config: VmessInboundConfigPayload,
@@ -345,7 +345,7 @@ impl HandlerServiceImpl {
         })
     }
 
-    #[cfg(feature = "vmess")]
+    #[cfg(feature = "shadowsocks")]
     pub(super) fn parse_shadowsocks_user(
         &self,
         protocol: &ServerProxyConfig,
@@ -452,7 +452,7 @@ impl HandlerServiceImpl {
         }
     }
 
-    #[cfg(feature = "shadowsocks")]
+    #[cfg(feature = "trojan")]
     pub(super) fn parse_trojan_user(
         &self,
         user: &proto::xray::common::protocol::User,

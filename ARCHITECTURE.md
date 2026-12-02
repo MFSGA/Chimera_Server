@@ -366,7 +366,26 @@ Linux 本地验证：
 - `cargo tree -p chimera_grpc_wire --edges normal --depth 1` 确认直接生产依赖只有 `bytes`；`cargo tree -p chimera_server_lib -e features -i chimera_grpc_wire --no-default-features --features grpc_transport` 确认 feature 归属。分别以 `--features api`、`--features vless` 查看 server 普通依赖树时均不包含该 crate。
 - `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_grpc -- --ignored --exact` 在本地 Xray 26.9.9 下通过 1 个 VLESS gRPC h2c 客户端用例；参考源码 `ref/xray-core` 为 `701af60772cda123492f86e383e1fdba066614a9`。该用例不覆盖真实 Xray 服务端方向或其他传输组合，不扩大已有兼容声明。
 
-该切片推送后的 CI 待确认。
+提交 `eda74e3349160c9b7fe81f5d6a550242fd5de799` 的 [CI run 46746451207](https://github.com/MFSGA/Chimera_Server/actions/runs/46746451207) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。GitHub push 曾绕过当时预期的 `Required checks` 状态。
+
+2026-12-02 管理 API feature 收口：修正 VMess、Shadowsocks 和 Trojan 解析 helper 的错位条件，让通用用户新增 helper 不再依赖 Hysteria/WireGuard，并只在编译 WireGuard 时匹配其变体。完整 feature 下既有协议与邮箱行为未改变；未编译的 VLESS、VMess、Trojan 动态 inbound 仍返回明确错误。另将 Trojan gRPC 专用测试 helper 和 imports 限定到两个 feature 均启用的组合。故障原因、首次失败与后续验证见 [LESSON-20261201-002](LESSONS.md#lesson-20261201-002-管理-api-与协议-feature-的条件编译错位)。
+
+Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --features <组合>`：`api`、`api,vless`、`api,vmess`、`api,trojan`、`api,shadowsocks`、`api,hysteria`、`api,wireguard`、`api,grpc_transport` 均通过。最终代码上的目标测试使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_lib --lib --no-default-features --features <组合> grpc::handler::tests::<用例> -- --exact`，每条均实际运行并通过 1 项：
+
+| Feature 组合 | 用例 |
+| --- | --- |
+| `api` | `handler_rejects_uncompiled_inbound_protocols`、`handler_alter_inbound_rejects_socks_user_manager_operations` |
+| `api,grpc_transport` | `handler_rejects_uncompiled_inbound_protocols` |
+| `api,vless` | `handler_alter_inbound_adds_and_removes_vless_users` |
+| `api,vmess` | `handler_parse_add_inbound_supports_vmess` |
+| `api,trojan` | `handler_alter_inbound_adds_and_removes_trojan_users` |
+| `api,shadowsocks` | `shadowsocks_user_mutations_match_xray_legacy_and_2022_semantics` |
+| `api,hysteria` | `hysteria_user_mutations_match_xray_auth_key_semantics` |
+| `api,wireguard` | `handler_alters_wireguard_peers_without_restarting_inbound` |
+
+`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_lib --lib` 通过 1375 项、4 项 ignored。`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --no-default-features --features minimal-vless,chimera_server_lib/api --test grpc_xray_compat_e2e grpc_vless_multi_user_compat_with_xray_core -- --ignored --exact` 在 Linux 下通过 1 项：对照本地 Xray 26.9.9，逐端断言 VLESS 用户查询、添加和删除均成功，用户集合与数量按 2→3→2 变化。`cargo tree -p chimera_server_app --no-default-features --features minimal-vless,chimera_server_lib/api -e features -i chimera_server_lib` 确认被测 app 仅启用 `vless` 和 `api` 等依赖 feature。该结果不覆盖其他管理操作、转发或平台；当前 CI 不执行这些 API 精简组合。
+
+`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check` 通过；该切片推送后的 CI 待确认。
 
 本轮 `chimera_resolver` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_resolver --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 和 `cargo tree -p chimera_resolver --depth 1` 均通过。树中无 server crate 反向依赖。两个 minimal 构建的 `metrics.rs` `unused_mut` 警告以及 server 测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`metrics.rs` 和 `session/tcp_relay.rs` unused/dead-code 警告均来自未修改文件。解析器行为用例现归 `chimera_resolver`，聚焦执行时应运行 `cargo test -p chimera_resolver --lib`。本轮没有在本地执行测试；package `--all-targets`、Clippy 和 `cargo check --tests` 只编译测试目标。
 
