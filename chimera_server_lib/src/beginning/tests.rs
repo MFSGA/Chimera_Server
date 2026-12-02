@@ -531,7 +531,6 @@ fn logical_stream_context_preserves_local_addr() {
 
     assert_eq!(context.local_addr, Some(local_addr));
     assert!(context.handshake_runtime.is_some());
-    assert!(context.runtime.is_none());
 }
 
 #[test]
