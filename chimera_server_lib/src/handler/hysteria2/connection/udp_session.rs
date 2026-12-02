@@ -65,7 +65,7 @@ pub(super) async fn drive_udp_datagrams(
         &auth_ctx.client,
         inbound_tag.as_str(),
         peer_addr,
-        &runtime,
+        &runtime.traffic_policy(),
     );
 
     loop {

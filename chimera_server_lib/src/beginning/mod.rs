@@ -210,7 +210,7 @@ fn register_stats_identity(
     if identity.is_empty() {
         return;
     }
-    let policy = runtime.policy_user_stats(level);
+    let policy = runtime.traffic_policy().policy_user_stats(level);
     if policy.uplink || policy.downlink {
         register_identity(identity);
     }

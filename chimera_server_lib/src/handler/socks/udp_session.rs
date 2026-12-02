@@ -248,8 +248,9 @@ pub(crate) async fn run_udp_relay_with_expected_client(
     let outbound_routing = runtime.outbound_routing();
     let udp_socket_clone = udp_socket.clone();
     let _connection_guard = register_connection(traffic_context.as_ref());
-    let association_idle_timeout =
-        runtime.xray_connection_idle_timeout_for_level(user_level);
+    let association_idle_timeout = runtime
+        .traffic_policy()
+        .xray_connection_idle_timeout_for_level(user_level);
     if association_idle_timeout.is_zero() {
         tracing::debug!("SOCKS5 UDP relay: zero Xray connIdle, terminating");
         return Ok(());

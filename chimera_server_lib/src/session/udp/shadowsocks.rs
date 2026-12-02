@@ -106,7 +106,9 @@ pub(crate) async fn relay_shadowsocks_udp_packet(
     if !request.identity.is_empty() {
         traffic_context = traffic_context.with_identity(request.identity.clone());
     }
-    runtime.apply_traffic_stats_policy(&mut traffic_context);
+    runtime
+        .traffic_policy()
+        .apply_traffic_stats_policy(&mut traffic_context);
 
     match outbound_action {
         DirectOutboundAction::Blackhole { tag } => {

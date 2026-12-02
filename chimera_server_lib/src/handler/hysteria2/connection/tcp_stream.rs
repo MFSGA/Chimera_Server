@@ -96,7 +96,7 @@ pub(super) async fn handle_tcp_stream(
     let tcp_request_timeout = configured_tcp_request_timeout(
         auth_ctx.xray_compat,
         auth_ctx.client.level,
-        &runtime,
+        &runtime.traffic_policy(),
     );
     let request = match read_tcp_request(
         &mut stream,
@@ -162,7 +162,7 @@ pub(super) async fn handle_tcp_stream(
         &auth_ctx.client,
         inbound_tag.as_str(),
         peer_addr,
-        &runtime,
+        &runtime.traffic_policy(),
     );
     if let Some(tag) = connection.outbound_tag {
         context = context.with_outbound_tag(tag);
@@ -178,9 +178,9 @@ pub(super) struct TcpRequest {
 pub(super) fn configured_tcp_request_timeout(
     xray_compat: bool,
     level: u32,
-    runtime: &DataPlaneRuntime,
+    traffic_policy: &TrafficPolicyRuntime,
 ) -> Option<Duration> {
-    xray_compat.then(|| runtime.xray_handshake_timeout_for_level(level))
+    xray_compat.then(|| traffic_policy.xray_handshake_timeout_for_level(level))
 }
 
 pub(super) async fn read_tcp_request<S>(

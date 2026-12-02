@@ -76,6 +76,7 @@ impl TuicFlowContext {
             .with_client_ip(self.peer_addr.ip());
         self.connection
             .runtime
+            .traffic_policy()
             .apply_traffic_stats_policy(&mut context);
         context
     }

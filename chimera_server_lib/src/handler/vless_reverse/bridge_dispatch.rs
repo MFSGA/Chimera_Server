@@ -152,7 +152,9 @@ fn reverse_traffic_context(
     if let Some(source) = source {
         traffic_context = traffic_context.with_client_ip(source.ip());
     }
-    runtime.apply_traffic_stats_policy(&mut traffic_context);
+    runtime
+        .traffic_policy()
+        .apply_traffic_stats_policy(&mut traffic_context);
     traffic_context
 }
 
