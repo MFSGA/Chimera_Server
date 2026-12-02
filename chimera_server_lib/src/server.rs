@@ -163,7 +163,7 @@ pub(crate) async fn start_server_resources(
         let started_inbounds = runtime_state
             .inbound_manager()
             .start_configured_inbounds(
-                runtime_state.clone(),
+                runtime_state.data_plane(),
                 config.skip_inbound_tag.as_deref(),
             )
             .await?;

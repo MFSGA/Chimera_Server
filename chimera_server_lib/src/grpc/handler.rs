@@ -127,7 +127,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
             .ok_or_else(|| Status::invalid_argument("inbound is required"))?;
         let inbound = self.parse_add_inbound(inbound)?;
         self.inbound_manager
-            .add_started(self.runtime.clone(), inbound)
+            .add_started(self.runtime.data_plane(), inbound)
             .await
             .map_err(|error| match error {
                 AddInboundError::AlreadyExists(error) => {
@@ -309,7 +309,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
         #[cfg(not(feature = "vless"))]
         let alter_result = self
             .inbound_manager
-            .alter_started(self.runtime.clone(), &request.tag, |current| {
+            .alter_started(self.runtime.data_plane(), &request.tag, |current| {
                 let mut updated = Self::detached_inbound(current);
                 self.apply_alter_inbound_operation(&mut updated, operation)?;
                 Ok::<ServerConfig, Status>(updated)
