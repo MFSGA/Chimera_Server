@@ -1,15 +1,15 @@
-use std::{ffi::OsString, path::PathBuf, process::exit};
+use std::{ffi::OsString, path::PathBuf};
 
 use chimera_server_lib::{
-    ConfigFormat, ConfigType, Error, ServerConfig, is_tcp_reality_server,
-    prepare_server_inbounds, resolve_config_source, start_tcp_server,
+    ConfigFormat, ConfigType, Error, resolve_config_source,
+    tcp_reality_server::{TcpRealityPlan, initialize},
 };
 use clap::{Parser, ValueEnum};
 
 #[derive(Parser)]
 #[command(
     name = "chimera-tcp-reality-server",
-    about = "Run the Chimera TCP+REALITY / TCP+REALITY+Vision server entrypoint backed by chimera_server_lib::start_tcp_server"
+    about = "Run the dedicated TCP+REALITY / TCP+REALITY+Vision server with shared startup and shutdown supervision"
 )]
 struct Cli {
     directory: Option<PathBuf>,
@@ -46,101 +46,33 @@ impl From<CliConfigFormat> for ConfigFormat {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Error> {
     let cli = Cli::parse_from(normalized_args());
-    let base_dir = cli
-        .directory
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap());
+    let base_dir = match cli.directory.as_ref() {
+        Some(directory) => directory.clone(),
+        None => std::env::current_dir()?,
+    };
     let config_source =
-        match resolve_config_source(&cli.config, Some(base_dir.as_path())) {
-            Ok(source) => source,
-            Err(err) => {
-                eprintln!("invalid config source: {err}");
-                exit(1);
-            }
-        };
+        resolve_config_source(&cli.config, Some(base_dir.as_path()))?;
     let config_format = cli.format.map(Into::into);
-    let cwd = cli
-        .directory
-        .as_ref()
-        .map(|path| path.to_string_lossy().to_string());
-
-    let result = run(cli.check, config_source, config_format, cwd.as_deref());
-
-    if let Err(err) = result {
-        eprintln!(
-            "{} error: {err}",
-            if cli.check { "config" } else { "start" }
-        );
-        exit(1);
-    }
-}
-
-fn run(
-    check: bool,
-    config_source: String,
-    config_format: Option<ConfigFormat>,
-    cwd: Option<&str>,
-) -> Result<(), Error> {
+    let cwd = cli.directory.map(|path| path.to_string_lossy().to_string());
     let config = ConfigType::File(config_source).try_parse(config_format)?;
-    let inbounds = prepare_server_inbounds(config, cwd, None)?;
-    ensure_supported_tcp_reality_only(&inbounds)?;
-
-    if check {
+    if !cli.check {
+        initialize(&config, cwd.as_deref())?;
+    }
+    let plan = TcpRealityPlan::compile(config)?;
+    if cli.check {
         return Ok(());
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let prepared = plan.prepare()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(start_tcp_reality_servers(inbounds))
-}
-
-fn ensure_supported_tcp_reality_only(
-    inbounds: &[ServerConfig],
-) -> Result<(), Error> {
-    if inbounds.is_empty() {
-        return Err(Error::InvalidConfig(
-            "tcp+reality server requires at least one tcp+reality or tcp+reality+vision inbound".into(),
-        ));
-    }
-
-    for inbound in inbounds {
-        if !is_tcp_reality_server(inbound) {
-            return Err(Error::InvalidConfig(format!(
-                "inbound {} is not a tcp+reality or tcp+reality+vision server",
-                inbound.tag
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-async fn start_tcp_reality_servers(
-    inbounds: Vec<ServerConfig>,
-) -> Result<(), Error> {
-    let mut join_handles = Vec::with_capacity(inbounds.len());
-
-    for inbound in inbounds {
-        if let Some(handle) = start_tcp_server(inbound).await? {
-            join_handles.push(handle);
-        }
-    }
-
-    if join_handles.is_empty() {
-        return Err(Error::InvalidConfig(
-            "no tcp+reality or tcp+reality+vision servers started".into(),
-        ));
-    }
-
-    match futures::future::select_all(join_handles).await.0 {
-        Ok(()) => Err(Error::Io(std::io::Error::other(
-            "tcp+reality or tcp+reality+vision server task finished unexpectedly",
-        ))),
-        Err(err) => Err(Error::Io(std::io::Error::other(err))),
-    }
+    runtime.block_on(async {
+        let running = prepared.start().await?;
+        running.supervise().await
+    })
 }
 
 fn normalized_args() -> Vec<OsString> {

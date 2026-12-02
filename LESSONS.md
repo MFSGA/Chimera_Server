@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261203-001 | 2026-12-03 | Feature / REALITY | REALITY 单 feature 漏启用其 VLESS handler 依赖 | 修复后单 feature 检查通过 | 初次 `cargo check --locked -p chimera_server_lib --no-default-features --features reality` 因缺少 `VlessFallback`、`VlessUser` 和 VLESS handler 编译失败；显式声明依赖后同一检查通过 |
 | LESSON-20261202-003 | 2026-12-02 | Feature / REALITY | Reality feature 借用 rustls feature unification 选择 aws-lc-rs backend | 独立配置 crate 测试通过 | 初次 `cargo test -p chimera_server_config --locked` 失败，显式 feature 修复后 33 tests 通过 |
 | LESSON-20261202-002 | 2026-12-02 | Lifecycle / MCP | listener owner 停止后已升级 WebSocket 仍存活 | 本地修复、连接关闭测试和跨平台 CI 通过 | [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451)，本地 owner abort 复现和回归测试 |
 | LESSON-20261202-001 | 2026-12-02 | Test / VLESS | 错误 UUID 互通测试缺少可达性对照，正确 UUID 也可能误报通过 | 修正后真实客户端与反向对照通过 | 本地 Xray 26.9.9 受控 UUID 替换 |
@@ -50,6 +51,20 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261203-001: REALITY 单 feature 漏启用 VLESS handler
+- 发现日期（UTC）：2026-12-03
+- 分类：Feature / Protocol
+- 严重度：Medium
+- 状态：修复后本地精简构建和定向测试通过；当前切片跨平台 CI 尚未运行。
+- 证据：初次 `cargo check --locked -p chimera_server_lib --no-default-features --features reality` 在 `reality` handler 中找不到 `VlessFallback`、`VlessUser`、`vless_handler` 和 `vless_users_snapshot`；修复后同一命令成功。
+- 影响范围：server-lib 只启用 `reality` 而不启用默认 feature 的构建；完整 feature 组合此前会隐式启用 VLESS 并掩盖该缺项。
+- 根本原因：REALITY handler 直接调用 VLESS 用户认证与 Vision 会话实现，但 `reality` feature 没有声明 `vless` 依赖，工作区默认 feature unification 掩盖了不完整的 capability graph。
+- 修复措施：`chimera_server_lib` 的 `reality` feature 显式包含 `vless`，并仅在 `reality` 与 `vless` 同时启用时导出专用 TCP REALITY 启动 facade；不改变 REALITY wire 行为。
+- 预防措施：feature gate 必须覆盖其实现实际调用的协议能力；对每个公开的单 feature 入口运行 `--no-default-features --features <feature>` 构建，不能依赖 workspace feature unification。
+- 回归验证：`cargo check --locked -p chimera_server_lib --no-default-features --features reality`、`cargo check --locked -p chimera_server_lib --no-default-features --features vless,reality,traffic` 和 `cargo test --locked -p chimera_server_lib --lib tcp_reality_server::tests`（3 passed）；全 workspace all-target/all-feature Clippy 与专用 REALITY crate build 通过。Rust 1.100.1 的专用 crate check 亦通过。
+- 重复事件：与 [LESSON-20261201-001](#lesson-20261201-001-tuic-单-feature-构建的出站函数条件不一致) 同为公开 feature 漏声明调用方能力，但本例跨越 REALITY 与 VLESS handler 边界。
+- 是否提议升级为强制规则：否；现有 feature 隔离要求已要求检查独立 feature 组合。
 
 ### LESSON-20261202-003: REALITY feature 借用 rustls feature unification
 - 发现日期（UTC）：2026-12-02
