@@ -651,8 +651,8 @@ pub(super) async fn forward_udp_payload(
         remote_location,
     );
     route_input.protocol = "tuic".to_string();
-    let action =
-        select_direct_outbound(&context.connection.runtime, &route_input, "udp")?;
+    let routing = context.connection.runtime.outbound_routing();
+    let action = select_direct_outbound(&routing, &route_input, "udp")?;
     let mut traffic_context = session.base_context.clone();
 
     match action {

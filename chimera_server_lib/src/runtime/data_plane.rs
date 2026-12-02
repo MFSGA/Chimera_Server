@@ -394,8 +394,82 @@ impl DataPlaneState {
 #[derive(Debug, Clone)]
 pub struct DataPlaneRuntime(pub(super) Arc<DataPlaneState>);
 
+/// Routing and user-domain policy capability for outbound target selection.
+/// It shares the data-plane owner's published state without exposing inbound
+/// user stores, traffic policy, connection tasks, or Reverse portal controls.
+#[derive(Debug, Clone)]
+pub(crate) struct OutboundRoutingRuntime(Arc<DataPlaneState>);
+
+impl OutboundRoutingRuntime {
+    pub(crate) fn record_user_domain_dns_failure(&self) {
+        self.0.user_domain_access.record_dns_failure();
+    }
+
+    pub(crate) fn select_outbound_checked(
+        &self,
+        input: &RoutingInput,
+    ) -> Result<Option<OutboundSummary>, String> {
+        self.0.select_outbound_checked(input)
+    }
+
+    pub(crate) fn match_outbound_checked(
+        &self,
+        input: &RoutingInput,
+    ) -> Result<Option<OutboundSummary>, String> {
+        self.0.match_outbound_checked(input)
+    }
+
+    pub(crate) fn routing_domain_strategy(
+        &self,
+    ) -> crate::routing_state::DomainStrategy {
+        self.0.routing().domain_strategy()
+    }
+
+    pub(crate) fn routing_needs_target_ip_resolution(
+        &self,
+        input: &RoutingInput,
+    ) -> bool {
+        self.0.routing().needs_target_ip_resolution(input)
+    }
+
+    pub(crate) fn routing_needs_process_lookup(&self, input: &RoutingInput) -> bool {
+        self.0.routing().needs_process_lookup(input)
+    }
+
+    pub(crate) fn allows_user_domain_access_with_context(
+        &self,
+        identity: &str,
+        target_domain: &str,
+        audit_context: UserDomainAccessAuditContext<'_>,
+    ) -> bool {
+        self.0.allows_user_domain_access_with_context(
+            identity,
+            target_domain,
+            audit_context,
+        )
+    }
+
+    pub(crate) fn allows_user_domain_access_with_identities_and_context(
+        &self,
+        identities: &[String],
+        target_domain: &str,
+        audit_context: UserDomainAccessAuditContext<'_>,
+    ) -> bool {
+        self.0
+            .allows_user_domain_access_with_identities_and_context(
+                identities,
+                target_domain,
+                audit_context,
+            )
+    }
+}
+
 #[allow(dead_code)]
 impl DataPlaneRuntime {
+    pub(crate) fn outbound_routing(&self) -> OutboundRoutingRuntime {
+        OutboundRoutingRuntime(Arc::clone(&self.0))
+    }
+
     pub(crate) fn resolver(&self) -> Arc<dyn Resolver> {
         Arc::clone(&self.0.resolver)
     }
@@ -505,83 +579,6 @@ impl DataPlaneRuntime {
         tag: &str,
     ) -> Option<Arc<WireGuardPeerStore>> {
         self.0.inbound_manager.wireguard_peer_store(tag)
-    }
-
-    pub(crate) fn select_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.0.select_outbound_checked(input)
-    }
-
-    pub(crate) fn match_outbound_checked(
-        &self,
-        input: &RoutingInput,
-    ) -> Result<Option<OutboundSummary>, String> {
-        self.0.match_outbound_checked(input)
-    }
-
-    pub(crate) fn routing_domain_strategy(
-        &self,
-    ) -> crate::routing_state::DomainStrategy {
-        self.0.routing().domain_strategy()
-    }
-
-    pub(crate) fn routing_needs_target_ip_resolution(
-        &self,
-        input: &RoutingInput,
-    ) -> bool {
-        self.0.routing().needs_target_ip_resolution(input)
-    }
-
-    pub(crate) fn routing_needs_process_lookup(&self, input: &RoutingInput) -> bool {
-        self.0.routing().needs_process_lookup(input)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allows_user_domain_access(
-        &self,
-        identity: &str,
-        target_domain: &str,
-    ) -> bool {
-        self.0.allows_user_domain_access(identity, target_domain)
-    }
-
-    pub(crate) fn allows_user_domain_access_with_context(
-        &self,
-        identity: &str,
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.0.allows_user_domain_access_with_context(
-            identity,
-            target_domain,
-            audit_context,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn allows_user_domain_access_with_identities(
-        &self,
-        identities: &[String],
-        target_domain: &str,
-    ) -> bool {
-        self.0
-            .allows_user_domain_access_with_identities(identities, target_domain)
-    }
-
-    pub(crate) fn allows_user_domain_access_with_identities_and_context(
-        &self,
-        identities: &[String],
-        target_domain: &str,
-        audit_context: UserDomainAccessAuditContext<'_>,
-    ) -> bool {
-        self.0
-            .allows_user_domain_access_with_identities_and_context(
-                identities,
-                target_domain,
-                audit_context,
-            )
     }
 
     pub(crate) fn record_passive_outbound_observation(

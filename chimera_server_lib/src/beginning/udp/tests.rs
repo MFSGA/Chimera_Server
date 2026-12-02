@@ -281,6 +281,29 @@ fn runtime_with_outbounds(outbounds: Vec<OutboundSummary>) -> RuntimeState {
     RuntimeState::new(Vec::new(), outbounds)
 }
 
+async fn select_udp_outbound_with_runtime(
+    runtime: &RuntimeState,
+    inbound_tag: &str,
+    client_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    target_addr: SocketAddr,
+    target_location: &NetLocation,
+) -> std::io::Result<UdpOutboundAction> {
+    let data_plane = runtime.data_plane();
+    let outbound_routing = data_plane.outbound_routing();
+    let resolver = data_plane.resolver();
+    select_udp_outbound(
+        &outbound_routing,
+        &resolver,
+        inbound_tag,
+        client_addr,
+        local_addr,
+        target_addr,
+        target_location,
+    )
+    .await
+}
+
 fn outbound(tag: &str, protocol: &str) -> OutboundSummary {
     OutboundSummary {
         tag: tag.into(),
@@ -3043,8 +3066,8 @@ async fn udp_routing_selects_blackhole_outbound() {
         .expect("routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3077,8 +3100,8 @@ async fn dokodemo_udp_applies_freedom_final_rules_to_resolved_target() {
     ]);
     let target = SocketAddr::from(([198, 51, 100, 9], 53));
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3103,8 +3126,8 @@ async fn udp_routing_rejects_user_domain_policy_before_outbound_selection() {
         .apply_user_domain_policy(&signed_user_domain_policy("reject"))
         .expect("user-domain access policy should apply");
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3145,8 +3168,8 @@ async fn udp_routing_matches_local_ip_and_port() {
         .expect("UDP local metadata routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))),
@@ -3194,8 +3217,8 @@ async fn udp_routing_selects_outbound_by_local_process() {
         .expect("UDP process routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         client_addr,
         None,
@@ -3217,8 +3240,8 @@ async fn udp_routing_selects_outbound_by_local_process() {
 async fn udp_routing_defaults_to_first_outbound() {
     let runtime = runtime_with_outbounds(vec![outbound("direct", "freedom")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3241,8 +3264,8 @@ async fn udp_routing_defaults_to_first_outbound() {
 async fn dokodemo_udp_routing_selects_vless_outbound() {
     let runtime = runtime_with_outbounds(vec![outbound("to-hub", "vless")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "tun-gateway",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3266,8 +3289,8 @@ async fn udp_routing_selects_vless_reverse_outbound() {
     let runtime =
         runtime_with_outbounds(vec![outbound("reverse-out", "vless-reverse")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3301,8 +3324,8 @@ async fn udp_routing_rejects_missing_routed_outbound() {
         .expect("missing UDP outbound routing rule should compile"),
     );
 
-    let error = select_udp_outbound(
-        &runtime.data_plane(),
+    let error = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3338,8 +3361,8 @@ async fn udp_routing_rejects_empty_balancer_without_falling_back() {
         .expect("empty UDP balancer routing rule should compile"),
     );
 
-    let error = select_udp_outbound(
-        &runtime.data_plane(),
+    let error = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3361,8 +3384,8 @@ async fn udp_routing_rejects_empty_balancer_without_falling_back() {
 async fn udp_routing_rejects_unsupported_outbound_protocol() {
     let runtime = runtime_with_outbounds(vec![outbound("proxy", "vmess")]);
 
-    let err = select_udp_outbound(
-        &runtime.data_plane(),
+    let err = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,

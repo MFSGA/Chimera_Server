@@ -610,10 +610,11 @@ pub(crate) async fn connect_tcp_outbound_with_routing_metadata(
     source_addr: SocketAddr,
     routing_metadata: InboundRoutingMetadata,
 ) -> std::io::Result<Option<TcpOutboundConnection>> {
+    let routing = runtime.outbound_routing();
     let Some(plan) = plan_tcp_route(
         resolver,
         remote_location,
-        runtime,
+        &routing,
         inbound_tag,
         user,
         source_addr,

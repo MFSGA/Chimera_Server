@@ -299,7 +299,7 @@ fn hysteria2_udp_domain_policy_rejects_target_before_resolution() {
         .expect("valid Hysteria2 UDP target");
 
     assert!(!allows_hysteria2_domain(
-        &runtime.data_plane(),
+        &runtime.data_plane().outbound_routing(),
         &policy_identities,
         "hysteria-secret",
         "hysteria-in",

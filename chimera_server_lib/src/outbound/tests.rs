@@ -936,6 +936,7 @@ async fn freedom_final_rules_gate_vless_reverse_tcp_and_udp_targets() {
     let outbound =
         compile_static_outbound(&item).expect("compile Freedom finalRules");
     let runtime = RuntimeState::new(Vec::new(), vec![outbound]).data_plane();
+    let routing = runtime.outbound_routing();
     let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(Vec::new()));
     let source = "192.0.2.10:12345".parse().unwrap();
     let metadata = || InboundRoutingMetadata {
@@ -954,7 +955,7 @@ async fn freedom_final_rules_gate_vless_reverse_tcp_and_udp_targets() {
         let (action, resolved) = select_direct_outbound_for_location(
             &resolver,
             &target,
-            &runtime,
+            &routing,
             OutboundRoutingContext::new(
                 "reverse",
                 "",
@@ -1034,6 +1035,7 @@ async fn freedom_final_rules_check_all_dns_candidates_before_dial() {
     let outbound =
         compile_static_outbound(&item).expect("compile Freedom finalRules");
     let runtime = RuntimeState::new(Vec::new(), vec![outbound]).data_plane();
+    let routing = runtime.outbound_routing();
     let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(vec![
         "1.1.1.1:443".parse().unwrap(),
         "203.0.113.9:443".parse().unwrap(),
@@ -1044,7 +1046,7 @@ async fn freedom_final_rules_check_all_dns_candidates_before_dial() {
     let (action, resolved) = select_direct_outbound_for_location(
         &resolver,
         &target,
-        &runtime,
+        &routing,
         OutboundRoutingContext::new(
             "inbound",
             "",
@@ -4669,7 +4671,7 @@ fn direct_outbound_defaults_to_implicit_freedom() {
 
     assert_eq!(
         select_direct_outbound(
-            &runtime.data_plane(),
+            &runtime.data_plane().outbound_routing(),
             &RoutingInput::default(),
             "tcp"
         )
@@ -4687,7 +4689,7 @@ fn direct_outbound_rejects_unsupported_protocol() {
     let runtime = RuntimeState::new(Vec::new(), vec![outbound("proxy", "vmess")]);
 
     let err = select_direct_outbound(
-        &runtime.data_plane(),
+        &runtime.data_plane().outbound_routing(),
         &RoutingInput::default(),
         "tcp",
     )
@@ -4715,7 +4717,7 @@ fn direct_outbound_rejects_missing_routed_outbound() {
     );
 
     let error = select_direct_outbound(
-        &runtime.data_plane(),
+        &runtime.data_plane().outbound_routing(),
         &RoutingInput {
             inbound_tag: "test".into(),
             ..RoutingInput::default()
@@ -4750,7 +4752,7 @@ fn direct_outbound_rejects_empty_balancer_without_falling_back() {
     );
 
     let error = select_direct_outbound(
-        &runtime.data_plane(),
+        &runtime.data_plane().outbound_routing(),
         &RoutingInput {
             inbound_tag: "test".into(),
             ..RoutingInput::default()
@@ -4797,7 +4799,12 @@ fn direct_outbound_routes_by_authenticated_user() {
     );
 
     assert_eq!(
-        select_direct_outbound(&runtime.data_plane(), &input, "tcp").unwrap(),
+        select_direct_outbound(
+            &runtime.data_plane().outbound_routing(),
+            &input,
+            "tcp",
+        )
+        .unwrap(),
         DirectOutboundAction::Blackhole {
             tag: "blocked".into()
         }

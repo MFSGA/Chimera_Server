@@ -80,10 +80,11 @@ pub(crate) async fn relay_shadowsocks_udp_packet(
     packet: Vec<u8>,
 ) -> std::io::Result<()> {
     let request = codec.decrypt_packet(&packet)?;
+    let outbound_routing = runtime.outbound_routing();
     let (outbound_action, target_addr) = select_direct_outbound_for_location(
         &resolver,
         &request.target_location,
-        &runtime,
+        &outbound_routing,
         OutboundRoutingContext::new(
             &inbound_tag,
             &request.identity,

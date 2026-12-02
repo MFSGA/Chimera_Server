@@ -28,9 +28,10 @@ use crate::{
     address::{Address, NetLocation},
     config::server_config::DokodemoDoorConfig,
     outbound::USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
+    resolver::Resolver,
     routing_process::enrich_routing_input,
     routing_state::RoutingInput,
-    runtime::{DataPlaneRuntime, OutboundSummary},
+    runtime::{DataPlaneRuntime, OutboundRoutingRuntime, OutboundSummary},
     traffic::{TrafficContext, record_transfer, record_transfer_ref},
     user_domain::UserDomainAccessAuditContext,
 };
@@ -809,8 +810,11 @@ async fn relay_dokodemo_udp_datagram(
     let outbound_action = match relay_state.active_route(&flow_key).await {
         Some(action) => action,
         None => {
+            let outbound_routing = runtime.outbound_routing();
+            let resolver = runtime.resolver();
             select_udp_outbound(
-                &runtime,
+                &outbound_routing,
+                &resolver,
                 &inbound_tag,
                 client_addr,
                 relay_state.reply_sink.local_addr_for(client_addr),
@@ -1744,7 +1748,8 @@ async fn run_freedom_udp_session(
 }
 
 pub(crate) async fn select_udp_outbound(
-    runtime: &DataPlaneRuntime,
+    outbound_routing: &OutboundRoutingRuntime,
+    resolver: &Arc<dyn Resolver>,
     inbound_tag: &str,
     client_addr: SocketAddr,
     local_addr: Option<SocketAddr>,
@@ -1773,7 +1778,7 @@ pub(crate) async fn select_udp_outbound(
         target: &target_summary,
         routing_user: &route_input.user,
     };
-    if !runtime.allows_user_domain_access_with_context(
+    if !outbound_routing.allows_user_domain_access_with_context(
         &route_input.user,
         &route_input.target_domain,
         audit_context,
@@ -1782,16 +1787,15 @@ pub(crate) async fn select_udp_outbound(
             tag: USER_DOMAIN_ACCESS_BLACKHOLE_TAG.to_string(),
         });
     }
-    if runtime.routing_needs_process_lookup(&route_input) {
+    if outbound_routing.routing_needs_process_lookup(&route_input) {
         enrich_routing_input(&mut route_input).await;
     }
 
-    let selected =
-        runtime
-            .select_outbound_checked(&route_input)
-            .map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
-            })?;
+    let selected = outbound_routing
+        .select_outbound_checked(&route_input)
+        .map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+        })?;
 
     let Some(outbound) = selected else {
         return Ok(UdpOutboundAction::Freedom { tag: None });
@@ -1805,13 +1809,14 @@ pub(crate) async fn select_udp_outbound(
             )?;
             let mut candidates = vec![target_addr];
             if needs_ip_check && target_location.address().hostname().is_some() {
-                let resolved = runtime
-                    .resolver()
+                let resolved = resolver
                     .resolve_location(target_location)
                     .await
-                    .inspect_err(|_| runtime.record_user_domain_dns_failure())?;
+                    .inspect_err(|_| {
+                        outbound_routing.record_user_domain_dns_failure()
+                    })?;
                 if resolved.is_empty() {
-                    runtime.record_user_domain_dns_failure();
+                    outbound_routing.record_user_domain_dns_failure();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "DNS lookup returned no addresses for Freedom finalRules",

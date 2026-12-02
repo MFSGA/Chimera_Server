@@ -1,13 +1,13 @@
-use super::{RuntimeLifecycleState, RuntimeState};
+use super::{OutboundSummary, RuntimeLifecycleState, RuntimeState};
 use crate::{
     address::{BindLocation, NetLocation},
     config::{
         Transport,
         def::{PolicyConfig, PolicyLevelConfig, SystemPolicyConfig},
-        rule::BalancerConfig,
+        rule::{BalancerConfig, RoutingConfig, RuleConfig},
         server_config::{ServerConfig, ServerProxyConfig, SocksUserStore},
     },
-    routing_state::{OutboundObservation, RoutingState},
+    routing_state::{OutboundObservation, RoutingInput, RoutingState},
 };
 use std::{
     collections::HashMap,
@@ -154,6 +154,55 @@ fn data_plane_capability_observes_live_policy_updates() {
     assert_eq!(
         handshake.xray_handshake_timeout_for_level(7),
         Duration::from_secs(5)
+    );
+}
+
+#[test]
+fn outbound_routing_capability_observes_live_route_publication() {
+    let outbound = |tag: &str| OutboundSummary {
+        tag: tag.to_string(),
+        protocol: "freedom".to_string(),
+        proxy_settings_type: None,
+        proxy_settings_value: None,
+        sender_settings_type: None,
+        sender_settings_value: None,
+    };
+    let runtime =
+        RuntimeState::new(Vec::new(), vec![outbound("direct"), outbound("blocked")]);
+    let routing = runtime.data_plane().outbound_routing();
+    let input = RoutingInput {
+        inbound_tag: "route-me".to_string(),
+        ..RoutingInput::default()
+    };
+
+    assert_eq!(
+        routing
+            .select_outbound_checked(&input)
+            .expect("default outbound should be selected")
+            .expect("runtime has an outbound")
+            .tag,
+        "direct"
+    );
+
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![RuleConfig {
+                inbound_tag: vec!["route-me".to_string()],
+                outbound_tag: Some("blocked".to_string()),
+                ..RuleConfig::default()
+            }],
+            ..RoutingConfig::default()
+        }))
+        .expect("route config should compile"),
+    );
+
+    assert_eq!(
+        routing
+            .select_outbound_checked(&input)
+            .expect("published route should resolve")
+            .expect("route should select an outbound")
+            .tag,
+        "blocked"
     );
 }
 
