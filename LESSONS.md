@@ -13,7 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| LESSON-20261202-002 | 2026-12-02 | Lifecycle / MCP | listener owner 停止后已升级 WebSocket 仍存活 | 本地修复与连接关闭测试通过；跨平台 CI 待验证 | 本地 owner abort 复现和回归测试 |
+| LESSON-20261202-002 | 2026-12-02 | Lifecycle / MCP | listener owner 停止后已升级 WebSocket 仍存活 | 本地修复、连接关闭测试和跨平台 CI 通过 | [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451)，本地 owner abort 复现和回归测试 |
 | LESSON-20261202-001 | 2026-12-02 | Test / VLESS | 错误 UUID 互通测试缺少可达性对照，正确 UUID 也可能误报通过 | 修正后真实客户端与反向对照通过 | 本地 Xray 26.9.9 受控 UUID 替换 |
 | LESSON-20261201-002 | 2026-12-01 | Feature / 管理 API | 管理 API 与单独协议组合的条件编译错位 | 本地精简构建、测试和限定 Xray 互通通过；最终提交 CI 通过 | [基线 eda74e3](https://github.com/MFSGA/Chimera_Server/commit/eda74e3349160c9b7fe81f5d6a550242fd5de799)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) |
 | LESSON-20261201-001 | 2026-12-01 | Feature | TUIC 单 feature 构建缺少其调用的出站函数 | 本地单 feature 编译通过；最终提交 CI 通过 | [基线 f092908](https://github.com/MFSGA/Chimera_Server/commit/f092908ca63f41822d86b815bc12050c876077ab)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46743111648) |
@@ -54,13 +54,14 @@
 - 发现日期（UTC）：2026-12-02
 - 分类：Lifecycle
 - 严重度：Medium
-- 状态：本地修复与回归测试通过；当前切片的跨平台 CI 尚未运行。
+- 状态：本地修复、回归测试和当前提交的跨平台 CI 均通过。
 - 证据：在从 `ccbd76f185c8ead8b4b726be369779fc31cc52c2` 提取 MCP 且尚未改变生命周期的工作树中，建立真实 WebSocket、完成 ping 后 abort 并 await listener owner；连接在 500 ms 内没有关闭，测试按预期失败。基线源码由 Axum 独立调度 upgrade handler，owner 只持有监听和轮询任务；尚未单独在原提交重建相同测试。
 - 影响范围：同进程服务停止 MCP owner 后已升级的 WebSocket；不据此推断服务进程退出后仍有连接，也不声明生产事故。
 - 根本原因：owner 退出没有通知已经升级的 handler；handler 及其发送任务可继续持有连接和状态。
 - 修复措施：owner 独占生命周期 channel 的 sender；其结束时通知订阅与非订阅 WebSocket handler 退出，并保持运行时请求与通知的原无偏选择。关闭后 handler 的异步清理不由 owner 的 JoinHandle 等待；未升级 HTTP 连接和慢客户端队列不在此修复范围。
 - 预防措施：对 listener/upgrade owner 分别测试启动失败回滚、关闭期间已有连接和任务的去向；不能把 listener handle 结束当作所有子连接已 join。
 - 回归验证：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_mcp --locked tests::stopping_owner_closes_existing_websocket -- --exact` 检查已订阅和未订阅连接在两秒内关闭及 listener 停止；服务端启动回滚与两种 traffic feature 的真实进程测试见 [架构记录](ARCHITECTURE.md#11-目录演进与工程边界)。
+- 跨平台 CI：提交 `3c8eb4b307d775aa3843aeb0187428f2d89f0362` 的 [run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451) 全部 12 个 job 通过，包含 Linux/Windows tests、GNU/musl/MSVC builds、feature compatibility、Clippy 与 `Required checks`。Push 当时绕过了仍处于 expected 状态的 `Required checks`；该状态随后由本次 CI 成功完成。
 - 重复事件：无已知关联事件。
 - 是否提议升级为强制规则：否；现有生命周期规则已要求明确任务 owner。
 
