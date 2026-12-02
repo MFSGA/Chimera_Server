@@ -13,7 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| LESSON-20261201-002 | 2026-12-01 | Feature / 管理 API | 管理 API 与单独协议组合的条件编译错位 | 本地精简构建、测试和限定 Xray 互通通过；CI 待验证 | [基线 eda74e3](https://github.com/MFSGA/Chimera_Server/commit/eda74e3349160c9b7fe81f5d6a550242fd5de799)，本地 feature 构建复现 |
+| LESSON-20261201-002 | 2026-12-01 | Feature / 管理 API | 管理 API 与单独协议组合的条件编译错位 | 本地精简构建、测试和限定 Xray 互通通过；最终提交 CI 通过 | [基线 eda74e3](https://github.com/MFSGA/Chimera_Server/commit/eda74e3349160c9b7fe81f5d6a550242fd5de799)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) |
 | LESSON-20261201-001 | 2026-12-01 | Feature | TUIC 单 feature 构建缺少其调用的出站函数 | 本地单 feature 编译通过；最终提交 CI 通过 | [基线 f092908](https://github.com/MFSGA/Chimera_Server/commit/f092908ca63f41822d86b815bc12050c876077ab)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46743111648) |
 | LESSON-20261026-006 | 2026-10-26 | Workflow | 分支刷新用 PR 列表中不存在的 `changed_files` 字段，导致静默跳过 | Fix and CI verified; no sibling PR remained for live refresh | [candidate CI 40357296127](https://github.com/MFSGA/Chimera_Server/actions/runs/40357296127), [PR #33 CI 40358997828](https://github.com/MFSGA/Chimera_Server/actions/runs/40358997828), [auto-merge and refresh 40360401512](https://github.com/MFSGA/Chimera_Server/actions/runs/40360401512), [merged PR #33](https://github.com/MFSGA/Chimera_Server/pull/33) |
 | LESSON-20261026-005 | 2026-10-26 | Workflow | 非必需检查失败阻止必需 CI 全绿的依赖 PR 自动合并 | Verified | [PR #57 CI run 40350145110](https://github.com/MFSGA/Chimera_Server/actions/runs/40350145110), [auto-merge run 40351798054](https://github.com/MFSGA/Chimera_Server/actions/runs/40351798054), [merged PR #57](https://github.com/MFSGA/Chimera_Server/pull/57) |
@@ -52,13 +52,13 @@
 - 发现日期（UTC）：2026-12-01
 - 分类：Feature / Config
 - 严重度：Medium
-- 状态：本地精简 feature 编译、测试和限定 Xray 互通通过；CI 待验证。
+- 状态：本地精简 feature 编译、测试和限定 Xray 互通通过；最终提交 CI 通过。
 - 证据：以 `eda74e3349160c9b7fe81f5d6a550242fd5de799` 为基线，`cargo check -p chimera_server_lib --no-default-features --features api` 及 `api,vless`、`api,vmess`、`api,trojan`、`api,shadowsocks`、`api,hysteria`、`api,grpc_transport` 组合均因缺失类型、方法或 WireGuard 变体而失败；`api,wireguard` 通过。
 - 影响范围：上述管理 API 精简 feature 构建；不能由此推断已编译完整 feature 的运行时故障。
 - 根本原因：VMess、Shadowsocks、Trojan 的三个解析 helper 分别使用了相邻协议的 feature 条件；通用增用户 helper 仅在 Hysteria 或 WireGuard 下编译；删除用户时无条件引用了可选 WireGuard 变体。完整 feature 构建同时启用各协议，掩盖了条件不一致。
 - 修复措施：将三个 helper 与其所属协议对齐，让通用增用户 helper 始终可用，并只在编译 WireGuard 时匹配其变体；完整 feature 下函数体和邮箱语义保持不变。另将只用于 Trojan gRPC 的测试 helper 和 imports 限定到两个 feature 均启用的组合。
 - 预防措施：修改管理 API 的协议条件时逐项编译 API 单独及 API 加单协议的组合，并检查未编译协议的显式拒绝行为；不要以 all-features 成功代替精简验证。当前 CI 未自动执行这些 API 精简组合，后续纳入 CI 需单独审查工作流变更。
-- 回归验证：Linux 本地上述 8 组 `cargo check -p chimera_server_lib --no-default-features --features <组合>` 均通过；精简 API 的协议拒绝、SOCKS 用户管理拒绝和各协议现有目标用例通过。仅启用 `minimal-vless,chimera_server_lib/api` 的 app 与 Xray 26.9.9 在 `grpc_vless_multi_user_compat_with_xray_core` 中完成用户查询、添加和删除对照；其他管理场景未据此宣称互通。初次使用项目 `target` 运行精简测试时缺少生成的 `oid_db.rs`，未进入测试；原因未确定，后改用独立临时 Cargo 目录重新构建并通过。CI 待验证，具体命令和限制见 [架构记录](ARCHITECTURE.md#11-目录演进与工程边界)。
+- 回归验证：Linux 本地上述 8 组 `cargo check -p chimera_server_lib --no-default-features --features <组合>` 均通过；精简 API 的协议拒绝、SOCKS 用户管理拒绝和各协议现有目标用例通过。仅启用 `minimal-vless,chimera_server_lib/api` 的 app 与 Xray 26.9.9 在 `grpc_vless_multi_user_compat_with_xray_core` 中完成用户查询、添加和删除对照；其他管理场景未据此宣称互通。初次使用项目 `target` 运行精简测试时缺少生成的 `oid_db.rs`，未进入测试；原因未确定，后改用独立临时 Cargo 目录重新构建并通过。提交 `90cc44aed23cf53eed47aa8bc208b705ad39e41e` 的 [CI run 46782193226](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) 通过；该 CI 不覆盖上述 API 精简组合。具体命令和限制见 [架构记录](ARCHITECTURE.md#11-目录演进与工程边界)。
 - 重复事件：与 [LESSON-20261201-001](#lesson-20261201-001-tuic-单-feature-构建的出站函数条件不一致) 同属 feature 条件与调用方不一致，但涉及独立调用链。
 - 是否提议升级为强制规则：否；现有 feature 隔离要求已明确要求检查相关精简组合。
 
@@ -209,7 +209,7 @@
 - 修复措施：仅在三个兼容性测试的 Freedom 配置中允许 `127.0.0.1/32`、TCP 和该测试随机分配的 echo 端口；生产策略保持不变。
 - 预防措施：端到端测试使用受限的显式策略放行本机 fixture，不能通过放宽生产默认策略来绕开测试环境限制。
 - 回归验证：GitHub workflow 中 VLESS TCP、gRPC、HTTPUpgrade 三条精确 ignored 测试全部通过；本地使用同一固定版本 Xray 的这三项及额外 VLESS WebSocket TLS 用例也分别通过。Xray client：26.7.28；`ref/xray-core`：`701af60772cda123492f86e383e1fdba066614a9`。workflow：[39078597338](https://github.com/MFSGA/Chimera_Server/actions/runs/39078597338)。
-- 重复事件：无已知关联事件。
+- 重复事件：2026-12-02 本地执行 Trojan TCP/UDP 域名策略 ignored 测试时，在 TCP echo 阶段遇到 EOF，尚未到 UDP；测试原配置没有为两个回环 fixture 指定 Freedom allow。参照既有默认规则后，仅添加该测试 TCP/UDP 随机端口与 `127.0.0.1/32` 的 allow，同一命令在 Xray 26.9.9 下通过允许与拒绝场景。此次未在原提交单独重建基线或抓取拒绝日志；测试配置缺口与修正前后结果支持上述判断。命令：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_trojan_domain_access_policy_allows_and_rejects_target -- --ignored --exact`。
 - 是否提议升级为强制规则：否；通过显式测试配置即可避免。
 
 ### LESSON-20261016-001: 自动合并策略范围误设为所有同仓 PR

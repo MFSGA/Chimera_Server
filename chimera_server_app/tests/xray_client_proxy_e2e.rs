@@ -3437,7 +3437,24 @@ async fn xray_client_trojan_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [
+                    {
+                        "action": "allow",
+                        "network": "tcp",
+                        "port": echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    },
+                    {
+                        "action": "allow",
+                        "network": "udp",
+                        "port": udp_echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    }
+                ]}
+            }],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip

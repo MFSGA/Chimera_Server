@@ -19,6 +19,7 @@ chimera_reverse_mux_wire = { workspace = true, optional = true }
 chimera_proxy_protocol = { workspace = true }
 chimera_vless_wire = { workspace = true, optional = true }
 chimera_grpc_wire = { workspace = true, optional = true }
+chimera_trojan_udp_wire = { workspace = true, optional = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -110,7 +111,7 @@ http = []
 mixed = ["http"]
 httpupgrade = ["chimera_proxy_protocol/inbound"]
 grpc_transport = ["dep:chimera_grpc_wire"]
-trojan = []
+trojan = ["dep:chimera_trojan_udp_wire"]
 ws = ["chimera_proxy_protocol/inbound"]
 tls = ["x509-parser", "chimera_stream/tls"]
 reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality"]
