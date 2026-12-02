@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261202-001 | 2026-12-02 | Test / VLESS | 错误 UUID 互通测试缺少可达性对照，正确 UUID 也可能误报通过 | 修正后真实客户端与反向对照通过 | 本地 Xray 26.9.9 受控 UUID 替换 |
 | LESSON-20261201-002 | 2026-12-01 | Feature / 管理 API | 管理 API 与单独协议组合的条件编译错位 | 本地精简构建、测试和限定 Xray 互通通过；最终提交 CI 通过 | [基线 eda74e3](https://github.com/MFSGA/Chimera_Server/commit/eda74e3349160c9b7fe81f5d6a550242fd5de799)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) |
 | LESSON-20261201-001 | 2026-12-01 | Feature | TUIC 单 feature 构建缺少其调用的出站函数 | 本地单 feature 编译通过；最终提交 CI 通过 | [基线 f092908](https://github.com/MFSGA/Chimera_Server/commit/f092908ca63f41822d86b815bc12050c876077ab)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46743111648) |
 | LESSON-20261026-006 | 2026-10-26 | Workflow | 分支刷新用 PR 列表中不存在的 `changed_files` 字段，导致静默跳过 | Fix and CI verified; no sibling PR remained for live refresh | [candidate CI 40357296127](https://github.com/MFSGA/Chimera_Server/actions/runs/40357296127), [PR #33 CI 40358997828](https://github.com/MFSGA/Chimera_Server/actions/runs/40358997828), [auto-merge and refresh 40360401512](https://github.com/MFSGA/Chimera_Server/actions/runs/40360401512), [merged PR #33](https://github.com/MFSGA/Chimera_Server/pull/33) |
@@ -47,6 +48,20 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261202-001: 错误 UUID 测试缺少可达性对照
+- 发现日期（UTC）：2026-12-02
+- 分类：Test / Protocol
+- 严重度：Medium
+- 状态：修正后本地真实客户端与反向对照通过；当前切片的跨平台 CI 尚未运行。
+- 证据：在 socket crate 提取工作树中，使用临时 wrapper 将该测试生成的 Xray 配置中唯一 VLESS 用户从 `WRONG_TEST_UUID` 改为 `TEST_UUID`，其余夹具不变，旧的 `xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision` 仍报告通过，目标连接计数为零。临时配置确认实际使用正确 UUID，server 日志没有错误 UUID 诊断。
+- 影响范围：此 ignored 测试的判定能力；不能据此推断生产认证曾经放行无效 UUID。先前真正错误 UUID 的测试日志含认证拒绝诊断，但旧测试本身没有断言它。
+- 根本原因：旧用例只检查代理未成功、目标未接收连接；其回环目标也受 Freedom 私网默认规则约束，没有同配置正确 UUID 的可达性对照，因此其他失败路径可能让测试误报通过。未抓取上述正确 UUID 对照的具体路由拒绝日志，不能断言 Freedom 是唯一失败原因。
+- 修复措施：仅放行此 fixture 的 TCP 回环目标端口；先以正确 UUID 经同一服务端和目标完成 echo，再以错误 UUID 验证目标计数不再增加，并在有界时间内断言服务端认证拒绝诊断；子进程固定 `RUST_LOG=error`。
+- 预防措施：认证负向互通测试应有同目标可达的正向对照，必要时断言安全诊断；对照 mutation 使错误输入变为有效输入时，负向断言必须失败。
+- 回归验证：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision --locked -- --ignored --exact` 在 Linux 和本地 Xray 26.9.9 下通过。将 `XRAY_BIN` 指向仅替换测试临时配置 UUID 后执行同一二进制的 wrapper，再执行同一命令，修复后的测试按预期因成功 echo 而失败。wrapper 只修改测试生成的临时 JSON，不修改仓库配置。
+- 重复事件：与 [LESSON-20261017-002](#lesson-20261017-002-xray-smoke-的-loopback-echo-目标被-freedom-私网默认规则拒绝) 同涉及回环 fixture 与 Freedom 规则，此外本例确认了负向断言缺少可达性对照。
+- 是否提议升级为强制规则：否；先通过该测试的正负对照防止回归。
 
 ### LESSON-20261201-002: 管理 API 与协议 feature 的条件编译错位
 - 发现日期（UTC）：2026-12-01

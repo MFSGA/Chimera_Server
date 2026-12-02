@@ -596,6 +596,7 @@ dependencies = [
  "chimera_resolver",
  "chimera_reverse_mux_wire",
  "chimera_server_proto",
+ "chimera_socket",
  "chimera_stream",
  "chimera_tls_wire",
  "chimera_traffic",
@@ -667,6 +668,15 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "chimera_socket"
+version = "26.10.26"
+dependencies = [
+ "libc",
+ "socket2",
+ "tokio",
 ]
 
 [[package]]

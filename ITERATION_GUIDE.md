@@ -208,7 +208,8 @@ chimera_server_lib/src/
 | xudp message stream 与 registry | protocol/xudp 与 session | server 消息/策略类型与跨连接生命周期归属 |
 | gRPC 服务文件 | control/grpc | 编解码保留，业务事务移交已有 manager |
 | user_domain | policy | 访问规则而非通用用户存储 |
-| socket util、prefixed stream | transport 或 io | 只移动真实共享原语 |
+| socket 创建及平台选项原语 | `chimera_socket` | 配置、listener 生命周期与自定义选项解释仍归 server |
+| prefixed stream | `chimera_stream` | 保留原 server facade，只移动真实共享原语 |
 
 消除 `beginning` 和含义过宽的 `handler` 是长期归位方向；目录消失不是功能正确或架构完成的充分证据。
 
