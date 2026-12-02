@@ -599,6 +599,7 @@ dependencies = [
  "chimera_stream",
  "chimera_tls_wire",
  "chimera_traffic",
+ "chimera_trojan_udp_wire",
  "chimera_user_domain",
  "chimera_vless_wire",
  "chimera_xudp_wire",
@@ -700,6 +701,14 @@ dependencies = [
  "chimera_stream",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "chimera_trojan_udp_wire"
+version = "26.10.26"
+dependencies = [
+ "chimera_address",
+ "tokio",
 ]
 
 [[package]]
