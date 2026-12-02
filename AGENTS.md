@@ -181,11 +181,11 @@ Paths below are relative to the repository root.
 | `chimera_server_lib/src/handler/vless_reverse/mux_frame.rs`, `mux_io.rs` | Reverse Mux server facade and per-connection session ID tracker |
 | `chimera_proxy_protocol/src/` | PROXY protocol v1/v2 parser and outbound header encoder |
 | `chimera_server_lib/src/handler/proxy_protocol.rs`, `transport/tcp.rs` | PROXY protocol facades for inbound adapters and Freedom outbound |
+| `chimera_server_config/src/` | Literal configuration schema, parsing, routing schema, logging schema and config errors |
 | `chimera_server_lib/src/lib.rs` | Library entry points, runtime preparation and server lifecycle |
 | `chimera_server_lib/src/config_loader.rs` | Local and external configuration loading |
-| `chimera_server_lib/src/config/def.rs` | Literal configuration structures |
+| `chimera_server_lib/src/config/mod.rs` | Compatibility facade over `chimera_server_config` plus server-side compiler modules |
 | `chimera_server_lib/src/config/server_config/` | Server configuration types and builders |
-| `chimera_server_lib/src/config/rule/` | Routing configuration |
 | `chimera_server_lib/src/beginning/` | Listeners and transport entry points |
 | `chimera_server_lib/src/handler/` | Protocol and transport handler layers |
 | `chimera_server_lib/src/outbound.rs` | Outbound connection behavior |
@@ -318,7 +318,7 @@ Paths below are relative to the repository root.
 
 Run commands from the repository root unless stated otherwise. The root workspace contains
 `chimera_address`, `chimera_stream`, `chimera_user_domain`, `chimera_traffic`, `chimera_resolver`,
-`chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
+`chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_server_config`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
 and `chimera_tcp_reality_server`.
 `--all-features` enables all features of selected packages; it is not the default feature set.
 

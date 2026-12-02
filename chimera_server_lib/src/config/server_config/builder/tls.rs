@@ -1,7 +1,7 @@
 use crate::{Error, config::StreamSettings};
 
 #[cfg(feature = "reality")]
-use crate::reality::{decode_private_key, decode_short_id};
+use chimera_reality::reality::{decode_private_key, decode_short_id};
 
 #[cfg(feature = "reality")]
 use super::super::types::RealityTransportConfig;

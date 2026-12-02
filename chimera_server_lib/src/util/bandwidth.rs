@@ -1,17 +1,10 @@
-use serde::{Deserialize, Serialize};
+pub use chimera_server_config::BandwidthValue;
 
 const BYTE: u64 = 1;
 const KILOBYTE: u64 = BYTE * 1_000;
 const MEGABYTE: u64 = KILOBYTE * 1_000;
 const GIGABYTE: u64 = MEGABYTE * 1_000;
 const TERABYTE: u64 = GIGABYTE * 1_000;
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum BandwidthValue {
-    Number(u64),
-    String(String),
-}
 
 pub fn parse_bandwidth(value: BandwidthValue) -> Result<u64, String> {
     match value {

@@ -12,10 +12,10 @@ use crate::{
     routing_state::SniffExclusionMatcher,
 };
 
-#[cfg(feature = "reality")]
-use crate::reality::CipherSuite;
 #[cfg(feature = "ws")]
 use crate::util::option::OneOrSome;
+#[cfg(feature = "reality")]
+use chimera_reality::reality::CipherSuite;
 
 use super::quic::ServerQuicConfig;
 #[cfg(feature = "ws")]
@@ -700,8 +700,10 @@ pub struct RealityTransportConfig {
 
 #[cfg(feature = "reality")]
 impl RealityTransportConfig {
-    pub fn to_reality_server_config(&self) -> crate::reality::RealityServerConfig {
-        crate::reality::RealityServerConfig {
+    pub fn to_reality_server_config(
+        &self,
+    ) -> chimera_reality::reality::RealityServerConfig {
+        chimera_reality::reality::RealityServerConfig {
             private_key: self.private_key,
             short_ids: self.short_ids.clone(),
             dest: self.dest.clone(),

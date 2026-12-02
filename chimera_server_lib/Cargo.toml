@@ -10,6 +10,7 @@ chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }
 chimera_traffic = { workspace = true }
 chimera_resolver = { workspace = true }
+chimera_server_config = { workspace = true }
 chimera_reality = { workspace = true, optional = true }
 chimera_geodata = { workspace = true }
 chimera_tls_wire = { workspace = true }
@@ -30,10 +31,7 @@ prost = { workspace = true }
 tokio-stream = { workspace = true, optional = true }
 
 serde = { workspace = true }
-serde_path_to_error = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-json5 = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -103,29 +101,30 @@ rtnetlink = { workspace = true, optional = true }
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 etherparse = "0.21.0"
+json5 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 brutal-ack-batch-trace = []
 brutal-pacing-trace = []
-hysteria = ["uuid", "lru", "flate2", "blake2"]
+hysteria = ["uuid", "lru", "flate2", "blake2", "chimera_server_config/hysteria"]
 http = []
 mixed = ["http"]
-httpupgrade = ["chimera_proxy_protocol/inbound"]
-grpc_transport = ["dep:chimera_grpc_wire"]
-trojan = ["dep:chimera_trojan_udp_wire"]
-ws = ["chimera_proxy_protocol/inbound"]
+httpupgrade = ["chimera_proxy_protocol/inbound", "chimera_server_config/httpupgrade"]
+grpc_transport = ["dep:chimera_grpc_wire", "chimera_server_config/grpc_transport"]
+trojan = ["dep:chimera_trojan_udp_wire", "chimera_server_config/trojan"]
+ws = ["chimera_proxy_protocol/inbound", "chimera_server_config/ws"]
 tls = ["x509-parser", "chimera_stream/tls"]
-reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality"]
+reality = ["dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality", "chimera_server_config/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
-vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire"]
+vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire", "chimera_server_config/vless"]
 vless-reverse = ["vless", "dep:chimera_reverse_mux_wire"]
-vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire"]
-wireguard = ["dep:boringtun", "dep:tun"]
+vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire", "chimera_server_config/vmess"]
+wireguard = ["dep:boringtun", "dep:tun", "chimera_server_config/wireguard"]
 tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:rtnetlink"]
 tun-gateway = ["tun-runtime"]
-xray-tun = ["tun-runtime"]
-tuic = ["dashmap", "lru", "uuid"]
+xray-tun = ["tun-runtime", "chimera_server_config/xray-tun"]
+tuic = ["dashmap", "lru", "uuid", "chimera_server_config/tuic"]
 traffic = ["chimera_traffic/traffic"]
 api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 

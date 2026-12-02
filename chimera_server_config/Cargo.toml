@@ -1,0 +1,44 @@
+[package]
+name = "chimera_server_config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera_mkcp = { workspace = true }
+chimera_resolver = { workspace = true }
+chimera_reality = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_path_to_error = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+json5 = { workspace = true }
+regex = { workspace = true }
+idna = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["full"]
+full = [
+    "grpc_transport",
+    "hysteria",
+    "httpupgrade",
+    "reality",
+    "trojan",
+    "tuic",
+    "vless",
+    "vmess",
+    "wireguard",
+    "ws",
+]
+grpc_transport = []
+hysteria = []
+httpupgrade = []
+reality = ["dep:chimera_reality", "chimera_reality/reality"]
+trojan = []
+tuic = []
+vless = []
+vmess = []
+wireguard = []
+ws = []
+xray-tun = []

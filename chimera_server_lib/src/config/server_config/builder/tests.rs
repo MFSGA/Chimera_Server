@@ -1854,8 +1854,8 @@ fn vless_reality_builder_preserves_cipher_suites() {
             assert_eq!(
                 reality.cipher_suites,
                 vec![
-                    crate::reality::CipherSuite::CHACHA20_POLY1305_SHA256,
-                    crate::reality::CipherSuite::AES_128_GCM_SHA256,
+                    chimera_reality::reality::CipherSuite::CHACHA20_POLY1305_SHA256,
+                    chimera_reality::reality::CipherSuite::AES_128_GCM_SHA256,
                 ]
             );
             assert_eq!(

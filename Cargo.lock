@@ -588,6 +588,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera_server_config"
+version = "26.10.26"
+dependencies = [
+ "chimera_mkcp",
+ "chimera_reality",
+ "chimera_resolver",
+ "idna",
+ "json5",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml",
+ "thiserror",
+]
+
+[[package]]
 name = "chimera_server_lib"
 version = "26.10.26"
 dependencies = [
@@ -610,6 +627,7 @@ dependencies = [
  "chimera_reality",
  "chimera_resolver",
  "chimera_reverse_mux_wire",
+ "chimera_server_config",
  "chimera_server_proto",
  "chimera_socket",
  "chimera_stream",
@@ -651,8 +669,6 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "serde_path_to_error",
- "serde_yaml",
  "sha1 0.11.0",
  "sha2",
  "shake",

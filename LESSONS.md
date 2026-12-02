@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261202-003 | 2026-12-02 | Feature / REALITY | Reality feature 借用 rustls feature unification 选择 aws-lc-rs backend | 独立配置 crate 测试通过 | 初次 `cargo test -p chimera_server_config --locked` 失败，显式 feature 修复后 33 tests 通过 |
 | LESSON-20261202-002 | 2026-12-02 | Lifecycle / MCP | listener owner 停止后已升级 WebSocket 仍存活 | 本地修复、连接关闭测试和跨平台 CI 通过 | [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451)，本地 owner abort 复现和回归测试 |
 | LESSON-20261202-001 | 2026-12-02 | Test / VLESS | 错误 UUID 互通测试缺少可达性对照，正确 UUID 也可能误报通过 | 修正后真实客户端与反向对照通过 | 本地 Xray 26.9.9 受控 UUID 替换 |
 | LESSON-20261201-002 | 2026-12-01 | Feature / 管理 API | 管理 API 与单独协议组合的条件编译错位 | 本地精简构建、测试和限定 Xray 互通通过；最终提交 CI 通过 | [基线 eda74e3](https://github.com/MFSGA/Chimera_Server/commit/eda74e3349160c9b7fe81f5d6a550242fd5de799)，[最终提交 CI](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) |
@@ -49,6 +50,21 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261202-003: REALITY feature 借用 rustls feature unification
+- 发现日期（UTC）：2026-12-02
+- 分类：Feature / Config
+- 严重度：Medium
+- 状态：Verified
+- 证据：首次独立运行 `cargo test -p chimera_server_config --locked` 时，`aws-lc-rs` build script 因未选择 `aws-lc-sys`、`non-fips` 或 `fips` 任一 backend feature 而失败。server 组合构建由 `rustls/aws_lc_rs` feature unification 掩盖了 `chimera_reality` manifest 的缺项；独立 schema crate 加载 REALITY CipherSuite 后暴露了该边界。
+- 影响范围：独立启用 `chimera_reality/reality` feature 且没有其他 Rustls consumer 的构建；先前 server 组合构建未受影响。
+- 观察到的失败：独立 config crate test 在 AWS-LC native build 前退出，测试没有运行。
+- 根本原因：`chimera_reality` 的 `reality` feature 启用了可选 `aws-lc-rs` 依赖，但未自行启用其 native backend；workspace 其他依赖偶然补上 feature，造成包单独使用时构建失败。
+- 修复措施：在 `chimera_reality/Cargo.toml` 的 `reality` feature 显式加入 `aws-lc-rs/aws-lc-sys`，与项目 rustls provider 所选 backend 一致；该修复只闭合 feature graph，不改变 REALITY wire 或密钥行为。
+- 预防措施：新 crate/独立 feature 应在 `--no-default-features` 与需要的 feature 单独组合下验证，不将 workspace feature unification 当作依赖声明。
+- 回归验证：修复后 `cargo test -p chimera_server_config --locked` 通过（33 passed，0 failed）；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。独立 config test 覆盖 `chimera_server_config` 的默认 `full` feature，包括 `reality`。
+- 重复事件：与 feature isolation 的一般风险有关；未发现同一 backend 选择故障的既往条目。
+- 是否提议升级为强制规则：否；现有 feature isolation 规则已要求检查实际依赖图和精简组合。
 
 ### LESSON-20261202-002: MCP owner 退出后连接未关闭
 - 发现日期（UTC）：2026-12-02

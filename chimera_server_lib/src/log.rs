@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
     io::{self, BufWriter, Write},
@@ -20,6 +19,10 @@ use tracing_subscriber::{
 
 use crate::Error;
 
+pub use crate::config::LogConfig;
+#[allow(unused_imports)]
+pub use crate::config::LogLevel;
+
 type FormatLayer = fmt::Layer<Registry, DefaultFields, Format, BoxMakeWriter>;
 type FormatReloadLayer = reload::Layer<FormatLayer, Registry>;
 type FormatSubscriber = Layered<FormatReloadLayer, Registry>;
@@ -29,51 +32,6 @@ static LOG_FORMAT_RELOAD: OnceLock<reload::Handle<FormatLayer, Registry>> =
     OnceLock::new();
 static LOG_FILTER_RELOAD: OnceLock<FilterReloadHandle> = OnceLock::new();
 static LOG_STATE: OnceLock<RwLock<LogState>> = OnceLock::new();
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct LogConfig {
-    pub access: Option<String>,
-    pub dns_log: bool,
-    pub error: Option<String>,
-    // default value is Debug
-    pub loglevel: LogLevel,
-}
-
-impl Default for LogConfig {
-    fn default() -> Self {
-        Self {
-            access: Some("none".to_string()),
-            dns_log: false,
-            error: None,
-            loglevel: Default::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum LogLevel {
-    #[default]
-    Debug,
-    Info,
-    Warning,
-    Error,
-    None,
-}
-
-impl LogLevel {
-    fn as_directive(self) -> &'static str {
-        match self {
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warning => "warn",
-            LogLevel::Error => "error",
-            LogLevel::None => "off",
-        }
-    }
-}
 
 pub fn init(
     cfg: Option<&LogConfig>,
@@ -85,7 +43,15 @@ pub fn init(
     log_cfg.install(cwd, override_error_target)
 }
 
-impl LogConfig {
+trait LogConfigInstall {
+    fn install(
+        &self,
+        cwd: Option<&str>,
+        override_error_target: Option<&str>,
+    ) -> Result<(), Error>;
+}
+
+impl LogConfigInstall for LogConfig {
     fn install(
         &self,
         cwd: Option<&str>,
