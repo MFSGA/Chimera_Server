@@ -143,6 +143,7 @@ impl RuntimeLifecycleState {
 
 mod data_plane;
 use data_plane::DataPlaneState;
+pub(crate) use data_plane::OutboundRoutingRuntime;
 pub use data_plane::{DataPlaneRuntime, InboundHandshakeRuntime};
 
 #[derive(Debug, Clone)]

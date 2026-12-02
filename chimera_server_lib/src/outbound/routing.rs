@@ -9,7 +9,7 @@ use crate::{
     resolver::{Resolver, resolve_single_address},
     routing_process::enrich_routing_input,
     routing_state::{DomainStrategy, RoutingInput},
-    runtime::{DataPlaneRuntime, OutboundSummary},
+    runtime::{OutboundRoutingRuntime, OutboundSummary},
     user_domain::UserDomainAccessAuditContext,
 };
 
@@ -140,7 +140,7 @@ pub(crate) fn apply_routing_metadata(
 pub(super) async fn plan_tcp_route(
     resolver: &Arc<dyn Resolver>,
     remote_location: &NetLocation,
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     inbound_tag: &str,
     user: &str,
     source_addr: SocketAddr,
@@ -205,7 +205,7 @@ pub(super) async fn plan_tcp_route(
 pub(crate) async fn select_direct_outbound_for_location(
     resolver: &Arc<dyn Resolver>,
     remote_location: &NetLocation,
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     context: OutboundRoutingContext<'_>,
 ) -> std::io::Result<(DirectOutboundAction, Option<SocketAddr>)> {
     let policy_identities = context.metadata.policy_identities.clone();
@@ -389,7 +389,7 @@ fn invalid_routing_error(error: String) -> std::io::Error {
 async fn resolve_all_addresses(
     resolver: &Arc<dyn Resolver>,
     location: &NetLocation,
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
 ) -> std::io::Result<Vec<SocketAddr>> {
     let addresses = resolver
         .resolve_location(location)
@@ -408,7 +408,7 @@ async fn resolve_all_addresses(
 async fn resolve_single_address_recorded(
     resolver: &Arc<dyn Resolver>,
     location: &NetLocation,
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
 ) -> std::io::Result<SocketAddr> {
     resolve_single_address(resolver, location)
         .await
@@ -438,7 +438,7 @@ fn routing_resolution_location(
 }
 
 async fn enrich_route_input_if_needed(
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     mut input: RoutingInput,
 ) -> RoutingInput {
     if runtime.routing_needs_process_lookup(&input) {
@@ -495,7 +495,7 @@ fn unresolved_connection_routing_input(
 
 #[cfg(any(test, feature = "tuic"))]
 pub(crate) fn select_direct_outbound(
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
     network_name: &str,
 ) -> std::io::Result<DirectOutboundAction> {
@@ -504,7 +504,7 @@ pub(crate) fn select_direct_outbound(
 
 #[cfg(any(test, feature = "hysteria", feature = "tuic"))]
 pub(crate) fn select_direct_outbound_with_policy_identities(
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
     network_name: &str,
     policy_identities: &[String],

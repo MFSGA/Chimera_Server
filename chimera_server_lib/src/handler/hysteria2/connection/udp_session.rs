@@ -25,7 +25,7 @@ use crate::{
         select_direct_outbound_with_policy_identities,
     },
     resolver::{Resolver, resolve_single_address},
-    runtime::DataPlaneRuntime,
+    runtime::{DataPlaneRuntime, OutboundRoutingRuntime},
     traffic::{
         ConnectionGuard, TrafficContext, record_transfer, register_connection,
     },
@@ -60,6 +60,7 @@ pub(super) async fn drive_udp_datagrams(
         .clone()
         .unwrap_or(auth_ctx.client.password.clone());
     let policy_identities = vec![auth_ctx.client.password.clone()];
+    let outbound_routing = runtime.outbound_routing();
     let base_context = hysteria2_traffic_context(
         &auth_ctx.client,
         inbound_tag.as_str(),
@@ -135,7 +136,7 @@ pub(super) async fn drive_udp_datagrams(
         // still required because policy and destination can change while a
         // Hysteria2 session is alive.
         if !allows_hysteria2_domain(
-            &runtime,
+            &outbound_routing,
             &policy_identities,
             &identity,
             &inbound_tag,
@@ -290,7 +291,7 @@ pub(super) async fn drive_udp_datagrams(
         // or mutate the session destination on their own.
         if completed_location != session.last_location {
             if !allows_hysteria2_domain(
-                &runtime,
+                &outbound_routing,
                 &policy_identities,
                 &identity,
                 &inbound_tag,
@@ -329,7 +330,7 @@ pub(super) async fn drive_udp_datagrams(
         route_input.protocol = "hysteria2".to_string();
         route_input.vless_route = auth_ctx.vless_route;
         let action = match select_direct_outbound_with_policy_identities(
-            &runtime,
+            &outbound_routing,
             &route_input,
             "udp",
             &policy_identities,
@@ -413,7 +414,7 @@ pub(super) async fn drive_udp_datagrams(
 }
 
 pub(super) fn allows_hysteria2_domain(
-    runtime: &DataPlaneRuntime,
+    runtime: &OutboundRoutingRuntime,
     policy_identities: &[String],
     identity: &str,
     inbound_tag: &str,

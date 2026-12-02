@@ -82,6 +82,7 @@ pub(crate) async fn run_multi_directional_udp_with_tasks(
         .map(|context| context.policy_identities.as_slice())
         .unwrap_or_default();
     let _connection_guard = register_connection(traffic_context.as_ref());
+    let outbound_routing = runtime.outbound_routing();
     let (response_sender, mut response_receiver) =
         mpsc::channel::<TargetedUdpResponse>(UDP_SESSION_CHANNEL_CAPACITY);
     let mut sessions =
@@ -106,7 +107,7 @@ pub(crate) async fn run_multi_directional_udp_with_tasks(
                 let (action, target_addr) = match select_direct_outbound_for_location(
                     &resolver,
                     &target_location,
-                    &runtime,
+                    &outbound_routing,
                     OutboundRoutingContext::new(
                         &inbound_tag,
                         &identity,

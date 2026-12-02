@@ -26,10 +26,11 @@ pub(crate) async fn run_bidirectional_udp(
         .as_ref()
         .and_then(|context| context.identity.as_deref())
         .unwrap_or_default();
+    let outbound_routing = runtime.outbound_routing();
     let (action, target_addr) = select_direct_outbound_for_location(
         &resolver,
         &remote_location,
-        &runtime,
+        &outbound_routing,
         OutboundRoutingContext::new(
             inbound_tag,
             identity,
