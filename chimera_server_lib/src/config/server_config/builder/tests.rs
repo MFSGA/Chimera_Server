@@ -1150,6 +1150,52 @@ fn shadowsocks_inbound_builds_legacy_tcp() {
 
 #[cfg(feature = "shadowsocks")]
 #[test]
+fn shadowsocks_inbound_rejects_invalid_credentials() {
+    for (method, password, expected) in [
+        ("aes-128-gcm", "", "password is not specified"),
+        (
+            "unsupported",
+            "secret",
+            "unsupported Shadowsocks cipher method",
+        ),
+        (
+            "2022-blake3-aes-128-gcm",
+            "AA==",
+            "key length must be 16 bytes",
+        ),
+        (
+            "2022-blake3-aes-128-gcm",
+            "QUJD$",
+            "invalid Shadowsocks 2022 base64 key",
+        ),
+        (
+            "2022-blake3-xchacha20-poly1305",
+            "secret",
+            "does not support XChaCha20-Poly1305",
+        ),
+    ] {
+        let inbound: InboudItem = serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 10000,
+            "protocol": "shadowsocks",
+            "tag": "ss-invalid",
+            "settings": {"method": method, "password": password}
+        }))
+        .expect("valid Shadowsocks input shape");
+        let error = ServerConfig::try_from(inbound)
+            .expect_err("invalid Shadowsocks credentials must fail compilation");
+        assert!(error.to_string().contains(expected), "{error}");
+        if password == "QUJD$" {
+            assert!(!error.to_string().contains('$'));
+            assert!(!error.to_string().contains(password));
+            assert!(!error.to_string().contains("36"));
+            assert!(!error.to_string().contains("Invalid symbol"));
+        }
+    }
+}
+
+#[cfg(feature = "shadowsocks")]
+#[test]
 fn shadowsocks_inbound_preserves_multiple_legacy_users() {
     let inbound: InboudItem = serde_json::from_value(serde_json::json!({
         "listen": "127.0.0.1",
