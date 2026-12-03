@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use futures::TryStreamExt;
 use rtnetlink::{Handle as NetlinkHandle, RouteMessageBuilder};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 /// An IPv4 or IPv6 network prefix used by TUN route configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +85,15 @@ impl From<std::io::Error> for TunNetlinkError {
     }
 }
 
+fn setup_rollback_error(
+    setup: TunNetlinkError,
+    rollback: std::io::Error,
+) -> TunNetlinkError {
+    TunNetlinkError::Io(std::io::Error::other(format!(
+        "{setup}; TUN resource rollback failed: {rollback}"
+    )))
+}
+
 /// Configures an IPv6 address on a TUN interface using a one-shot netlink connection.
 pub async fn configure_ipv6_tun_address(
     device_name: &str,
@@ -128,6 +138,27 @@ impl Drop for AbortOnDropNetlinkTask {
     }
 }
 
+// A cancellation request is checked only between netlink operations. Once an
+// operation has been sent, its acknowledgement must be awaited before the
+// owner can decide which resources to remove. The enclosing future still needs
+// to be supervised to completion; dropping it does not perform async cleanup.
+macro_rules! rollback_if_cancelled {
+    ($cancellation:expr, $managed:expr) => {
+        if $cancellation.is_some_and(CancellationToken::is_cancelled) {
+            let error = match $managed.remove().await {
+                Ok(()) => std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "TUN resource installation cancelled",
+                ),
+                Err(error) => std::io::Error::other(format!(
+                    "TUN resource installation cancelled and rollback failed: {error}"
+                )),
+            };
+            return Err(TunNetlinkError::Io(error));
+        }
+    };
+}
+
 /// Owns the routes and source-policy rules installed for a TUN gateway.
 ///
 /// This value must be explicitly removed with [`ManagedTunRouting::remove`]. Dropping it
@@ -166,21 +197,22 @@ pub struct ManagedTunSystemRoutes {
 impl ManagedTunSystemRoutes {
     /// Removes the installed system routes in reverse installation order.
     pub async fn remove(mut self) -> std::io::Result<()> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         for route in self.routes.drain(..).rev() {
+            let description = format!("{route:?}");
             if let Err(error) = self.handle.route().del(route).execute().await {
-                tracing::warn!(%error, "failed to remove an Xray TUN system route");
-                first_error.get_or_insert_with(|| std::io::Error::other(error));
+                tracing::warn!(%error, %description, "failed to remove an Xray TUN system route");
+                errors.push(format!("system route {description}: {error}"));
             }
         }
-        first_error.map_or(Ok(()), Err)
+        cleanup_errors(errors)
     }
 }
 
 impl ManagedTunAddresses {
     /// Removes the installed interface addresses in reverse installation order.
     pub async fn remove(mut self) -> std::io::Result<()> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         for address in self.addresses.drain(..).rev() {
             let message = tun_address_message(self.interface_index, address);
             if let Err(error) = self.handle.address().del(message).execute().await {
@@ -189,10 +221,13 @@ impl ManagedTunAddresses {
                     %error,
                     "failed to remove an Xray TUN inbound interface address"
                 );
-                first_error.get_or_insert_with(|| std::io::Error::other(error));
+                errors.push(format!(
+                    "address {}/{}: {error}",
+                    address.address, address.prefix_len
+                ));
             }
         }
-        first_error.map_or(Ok(()), Err)
+        cleanup_errors(errors)
     }
 }
 
@@ -203,6 +238,25 @@ impl ManagedTunAddresses {
 pub async fn install_xray_tun_addresses(
     device_name: &str,
     addresses: &[TunInterfaceAddress],
+) -> Result<Option<ManagedTunAddresses>, TunNetlinkError> {
+    install_xray_tun_addresses_inner(device_name, addresses, None).await
+}
+
+/// Installs addresses with cooperative cancellation between netlink operations.
+/// The caller must supervise this future through completion, including rollback.
+pub async fn install_xray_tun_addresses_until_cancelled(
+    device_name: &str,
+    addresses: &[TunInterfaceAddress],
+    cancellation: &CancellationToken,
+) -> Result<Option<ManagedTunAddresses>, TunNetlinkError> {
+    install_xray_tun_addresses_inner(device_name, addresses, Some(cancellation))
+        .await
+}
+
+async fn install_xray_tun_addresses_inner(
+    device_name: &str,
+    addresses: &[TunInterfaceAddress],
+    cancellation: Option<&CancellationToken>,
 ) -> Result<Option<ManagedTunAddresses>, TunNetlinkError> {
     if addresses.is_empty() {
         return Ok(None);
@@ -240,6 +294,7 @@ pub async fn install_xray_tun_addresses(
         addresses: Vec::with_capacity(addresses.len()),
     };
     for address in addresses {
+        rollback_if_cancelled!(cancellation, managed);
         if let Err(source) = managed
             .handle
             .address()
@@ -253,11 +308,13 @@ pub async fn install_xray_tun_addresses(
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial Xray TUN address setup");
+                return Err(setup_rollback_error(error, cleanup_error));
             }
             return Err(error);
         }
         managed.addresses.push(*address);
     }
+    rollback_if_cancelled!(cancellation, managed);
     Ok(Some(managed))
 }
 
@@ -304,6 +361,25 @@ pub async fn install_xray_tun_system_routes(
     device_name: &str,
     prefixes: &[IpPrefix],
 ) -> Result<Option<ManagedTunSystemRoutes>, TunNetlinkError> {
+    install_xray_tun_system_routes_inner(device_name, prefixes, None).await
+}
+
+/// Installs routes with cooperative cancellation between netlink operations.
+/// The caller must supervise this future through completion, including rollback.
+pub async fn install_xray_tun_system_routes_until_cancelled(
+    device_name: &str,
+    prefixes: &[IpPrefix],
+    cancellation: &CancellationToken,
+) -> Result<Option<ManagedTunSystemRoutes>, TunNetlinkError> {
+    install_xray_tun_system_routes_inner(device_name, prefixes, Some(cancellation))
+        .await
+}
+
+async fn install_xray_tun_system_routes_inner(
+    device_name: &str,
+    prefixes: &[IpPrefix],
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ManagedTunSystemRoutes>, TunNetlinkError> {
     if prefixes.is_empty() {
         return Ok(None);
     }
@@ -343,6 +419,7 @@ pub async fn install_xray_tun_system_routes(
     };
 
     for prefix in prefixes {
+        rollback_if_cancelled!(cancellation, managed);
         let route = build_xray_system_route(*prefix, link.header.index);
         if let Err(source) =
             managed.handle.route().add(route.clone()).execute().await
@@ -352,31 +429,43 @@ pub async fn install_xray_tun_system_routes(
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial Xray TUN system routes");
+                return Err(setup_rollback_error(error, cleanup_error));
             }
             return Err(error);
         }
         managed.routes.push(route);
     }
+    rollback_if_cancelled!(cancellation, managed);
     Ok(Some(managed))
 }
 
 impl ManagedTunRouting {
     /// Removes installed source-policy rules and routes in reverse installation order.
     pub async fn remove(mut self) -> std::io::Result<()> {
-        let mut first_error = None;
+        let mut errors = Vec::new();
         for rule in self.rules.drain(..).rev() {
+            let description = format!("{rule:?}");
             if let Err(error) = self.handle.rule().del(rule).execute().await {
-                tracing::warn!(%error, "failed to remove a managed TUN source-routing rule");
-                first_error.get_or_insert_with(|| std::io::Error::other(error));
+                tracing::warn!(%error, %description, "failed to remove a managed TUN source-routing rule");
+                errors.push(format!("source rule {description}: {error}"));
             }
         }
         for route in self.routes.drain(..).rev() {
+            let description = format!("{route:?}");
             if let Err(error) = self.handle.route().del(route).execute().await {
-                tracing::warn!(%error, "failed to remove a managed TUN route");
-                first_error.get_or_insert_with(|| std::io::Error::other(error));
+                tracing::warn!(%error, %description, "failed to remove a managed TUN route");
+                errors.push(format!("route {description}: {error}"));
             }
         }
-        first_error.map_or(Ok(()), Err)
+        cleanup_errors(errors)
+    }
+}
+
+fn cleanup_errors(errors: Vec<String>) -> std::io::Result<()> {
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(errors.join("; ")))
     }
 }
 
@@ -464,6 +553,50 @@ pub async fn install_tun_routing(
     route_table: u32,
     route_rule_priority: u32,
 ) -> Result<Option<ManagedTunRouting>, TunNetlinkError> {
+    install_tun_routing_inner(
+        device_name,
+        input_interface,
+        routes,
+        route_from,
+        route_table,
+        route_rule_priority,
+        None,
+    )
+    .await
+}
+
+/// Installs routing with cooperative cancellation between netlink operations.
+/// The caller must supervise this future through completion, including rollback.
+pub async fn install_tun_routing_until_cancelled(
+    device_name: &str,
+    input_interface: Option<&str>,
+    routes: &[IpPrefix],
+    route_from: &[IpPrefix],
+    route_table: u32,
+    route_rule_priority: u32,
+    cancellation: &CancellationToken,
+) -> Result<Option<ManagedTunRouting>, TunNetlinkError> {
+    install_tun_routing_inner(
+        device_name,
+        input_interface,
+        routes,
+        route_from,
+        route_table,
+        route_rule_priority,
+        Some(cancellation),
+    )
+    .await
+}
+
+async fn install_tun_routing_inner(
+    device_name: &str,
+    input_interface: Option<&str>,
+    routes: &[IpPrefix],
+    route_from: &[IpPrefix],
+    route_table: u32,
+    route_rule_priority: u32,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ManagedTunRouting>, TunNetlinkError> {
     if routes.is_empty() {
         return Ok(None);
     }
@@ -529,6 +662,7 @@ pub async fn install_tun_routing(
         rules: Vec::with_capacity(route_from.len()),
     };
 
+    rollback_if_cancelled!(cancellation, managed);
     if let Err(source) =
         verify_managed_route_table_is_empty(&managed.handle, route_table).await
     {
@@ -539,6 +673,7 @@ pub async fn install_tun_routing(
     }
 
     for prefix in routes {
+        rollback_if_cancelled!(cancellation, managed);
         let route = build_tun_route(*prefix, link.header.index, route_table);
         if let Err(source) =
             managed.handle.route().add(route.clone()).execute().await
@@ -549,12 +684,14 @@ pub async fn install_tun_routing(
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial TUN route setup");
+                return Err(setup_rollback_error(error, cleanup_error));
             }
             return Err(error);
         }
         managed.routes.push(route);
     }
 
+    rollback_if_cancelled!(cancellation, managed);
     if let Err(source) =
         verify_rule_priority_is_available(&managed.handle, route_rule_priority).await
     {
@@ -564,11 +701,13 @@ pub async fn install_tun_routing(
         )));
         if let Err(cleanup_error) = managed.remove().await {
             tracing::error!(%cleanup_error, "failed to roll back TUN routes after a rule-priority conflict");
+            return Err(setup_rollback_error(error, cleanup_error));
         }
         return Err(error);
     }
 
     for prefix in route_from {
+        rollback_if_cancelled!(cancellation, managed);
         let rule = build_tun_source_rule(
             *prefix,
             input_interface,
@@ -584,12 +723,14 @@ pub async fn install_tun_routing(
             )));
             if let Err(cleanup_error) = managed.remove().await {
                 tracing::error!(%cleanup_error, "failed to roll back partial TUN route setup");
+                return Err(setup_rollback_error(error, cleanup_error));
             }
             return Err(error);
         }
         managed.rules.push(rule);
     }
 
+    rollback_if_cancelled!(cancellation, managed);
     Ok(Some(managed))
 }
 

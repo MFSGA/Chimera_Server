@@ -15,5 +15,7 @@ mod linux;
 pub use linux::{
     IpPrefix, ManagedTunAddresses, ManagedTunRouting, ManagedTunSystemRoutes,
     TunInterfaceAddress, TunNetlinkError, configure_ipv6_tun_address,
-    install_tun_routing, install_xray_tun_addresses, install_xray_tun_system_routes,
+    install_tun_routing, install_tun_routing_until_cancelled,
+    install_xray_tun_addresses, install_xray_tun_addresses_until_cancelled,
+    install_xray_tun_system_routes, install_xray_tun_system_routes_until_cancelled,
 };
