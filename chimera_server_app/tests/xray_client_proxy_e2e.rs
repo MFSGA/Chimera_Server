@@ -1542,7 +1542,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_shadowsocks() {
                 }],
                 "outbounds": [{
                     "tag": "direct",
-                    "protocol": "freedom"
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [
+                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
+                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
+                    ]}
                 }]
             }),
         );
@@ -1834,7 +1838,11 @@ async fn xray_client_can_proxy_tcp_and_aes_udp_through_chimera_shadowsocks_2022(
                 }],
                 "outbounds": [{
                     "tag": "direct",
-                    "protocol": "freedom"
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [
+                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
+                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
+                    ]}
                 }]
             }),
         );
@@ -4272,7 +4280,16 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_mkcp() {
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "tcp",
+                    "port": echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }]
         }),
     );
     write_json(
@@ -5884,7 +5901,11 @@ fn start_chimera_with_env(
     config: &Path,
     envs: &[(&str, &str)],
 ) -> ChildGuard {
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_chimera_server_app"));
+    // Allow the same interoperability fixtures to exercise a dedicated
+    // server binary. The ordinary app remains the default test subject.
+    let binary = env::var_os("CHIMERA_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_chimera_server_app")));
     ChildGuard::spawn_with_env(
         "chimera",
         &binary,

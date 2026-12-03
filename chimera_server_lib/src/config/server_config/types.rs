@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::{
     address::{BindLocation, NetLocation},
     config::Transport,
-    routing_state::SniffExclusionMatcher,
+    routing_matcher::SniffExclusionMatcher,
 };
 
 #[cfg(feature = "ws")]

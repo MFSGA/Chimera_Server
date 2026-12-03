@@ -1,6 +1,7 @@
 #[cfg(feature = "grpc_transport")]
 pub(crate) mod grpc;
 mod listener_plan;
+#[cfg(feature = "mkcp")]
 #[allow(dead_code)]
 pub(crate) mod mkcp;
 pub(crate) mod quic;
@@ -12,6 +13,7 @@ pub(crate) mod xhttp;
 /// a listener failure. Quinn reports UDP socket I/O failure by terminating its
 /// internal endpoint driver; a naturally completed accept is unexpected for
 /// these server-owned endpoints and must reach generation-aware health.
+#[cfg(any(feature = "hysteria", feature = "tuic", feature = "tls", test))]
 #[allow(dead_code)] // Used by QUIC-based transports when their features are enabled.
 pub(crate) async fn accept_quic_with_health(
     endpoint: &quinn::Endpoint,

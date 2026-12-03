@@ -304,6 +304,12 @@ pub(super) fn plan_mkcp_transport(
         return Ok(None);
     }
 
+    if !cfg!(feature = "mkcp") {
+        return Err(Error::InvalidConfig(
+            "mKCP transport requires the mkcp feature".into(),
+        ));
+    }
+
     let settings = stream_settings.kcp_settings.clone().unwrap_or_default();
     if settings.header.is_some() || settings.seed.is_some() {
         return Err(Error::InvalidConfig(

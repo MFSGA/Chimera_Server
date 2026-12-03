@@ -137,6 +137,7 @@ async fn quic_endpoint_driver_loss_reaches_inbound_health() {
     assert!(!runtime.is_ready());
 }
 
+#[cfg(feature = "mkcp")]
 #[tokio::test]
 async fn mkcp_transport_binds_udp_and_tracks_protocol_session() {
     let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -203,7 +204,102 @@ async fn mkcp_transport_binds_udp_and_tracks_protocol_session() {
     panic!("dropping mKCP listener owner must release tracked protocol session");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(feature = "mkcp"))]
+#[tokio::test]
+async fn directly_constructed_mkcp_transport_fails_closed_when_uncompiled() {
+    let config = ServerConfig {
+        tag: "missing-mkcp-feature".into(),
+        bind_location: BindLocation::Address(NetLocation::from_ip_addr(
+            Ipv4Addr::LOCALHOST.into(),
+            0,
+        )),
+        protocol: ServerProxyConfig::Socks {
+            accounts: crate::config::server_config::SocksUserStore::new(Vec::new()),
+            udp_enabled: false,
+            udp_response_ip: None,
+            user_level: 0,
+        },
+        transport: Transport::Mkcp(crate::config::MkcpTransportConfig::default()),
+        quic_settings: None,
+        sniffing: None,
+        tcp_socket_policy: None,
+    };
+    let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
+    let error = match start_bound_servers(config, runtime.data_plane()).await {
+        Ok(_) => panic!("an uncompiled transport must not bind a listener"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("requires the mkcp feature"));
+}
+
+#[cfg(all(not(feature = "mkcp"), feature = "vless"))]
+#[tokio::test]
+async fn uncompiled_mkcp_is_rejected_before_xhttp_listener_dispatch() {
+    let inbound: crate::config::def::InboudItem = serde_json::from_value(
+        serde_json::json!({
+            "listen": "127.0.0.1", "port": 0,
+            "protocol": "vless", "tag": "mkcp-xhttp-conflict",
+            "settings": {"clients": [{"id": "3ac9b383-75a1-431c-8184-106c80eb2273"}], "decryption": "none"},
+            "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/xhttp"}}
+        }),
+    )
+    .expect("valid XHTTP input");
+    let mut config = ServerConfig::try_from(inbound).expect("valid XHTTP plan");
+    assert!(matches!(config.protocol, ServerProxyConfig::Xhttp { .. }));
+    config.transport =
+        Transport::Mkcp(crate::config::MkcpTransportConfig::default());
+    let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
+
+    let error = match start_bound_servers(config, runtime.data_plane()).await {
+        Ok(_) => panic!("XHTTP must not bypass an uncompiled mKCP transport"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("requires the mkcp feature"));
+}
+
+#[cfg(all(not(feature = "mkcp"), feature = "grpc_transport"))]
+#[tokio::test]
+async fn uncompiled_mkcp_is_rejected_before_grpc_listener_dispatch() {
+    use crate::config::server_config::GrpcServerConfig;
+    let config = ServerConfig {
+        tag: "mkcp-grpc-conflict".into(),
+        bind_location: BindLocation::Address(NetLocation::from_ip_addr(
+            Ipv4Addr::LOCALHOST.into(),
+            0,
+        )),
+        protocol: ServerProxyConfig::Grpc(GrpcServerConfig {
+            service_name: String::new(),
+            multi_mode: false,
+            idle_timeout: 0,
+            health_check_timeout: 0,
+            trusted_x_forwarded_for: Vec::new(),
+            inner: Box::new(ServerProxyConfig::Socks {
+                accounts: crate::config::server_config::SocksUserStore::new(
+                    Vec::new(),
+                ),
+                udp_enabled: false,
+                udp_response_ip: None,
+                user_level: 0,
+            }),
+        }),
+        transport: Transport::Mkcp(crate::config::MkcpTransportConfig::default()),
+        quic_settings: None,
+        sniffing: None,
+        tcp_socket_policy: None,
+    };
+    let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
+
+    let error = match start_bound_servers(config, runtime.data_plane()).await {
+        Ok(_) => panic!("gRPC must not bypass an uncompiled mKCP transport"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("requires the mkcp feature"));
+}
+
+#[cfg(all(feature = "mkcp", target_os = "linux"))]
 #[tokio::test]
 async fn mkcp_follow_redirect_fails_closed_without_original_destination() {
     let config = ServerConfig {
@@ -475,7 +571,7 @@ fn sniffed_http_metadata_drives_xray_override_and_exclusions() {
         Some("api.example.com")
     );
 
-    let exclusions = crate::routing_state::SniffExclusionMatcher::compile(
+    let exclusions = crate::routing_matcher::SniffExclusionMatcher::compile(
         vec!["domain:example.com".into()],
         vec!["192.0.2.0/24".into()],
     )

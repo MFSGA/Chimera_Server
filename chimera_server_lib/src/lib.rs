@@ -50,6 +50,7 @@ mod resolver;
 
 #[cfg(feature = "hysteria")]
 pub mod hysteria2_server;
+mod routing_matcher;
 mod routing_observer;
 mod routing_process;
 mod routing_state;
@@ -57,6 +58,8 @@ mod routing_webhook;
 mod server;
 mod session;
 mod session_tasks;
+#[cfg(feature = "shadowsocks")]
+mod shadowsocks_credentials;
 #[cfg(all(feature = "reality", feature = "vless"))]
 pub mod tcp_reality_server;
 

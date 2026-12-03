@@ -2,6 +2,24 @@
 
 This folder defines literal config structs and the conversion into runtime `ServerConfig`.
 
+## mKCP transport feature
+
+The main `chimera_server_app` enables the `mkcp` library feature in all of its
+build profiles, including reduced-feature builds. Applications embedding
+`chimera_server_lib` with default features disabled must enable `mkcp` alongside
+the desired inbound protocol to use `network: "kcp"` or `network: "mkcp"`.
+When the feature is absent, both names are rejected during configuration
+compilation with an explicit capability error. Directly constructed mKCP
+runtime configurations are also rejected instead of starting another transport.
+
+The dedicated Hysteria2 and TCP REALITY binaries do not enable the mKCP runtime.
+Their shared configuration schema still includes the mKCP configuration value
+type; that alone does not compile the mKCP transport engine.
+
+QUIC is selected by `hysteria`, `tuic`, or `tls`. The `tls` feature retains
+HTTP/3 for XHTTP inbounds and outbounds. Hysteria2 also enables HTTP/3; TUIC
+does not require it. TCP REALITY by itself does not enable QUIC or HTTP/3.
+
 ## TUIC v5 inbound (feature: tuic)
 
 - `protocol`: `"tuic"` (alias `"tuicV5"`)
@@ -933,7 +951,20 @@ identity policy and Edge destination ACLs remain necessary.
 If the process is killed without graceful shutdown, Linux removes routes when
 the TUN link closes but may retain the source rule. Its empty table lets lookups
 continue to later rules; remove that stale rule before restarting with the same
-priority.
+priority. TUN cleanup shares the `shutdown.gracePeriodSeconds` deadline
+(10 seconds by default). When that value is zero, connection draining is
+immediate, while listener and service cleanup retain a one-second minimum so
+owners can observe cancellation. If cleanup times out or fails, shutdown returns an error
+and reports that the affected TUN's kernel resource state may be unknown.
+An owner can continue cleanup only while the Tokio runtime remains alive; a
+subsequent process/runtime exit can interrupt it. Inspect the configured device,
+route table and rule priority before restarting, and remove a remaining rule or
+route only after confirming it belongs to this service. Signal supervision
+currently begins after startup completes, so this does not guarantee cleanup
+when the process is terminated during startup. Listener joins and service waits
+share the cleanup deadline; connection draining uses the configured grace
+period exactly, including zero. This does not bound total process shutdown:
+runtime shutdown can still wait on non-yielding work.
 
 This manages routing only in Chimera's Linux network namespace. It does not
 configure upstream Office routers, forwarding, firewall policy, NAT, or DNS;
@@ -965,8 +996,8 @@ bound listener is released, and the latter confirms the TUN device is removed.
 The device-creation case also checks that the original I/O error kind is
 retained (for example, an interface-name conflict is not reported as a
 permission failure). Server shutdown signals the TUN service
-to leave its packet loop and awaits the service task, which then drops the
-device and netstack handles. Server calls the vendored
+to leave its packet loop and waits up to the configured grace period for its
+cleanup. Server calls the vendored
 `TcpListener::shutdown` and awaits its internal TCP packet-engine task before
 releasing the device; `Drop` remains an abort fallback if graceful shutdown is
 not reached.
