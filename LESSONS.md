@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261203-005 | 2026-12-03 | Test / Platform | Windows 测试构建缺少父模块函数路径限定 | 修复并通过跨平台 CI 复验 | PR run 47134542936 的 Windows `cargo test --workspace --all-features --locked` 报 E0425；修正后 run 47136741608 Windows tests 通过 |
 | LESSON-20261203-004 | 2026-12-03 | Lifecycle / Shutdown | 零连接宽限期让协作式服务清理立即超时 | 本地修复和回归通过；待维护者审阅 | 修复前零宽限期的协作式 TUN owner 清理返回 TimedOut；分离清理 allowance 后同一测试通过 |
 | LESSON-20261203-003 | 2026-12-03 | Shadowsocks / Diagnostics | Base64 解码错误暴露无效凭据字节及偏移 | 本地修复和回归通过；待维护者审阅 | 测试输入 `QUJD$` 的解码错误包含字节值 `36` 和偏移 `4`；配置错误回归现不包含该信息 |
 | LESSON-20261203-002 | 2026-12-03 | Feature / Listener | mKCP 未编译时，直接构造的 XHTTP/gRPC 配置绕过末尾的 transport 检查 | 本地修复和精简组合回归通过；待维护者审阅 | 本轮工作树修复前两个监听器反例均启动成功；将 capability 检查移至分发前后，同一测试 2 passed |
@@ -54,6 +55,19 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261203-005: Windows 测试构建缺少父模块函数路径限定
+- 发现日期（UTC）：2026-12-03
+- 分类：Test / Platform
+- 严重度：Medium
+- 状态：已修复并通过 Linux、Windows workspace CI 复验。
+- 证据：PR #120 的首次 CI run `47134542936` 在 Windows `Workspace tests` 阶段报 `E0425: cannot find function shutdown_server_runtime in this scope`，位置为 `chimera_server_lib/src/server.rs:1322`。Linux 同一全 feature 测试可编译，因为 TUN/Linux cfg 导入了该函数。
+- 影响范围：Windows 下 `chimera_server_lib` 的全 feature 单元测试编译；未影响生产 runtime 代码。
+- 根本原因：测试模块中的 `shutdown_server_runtime` 导入受 Linux TUN cfg 限制，新 listener 测试却在 Windows feature 组合中裸调用该名称。
+- 修复及预防：改为 `super::shutdown_server_runtime(...)` 显式引用父模块函数；新增测试调用共享 helper 时使用明确模块路径，并由 Windows 测试矩阵编译。
+- 回归验证：修复后 Linux 定向测试 `cargo test --locked -p chimera_server_lib --all-features --lib server::tests::zero_connection_grace_still_allows_listener_abort_to_finish -- --exact` 为 1 passed；GitHub CI run `47136741608` 在 SHA `7aec039101a229511ec2e21694b7063972df72d4` 上 Windows `cargo test --workspace --all-features --locked`、Linux workspace tests、Lint、5 个 feature jobs、Linux GNU/musl 与 Windows MSVC builds 全部通过，`Required checks` 成功。
+- 重复事件：此前未记录同类跨平台测试导入错误。
+- 是否提议升级为强制规则：否；现有平台门控和 Windows CI 要求足以覆盖。
 
 ### LESSON-20261203-004: 零连接宽限期让协作式服务清理立即超时
 - 发现日期（UTC）：2026-12-03
