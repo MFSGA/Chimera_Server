@@ -952,7 +952,9 @@ If the process is killed without graceful shutdown, Linux removes routes when
 the TUN link closes but may retain the source rule. Its empty table lets lookups
 continue to later rules; remove that stale rule before restarting with the same
 priority. TUN cleanup shares the `shutdown.gracePeriodSeconds` deadline
-(10 seconds by default). If it times out or fails, shutdown returns an error
+(10 seconds by default). When that value is zero, connection draining is
+immediate, while listener and service cleanup retain a one-second minimum so
+owners can observe cancellation. If cleanup times out or fails, shutdown returns an error
 and reports that the affected TUN's kernel resource state may be unknown.
 An owner can continue cleanup only while the Tokio runtime remains alive; a
 subsequent process/runtime exit can interrupt it. Inspect the configured device,
@@ -960,9 +962,9 @@ route table and rule priority before restarting, and remove a remaining rule or
 route only after confirming it belongs to this service. Signal supervision
 currently begins after startup completes, so this does not guarantee cleanup
 when the process is terminated during startup. Listener joins and service waits
-share this deadline, but it does not bound total process shutdown: connection
-draining has a separate grace period, and runtime shutdown can still wait on
-non-yielding work.
+share the cleanup deadline; connection draining uses the configured grace
+period exactly, including zero. This does not bound total process shutdown:
+runtime shutdown can still wait on non-yielding work.
 
 This manages routing only in Chimera's Linux network namespace. It does not
 configure upstream Office routers, forwarding, firewall policy, NAT, or DNS;

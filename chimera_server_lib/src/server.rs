@@ -32,6 +32,8 @@ use crate::{
     runtime::RuntimeState,
 };
 
+const ZERO_CONNECTION_GRACE_CLEANUP_ALLOWANCE: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct ServerShutdownReport {
     stopped_inbounds: usize,
@@ -727,8 +729,15 @@ async fn shutdown_server_runtime(
     for task in &mut service_tasks {
         task.request_shutdown();
     }
+    // A zero connection grace period disables connection draining, but
+    // listeners and cooperative owners still need time to observe cancellation.
+    let service_cleanup_grace_period = if connection_grace_period.is_zero() {
+        ZERO_CONNECTION_GRACE_CLEANUP_ALLOWANCE
+    } else {
+        connection_grace_period
+    };
     let service_deadline =
-        tokio::time::Instant::now().checked_add(connection_grace_period);
+        tokio::time::Instant::now().checked_add(service_cleanup_grace_period);
     let inbound_shutdown = runtime_state
         .inbound_manager()
         .stop_all_tasks_before(service_deadline)
@@ -1295,6 +1304,75 @@ mod tests {
                 && error.to_string().contains("cleanup state is unknown")
         }));
         release_tx.send(()).unwrap();
+    }
+
+    #[cfg(any(feature = "hysteria", feature = "reality"))]
+    #[tokio::test]
+    async fn zero_connection_grace_still_allows_listener_abort_to_finish() {
+        let runtime = RuntimeState::new(
+            vec![socks_inbound("zero-grace-inbound", 10002)],
+            Vec::new(),
+        );
+        let listener = tokio::spawn(std::future::pending::<()>());
+        runtime
+            .inbound_manager()
+            .register_tasks("zero-grace-inbound", vec![listener]);
+
+        let report =
+            shutdown_server_runtime(&runtime, Vec::new(), Duration::ZERO, false)
+                .await;
+
+        assert_eq!(report.stopped_inbounds, 1);
+        assert!(
+            report.service_errors.is_empty(),
+            "{:?}",
+            report.service_errors
+        );
+    }
+
+    #[cfg(all(
+        any(feature = "tun-gateway", feature = "xray-tun"),
+        target_os = "linux"
+    ))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_connection_grace_still_allows_cooperative_service_cleanup() {
+        use tokio::sync::oneshot;
+
+        let cancellation = CancellationToken::new();
+        let owner_cancellation = cancellation.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let owner = tokio::spawn(async move {
+            started_tx.send(()).unwrap();
+            owner_cancellation.cancelled().await;
+            release_rx.await.unwrap();
+            Ok(crate::tun_gateway::TunOwnerExit::Cancelled)
+        });
+        started_rx.await.unwrap();
+        let delayed_release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            release_tx.send(()).unwrap();
+        });
+
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        let report = shutdown_server_runtime(
+            &runtime,
+            vec![test_cooperative(
+                owner,
+                cancellation,
+                "zero-grace-tun".into(),
+            )],
+            Duration::ZERO,
+            false,
+        )
+        .await;
+        delayed_release.await.unwrap();
+
+        assert!(
+            report.service_errors.is_empty(),
+            "{:?}",
+            report.service_errors
+        );
     }
 
     #[cfg(all(
