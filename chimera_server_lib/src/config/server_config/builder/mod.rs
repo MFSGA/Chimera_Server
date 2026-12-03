@@ -77,7 +77,7 @@ use super::types::XhttpServerConfig;
 use super::types::{
     InboundSniffingConfig, ServerConfig, ServerProxyConfig, TcpSocketPolicy,
 };
-use crate::routing_state::SniffExclusionMatcher;
+use crate::routing_matcher::SniffExclusionMatcher;
 
 #[cfg(feature = "api")]
 pub(crate) fn collect_xhttp_settings_from_json(
