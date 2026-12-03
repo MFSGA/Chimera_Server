@@ -1318,9 +1318,13 @@ mod tests {
             .inbound_manager()
             .register_tasks("zero-grace-inbound", vec![listener]);
 
-        let report =
-            shutdown_server_runtime(&runtime, Vec::new(), Duration::ZERO, false)
-                .await;
+        let report = super::shutdown_server_runtime(
+            &runtime,
+            Vec::new(),
+            Duration::ZERO,
+            false,
+        )
+        .await;
 
         assert_eq!(report.stopped_inbounds, 1);
         assert!(
