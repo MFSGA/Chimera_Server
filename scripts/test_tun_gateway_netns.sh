@@ -1092,7 +1092,7 @@ if (( ipv6_failure_exit_status == 0 )); then
     exit 1
 fi
 grep -Fq 'failed to configure tunGateway IPv6 address ff02::1/64 on chimera-fail' "$ipv6_failure_log_file"
-grep -Fq 'server startup failed; startup resources rolled back' "$ipv6_failure_log_file"
+grep -Fq 'server startup failed; startup cleanup attempted' "$ipv6_failure_log_file"
 if ip link show dev chimera-fail >/dev/null 2>&1; then
     printf 'TUN device remained after IPv6 address startup failure.\n' >&2
     exit 1

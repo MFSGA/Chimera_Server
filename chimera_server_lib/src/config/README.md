@@ -951,7 +951,18 @@ identity policy and Edge destination ACLs remain necessary.
 If the process is killed without graceful shutdown, Linux removes routes when
 the TUN link closes but may retain the source rule. Its empty table lets lookups
 continue to later rules; remove that stale rule before restarting with the same
-priority.
+priority. TUN cleanup shares the `shutdown.gracePeriodSeconds` deadline
+(10 seconds by default). If it times out or fails, shutdown returns an error
+and reports that the affected TUN's kernel resource state may be unknown.
+An owner can continue cleanup only while the Tokio runtime remains alive; a
+subsequent process/runtime exit can interrupt it. Inspect the configured device,
+route table and rule priority before restarting, and remove a remaining rule or
+route only after confirming it belongs to this service. Signal supervision
+currently begins after startup completes, so this does not guarantee cleanup
+when the process is terminated during startup. Listener joins and service waits
+share this deadline, but it does not bound total process shutdown: connection
+draining has a separate grace period, and runtime shutdown can still wait on
+non-yielding work.
 
 This manages routing only in Chimera's Linux network namespace. It does not
 configure upstream Office routers, forwarding, firewall policy, NAT, or DNS;
@@ -983,8 +994,8 @@ bound listener is released, and the latter confirms the TUN device is removed.
 The device-creation case also checks that the original I/O error kind is
 retained (for example, an interface-name conflict is not reported as a
 permission failure). Server shutdown signals the TUN service
-to leave its packet loop and awaits the service task, which then drops the
-device and netstack handles. Server calls the vendored
+to leave its packet loop and waits up to the configured grace period for its
+cleanup. Server calls the vendored
 `TcpListener::shutdown` and awaits its internal TCP packet-engine task before
 releasing the device; `Drop` remains an abort fallback if graceful shutdown is
 not reached.
