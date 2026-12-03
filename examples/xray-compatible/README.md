@@ -157,6 +157,10 @@ Together these cases cover successful VLESS authentication, rejection of an unkn
 
 ### VLESS over mKCP: PASS with current Xray clients
 
+The main server app includes the mKCP runtime in all its build profiles. When
+using `chimera_server_lib` directly with default features disabled, enable both
+`vless` and `mkcp`; an uncompiled mKCP transport is rejected explicitly.
+
 On 2026-09-13 the ignored mKCP fixture was run with Xray as a SOCKS5 client front end and Chimera as a VLESS-over-mKCP server. The path was `SOCKS5 -> Xray VLESS client -> mKCP -> Chimera -> local TCP echo`. Each run verifies a small request plus 64 KiB and 256 KiB deterministic payload roundtrips and checks that both client and server processes remain alive afterward.
 
 ```sh

@@ -56,7 +56,7 @@ chimera_tun_linux = { path = "chimera_tun_linux", version = "*" }
 chimera_reality = { path = "chimera_reality", version = "*", default-features = false }
 chimera_geodata = { path = "chimera_geodata", version = "*" }
 chimera_tls_wire = { path = "chimera_tls_wire", version = "*", default-features = false }
-chimera_mkcp = { path = "chimera_mkcp", version = "*" }
+chimera_mkcp = { path = "chimera_mkcp", version = "*", default-features = false }
 chimera_xudp_wire = { path = "chimera_xudp_wire", version = "*" }
 chimera_reverse_mux_wire = { path = "chimera_reverse_mux_wire", version = "*" }
 chimera_proxy_protocol = { path = "chimera_proxy_protocol", version = "*", default-features = false }
