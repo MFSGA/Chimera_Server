@@ -2,6 +2,24 @@
 
 This folder defines literal config structs and the conversion into runtime `ServerConfig`.
 
+## mKCP transport feature
+
+The main `chimera_server_app` enables the `mkcp` library feature in all of its
+build profiles, including reduced-feature builds. Applications embedding
+`chimera_server_lib` with default features disabled must enable `mkcp` alongside
+the desired inbound protocol to use `network: "kcp"` or `network: "mkcp"`.
+When the feature is absent, both names are rejected during configuration
+compilation with an explicit capability error. Directly constructed mKCP
+runtime configurations are also rejected instead of starting another transport.
+
+The dedicated Hysteria2 and TCP REALITY binaries do not enable the mKCP runtime.
+Their shared configuration schema still includes the mKCP configuration value
+type; that alone does not compile the mKCP transport engine.
+
+QUIC is selected by `hysteria`, `tuic`, or `tls`. The `tls` feature retains
+HTTP/3 for XHTTP inbounds and outbounds. Hysteria2 also enables HTTP/3; TUIC
+does not require it. TCP REALITY by itself does not enable QUIC or HTTP/3.
+
 ## TUIC v5 inbound (feature: tuic)
 
 - `protocol`: `"tuic"` (alias `"tuicV5"`)

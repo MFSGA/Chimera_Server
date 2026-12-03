@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chimera_stream = { workspace = true }
+chimera_stream = { workspace = true, optional = true }
 serde = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+
+[features]
+default = ["runtime"]
+runtime = ["dep:chimera_stream", "dep:tokio", "dep:tokio-util"]

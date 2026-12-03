@@ -2,15 +2,25 @@
 //!
 //! This crate owns packet segments, reliable per-conversation state, and the
 //! byte-stream endpoint. The server remains responsible for UDP sockets,
-//! session dispatch, and driving [`MkcpConnectionRuntime`] from its event loop.
+//! session dispatch, and driving the connection runtime from its event loop.
+//! With the `runtime` feature disabled, only transport configuration and command
+//! constants are compiled.
+#[cfg(feature = "runtime")]
 mod connection;
+#[cfg(feature = "runtime")]
 mod receiving;
+#[cfg(feature = "runtime")]
 mod runtime;
+#[cfg(feature = "runtime")]
 mod segment;
+#[cfg(feature = "runtime")]
 mod sending;
 
+#[cfg(feature = "runtime")]
 pub use connection::MkcpConnectionPhase;
+#[cfg(feature = "runtime")]
 pub use runtime::{MkcpByteStream, MkcpConnectionRuntime};
+#[cfg(feature = "runtime")]
 pub use segment::{MkcpSegment, MkcpSessionKey, encode_packet, parse_packet};
 
 #[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
@@ -45,4 +55,5 @@ impl Default for MkcpTransportConfig {
 /// mKCP command value that terminates a conversation.
 pub const COMMAND_TERMINATE: u8 = 2;
 
+#[cfg(feature = "runtime")]
 const COMMAND_PING: u8 = 3;

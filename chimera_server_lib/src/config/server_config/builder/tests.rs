@@ -34,7 +34,12 @@ fn standard_inbound_with_network(
     .expect("valid standard inbound JSON shape")
 }
 
-#[cfg(all(feature = "vless", feature = "vmess", feature = "trojan"))]
+#[cfg(all(
+    feature = "mkcp",
+    feature = "vless",
+    feature = "vmess",
+    feature = "trojan"
+))]
 #[test]
 fn mkcp_aliases_materialize_transport_plan_without_tcp_fallback() {
     let protocols = [
@@ -111,6 +116,25 @@ fn legacy_transport_helper_recognizes_mkcp_without_quic_alias() {
     assert_eq!(plan.max_sending_window, 2800);
 }
 
+#[cfg(not(feature = "mkcp"))]
+#[test]
+fn uncompiled_mkcp_transport_is_rejected_for_both_network_aliases() {
+    for network in ["kcp", "mkcp"] {
+        let inbound: InboudItem = serde_json::from_value(serde_json::json!({
+            "listen": "127.0.0.1",
+            "port": 10000,
+            "protocol": "socks",
+            "tag": "missing-mkcp-feature",
+            "settings": {"auth": "noauth"},
+            "streamSettings": {"network": network, "security": "none"}
+        }))
+        .expect("valid input syntax");
+        let error = ServerConfig::try_from(inbound)
+            .expect_err("an uncompiled mKCP capability must be rejected");
+        assert!(error.to_string().contains("requires the mkcp feature"));
+    }
+}
+
 #[cfg(all(feature = "vless", feature = "vmess", feature = "trojan"))]
 #[test]
 fn raw_alias_remains_standard_tcp_like_xray() {
@@ -143,7 +167,7 @@ fn raw_alias_remains_standard_tcp_like_xray() {
     }
 }
 
-#[cfg(feature = "shadowsocks")]
+#[cfg(all(feature = "mkcp", feature = "shadowsocks"))]
 #[test]
 fn shadowsocks_mkcp_stream_does_not_fall_back_to_tcp() {
     let inbound: InboudItem = serde_json::from_value(serde_json::json!({
@@ -167,6 +191,7 @@ fn shadowsocks_mkcp_stream_does_not_fall_back_to_tcp() {
     assert!(matches!(config.transport, Transport::Mkcp(_)));
 }
 
+#[cfg(feature = "mkcp")]
 #[test]
 fn mkcp_plan_matches_current_xray_defaults_and_overrides() {
     let defaults: crate::config::StreamSettings =
@@ -206,6 +231,7 @@ fn mkcp_plan_matches_current_xray_defaults_and_overrides() {
     assert_eq!(plan.max_sending_window, 2800);
 }
 
+#[cfg(feature = "mkcp")]
 #[test]
 fn mkcp_plan_matches_current_xray_validation() {
     let cases = [

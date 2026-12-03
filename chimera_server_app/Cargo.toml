@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false }
+# Preserve mKCP support in all main-app profiles, including reduced builds.
+chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = ["mkcp"] }
 clap = { workspace = true }
 
 
