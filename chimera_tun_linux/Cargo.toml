@@ -8,4 +8,5 @@ license.workspace = true
 futures.workspace = true
 rtnetlink.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
