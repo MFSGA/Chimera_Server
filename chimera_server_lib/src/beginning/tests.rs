@@ -475,7 +475,7 @@ fn sniffed_http_metadata_drives_xray_override_and_exclusions() {
         Some("api.example.com")
     );
 
-    let exclusions = crate::routing_state::SniffExclusionMatcher::compile(
+    let exclusions = crate::routing_matcher::SniffExclusionMatcher::compile(
         vec!["domain:example.com".into()],
         vec!["192.0.2.0/24".into()],
     )
