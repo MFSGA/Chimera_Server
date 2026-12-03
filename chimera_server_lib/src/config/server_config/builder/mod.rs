@@ -507,13 +507,9 @@ fn collect_shadowsocks_users(
                 method: raw.method.clone(),
                 password: raw.password.clone(),
             };
-            crate::handler::shadowsocks::validate_user(
-                &crate::config::server_config::ShadowsocksUser {
-                    method: identity.method.clone(),
-                    password: identity.password.clone(),
-                    email: String::new(),
-                    user_level: raw.level,
-                },
+            crate::shadowsocks_credentials::validate_user(
+                &identity.method,
+                &identity.password,
             )
             .map_err(|error| Error::InvalidConfig(error.to_string()))?;
             let users = accounts
@@ -560,7 +556,7 @@ fn collect_shadowsocks_users(
     };
 
     for user in &users {
-        crate::handler::shadowsocks::validate_user(user)
+        crate::shadowsocks_credentials::validate_user(&user.method, &user.password)
             .map_err(|error| Error::InvalidConfig(error.to_string()))?;
     }
     Ok((users, identity, transport))
