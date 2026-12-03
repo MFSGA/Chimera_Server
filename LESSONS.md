@@ -13,6 +13,9 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261203-004 | 2026-12-03 | Lifecycle / Shutdown | 零连接宽限期让协作式服务清理立即超时 | 本地修复和回归通过；待维护者审阅 | 修复前零宽限期的协作式 TUN owner 清理返回 TimedOut；分离清理 allowance 后同一测试通过 |
+| LESSON-20261203-003 | 2026-12-03 | Shadowsocks / Diagnostics | Base64 解码错误暴露无效凭据字节及偏移 | 本地修复和回归通过；待维护者审阅 | 测试输入 `QUJD$` 的解码错误包含字节值 `36` 和偏移 `4`；配置错误回归现不包含该信息 |
+| LESSON-20261203-002 | 2026-12-03 | Feature / Listener | mKCP 未编译时，直接构造的 XHTTP/gRPC 配置绕过末尾的 transport 检查 | 本地修复和精简组合回归通过；待维护者审阅 | 本轮工作树修复前两个监听器反例均启动成功；将 capability 检查移至分发前后，同一测试 2 passed |
 | LESSON-20261203-001 | 2026-12-03 | Feature / REALITY | REALITY 单 feature 漏启用其 VLESS handler 依赖 | 修复后单 feature 检查通过 | 初次 `cargo check --locked -p chimera_server_lib --no-default-features --features reality` 因缺少 `VlessFallback`、`VlessUser` 和 VLESS handler 编译失败；显式声明依赖后同一检查通过 |
 | LESSON-20261202-003 | 2026-12-02 | Feature / REALITY | Reality feature 借用 rustls feature unification 选择 aws-lc-rs backend | 独立配置 crate 测试通过 | 初次 `cargo test -p chimera_server_config --locked` 失败，显式 feature 修复后 33 tests 通过 |
 | LESSON-20261202-002 | 2026-12-02 | Lifecycle / MCP | listener owner 停止后已升级 WebSocket 仍存活 | 本地修复、连接关闭测试和跨平台 CI 通过 | [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451)，本地 owner abort 复现和回归测试 |
@@ -51,6 +54,42 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261203-004: 零连接宽限期让协作式服务清理立即超时
+- 发现日期（UTC）：2026-12-03
+- 分类：Lifecycle / Shutdown
+- 严重度：Medium
+- 状态：本轮工作树中修复并复验；未进入发布版本，待维护者审阅。
+- 证据：独立审阅指出 shutdown 把 `shutdown.gracePeriodSeconds` 同时用作连接排空和 listener/service owner 清理期限。配置允许零值；以协作式 TUN owner 在收到取消后等待 10 ms 的回归测试验证，修复前返回 `TimedOut` 并报告内核资源状态未知。
+- 影响范围：将 shutdown connection grace 设置为零、且 listener/service owner 需要异步调度才能完成取消清理的路径；不表示有证据显示已发布版本受到影响。
+- 根本原因：将“立即停止连接排空”误当成“服务 owner 无需调度时间即可退出”。
+- 修复及预防：零连接宽限期仍立即结束连接排空，但为 listener/service owner 清理保留一秒；非零值仍使用配置期限。覆盖直接 listener abort 与需要协作式调度的 service owner 两条路径。
+- 回归验证：修复前 `CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --all-features --lib server::tests::zero_connection_grace_still_allows_cooperative_service_cleanup -- --exact` 失败，服务错误为 `cooperative service cleanup timed out; kernel resource state is unknown`；修复后同一命令 1 passed。完整 server-lib 单元测试 1400 passed、5 ignored。
+- 是否提议升级为强制规则：否；现有生命周期规则要求区分连接排空和 owner 清理。
+
+### LESSON-20261203-003: Base64 凭据错误泄露无效字节
+- 发现日期（UTC）：2026-12-03
+- 分类：Security / Diagnostics
+- 严重度：Medium
+- 状态：本轮工作树中修复并复验；待维护者审阅。
+- 证据：原 Shadowsocks 2022 密钥解析把 Base64 解码器错误直接写入配置错误；本地以测试值 `QUJD$` 调用同一解码器，得到 `Invalid symbol 36, offset 4.`，其中 36 是无效凭据字节的数值。
+- 影响范围：使用无效 Shadowsocks 2022 Base64 密钥时，配置或管理接口错误可能暴露一个无效字节及其偏移；未发现完整凭据被该错误直接输出的证据。
+- 根本原因：信任第三方解码错误适合直接展示，没有区分其输入是敏感凭据。
+- 修复及预防：保留错误类型并改用固定文案；涉及凭据的第三方解析错误均应先检查是否含输入片段、字节或偏移。
+- 回归验证：`cargo test --locked -p chimera_server_lib --all-features --lib config::server_config::builder::tests::shadowsocks_inbound_rejects_invalid_credentials -- --exact` 1 passed，断言无效输入不会在诊断中包含该测试字节值或原始凭据。
+- 是否提议升级为强制规则：否；现有敏感配置诊断规则已覆盖此问题。
+
+### LESSON-20261203-002: 缺失 transport 能力检查位于监听分发之后
+- 发现日期（UTC）：2026-12-03
+- 分类：Feature / Listener
+- 严重度：Medium
+- 状态：本轮工作树中修复并复验；未进入发布版本，待维护者审阅。
+- 证据：新增 mKCP feature 隔离的初版中，`cargo test --locked -p chimera_server_lib --lib --no-default-features --features vless,grpc_transport uncompiled_mkcp_is_rejected_before_` 的 XHTTP 与 gRPC 两个直接构造配置反例均失败，原因是监听器启动成功。将检查移至分发前后，同一命令 2 passed。
+- 影响范围：初版未编译 `mkcp` 的 server-lib 构建中，直接构造 `Transport::Mkcp` 与 XHTTP/gRPC wrapper 的路径已复现；静态检查发现 WireGuard 也在原 transport match 前分发，但未单独复现。普通文件配置在编译阶段已拒绝，默认 `full` 保留 mKCP。该缺陷在审阅期间发现，没有证据表明它进入过已发布版本。
+- 根本原因：缺失能力错误只放在通用 `Transport` match 中，而 XHTTP/gRPC 等监听分支可在执行该 match 前返回。
+- 修复及预防：在注册身份和所有协议监听分发前检查 uncompiled transport；同时在最终 transport match 保留防御性错误，并覆盖直接构造的 XHTTP 和 gRPC 反例。
+- 回归验证：上述精简 feature 命令 2 passed；`cargo test --locked -p chimera_server_lib --lib --no-default-features --features hysteria,traffic mkcp` 3 passed，涵盖配置别名及直接构造的 SOCKS 路径。另以 full 等价的逐项 features 去除 `mkcp` 运行 `xray_compatible_examples_validate_through_public_config_path` 时，原测试错误地要求 mKCP 示例通过；改为断言缺失能力错误后，同一集成测试 1 passed。
+- 是否提议升级为强制规则：否；现有 feature 隔离和 fail-closed 要求足以覆盖此问题。
 
 ### LESSON-20261203-001: REALITY 单 feature 漏启用 VLESS handler
 - 发现日期（UTC）：2026-12-03
