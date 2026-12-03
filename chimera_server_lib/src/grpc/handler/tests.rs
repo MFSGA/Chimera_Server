@@ -3626,6 +3626,14 @@ fn shadowsocks_user_mutations_match_xray_legacy_and_2022_semantics() {
         }],
         identity: None,
     };
+    let error = service
+        .apply_add_user_to_protocol(
+            &mut legacy,
+            &legacy_user("empty@example.com", 1, 5, ""),
+        )
+        .expect_err("empty passwords must be rejected by the management path");
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("password is not specified"));
     service
         .apply_add_user_to_protocol(
             &mut legacy,

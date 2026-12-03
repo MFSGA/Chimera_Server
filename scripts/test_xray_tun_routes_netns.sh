@@ -170,7 +170,7 @@ if (( failure_status == 0 )); then
     printf 'Xray TUN unexpectedly started despite a conflicting main-table route.\n' >&2
     exit 1
 fi
-grep -Fq 'server startup failed; startup resources rolled back' "$failure_log_file"
+grep -Fq 'server startup failed; startup cleanup attempted' "$failure_log_file"
 if ip link show dev cxray-fail >/dev/null 2>&1; then
     printf 'Xray TUN device remained after route-install rollback.\n' >&2
     exit 1

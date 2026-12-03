@@ -7,10 +7,29 @@ compiles a HY2-only plan, prepares shared runtime state, starts listeners, and
 supervises shutdown. The server runtime, QUIC/H3 path, configuration compiler,
 forwarding, and accounting use the production implementation.
 
+The `hysteria2_server` assembly module starts only the validated inbounds via
+the shared inbound manager, without constructing a general server startup
+configuration. The manager owns listeners and startup rollback; shared server
+supervision handles shutdown and connection drain. The dedicated build does not
+enable the mKCP runtime. Its configuration value type remains available through
+the shared configuration schema. Hysteria2 still enables its required QUIC and
+HTTP/3 dependencies. Cargo can unify features when workspace packages are
+built together; inspect this package alone when checking its feature graph.
+
 Build the optimized binary:
 
 ```sh
 cargo build --locked --release -p chimera_hysteria2_server
+```
+
+Run the real-client TCP/UDP interoperability fixture against this binary
+(provide a compatible Xray client at `./xray`):
+
+```sh
+CHIMERA_BIN="$PWD/target/release/chimera_hysteria2_server" XRAY_BIN="$PWD/xray" \
+  cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e \
+  xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_defaults \
+  -- --ignored --exact
 ```
 
 Validate a configuration without starting listeners:

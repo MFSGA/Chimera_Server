@@ -7,8 +7,8 @@ use crate::{
     config::Transport,
     install_configured_user_domain_policy, log,
     server::{
-        ServerServiceTask, ServerStartupConfig, plan::ValidatedServerPlan,
-        start_server_resources, supervise_server,
+        ServerServiceTask, plan::ValidatedServerPlan, start_inbound_only_server,
+        supervise_server,
     },
 };
 
@@ -82,28 +82,8 @@ pub struct PreparedHysteria2 {
 impl PreparedHysteria2 {
     /// Bind listeners and publish readiness, rolling back on failure.
     pub async fn start(self) -> Result<RunningHysteria2, Error> {
-        let tasks = start_server_resources(
-            &self.runtime,
-            ServerStartupConfig {
-                mcp: None,
-                mcp_configured_without_listen: false,
-                metrics: None,
-                skip_inbound_tag: None,
-                observatory: None,
-                burst_observatory: None,
-                api: None,
-                #[cfg(feature = "api")]
-                api_listen: None,
-                #[cfg(feature = "vless-reverse")]
-                reverse_bridge_plans: Vec::new(),
-                #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
-                tun_gateway: None,
-                #[cfg(all(feature = "xray-tun", target_os = "linux"))]
-                xray_tuns: Vec::new(),
-            },
-            self.drain_timeout,
-        )
-        .await?;
+        let tasks =
+            start_inbound_only_server(&self.runtime, self.drain_timeout).await?;
         Ok(RunningHysteria2 {
             runtime: self.runtime,
             tasks,

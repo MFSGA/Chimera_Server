@@ -418,7 +418,11 @@ impl HandlerServiceImpl {
             email: user.email.clone(),
             user_level: user.level,
         };
-        crate::handler::shadowsocks::validate_user(&parsed).map_err(|err| {
+        crate::shadowsocks_credentials::validate_user(
+            &parsed.method,
+            &parsed.password,
+        )
+        .map_err(|err| {
             Status::invalid_argument(format!("invalid shadowsocks user: {err}"))
         })?;
         Ok(parsed)

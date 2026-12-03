@@ -17,6 +17,11 @@ pub(super) struct InboundTaskSet {
     pub(super) handles: Vec<JoinHandle<()>>,
 }
 
+pub(crate) struct InboundStopReport {
+    pub(crate) stopped: usize,
+    pub(crate) timed_out: Vec<(String, u64)>,
+}
+
 pub(super) struct PendingTasks {
     handles: Option<Vec<JoinHandle<()>>>,
 }
@@ -468,7 +473,15 @@ impl InboundManager {
         true
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop_all_tasks(&self) -> usize {
+        self.stop_all_tasks_before(None).await.stopped
+    }
+
+    pub(crate) async fn stop_all_tasks_before(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> InboundStopReport {
         let task_sets = {
             let mut state =
                 self.state.write().expect("inbound manager lock poisoned");
@@ -504,19 +517,39 @@ impl InboundManager {
             abort_tasks(&task_set.handles);
         }
 
-        let stopped = task_sets.len();
+        let mut stopped = 0;
+        let mut timed_out = Vec::new();
         for (tag, failed, task_set) in task_sets {
             let generation = task_set.generation;
-            stop_task_set(task_set).await;
-            if !failed {
+            let mut all_joined = true;
+            for mut handle in task_set.handles {
+                let result = match deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, &mut handle)
+                        .await
+                        .map(|_| ()),
+                    None => {
+                        let _ = (&mut handle).await;
+                        Ok(())
+                    }
+                };
+                if result.is_err() {
+                    all_joined = false;
+                }
+            }
+            if !all_joined {
+                timed_out.push((tag, generation));
+            } else if !failed {
                 self.set_lifecycle_for_generation(
                     &tag,
                     generation,
                     InboundLifecycleState::Prepared,
                 );
             }
+            if all_joined {
+                stopped += 1;
+            }
         }
-        stopped
+        InboundStopReport { stopped, timed_out }
     }
 
     pub(crate) async fn stop_tasks(&self, tag: &str) -> bool {

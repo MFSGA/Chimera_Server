@@ -767,6 +767,7 @@ dependencies = [
  "futures",
  "rtnetlink",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

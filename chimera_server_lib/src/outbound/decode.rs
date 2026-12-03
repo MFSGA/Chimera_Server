@@ -426,7 +426,7 @@ fn decode_reverse_sniffing(
     use crate::{
         config::server_config::InboundSniffingConfig,
         geodata::proto::{domain, domain_rule, ip_rule},
-        routing_state::SniffExclusionMatcher,
+        routing_matcher::SniffExclusionMatcher,
     };
 
     let Some(sniffing) = sniffing else {
