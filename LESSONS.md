@@ -325,6 +325,7 @@
 - 预防措施：端到端测试使用受限的显式策略放行本机 fixture，不能通过放宽生产默认策略来绕开测试环境限制。
 - 回归验证：GitHub workflow 中 VLESS TCP、gRPC、HTTPUpgrade 三条精确 ignored 测试全部通过；本地使用同一固定版本 Xray 的这三项及额外 VLESS WebSocket TLS 用例也分别通过。Xray client：26.7.28；`ref/xray-core`：`701af60772cda123492f86e383e1fdba066614a9`。workflow：[39078597338](https://github.com/MFSGA/Chimera_Server/actions/runs/39078597338)。
 - 重复事件：2026-12-02 本地执行 Trojan TCP/UDP 域名策略 ignored 测试时，在 TCP echo 阶段遇到 EOF，尚未到 UDP；测试原配置没有为两个回环 fixture 指定 Freedom allow。参照既有默认规则后，仅添加该测试 TCP/UDP 随机端口与 `127.0.0.1/32` 的 allow，同一命令在 Xray 26.9.9 下通过允许与拒绝场景。此次未在原提交单独重建基线或抓取拒绝日志；测试配置缺口与修正前后结果支持上述判断。命令：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_trojan_domain_access_policy_allows_and_rejects_target -- --ignored --exact`。
+- 重复事件（2026-12-04 UTC）：在 `217fd55` 使用 Xray 26.9.9 运行 HY2 Brutal trace、VLESS 和 XHTTP 域名策略 ignored 测试时，多个 TCP 回显先后遇到 EOF 或 reset；这些 fixture 同样没有为本地目标配置 Freedom allow。仅在临时配置允许回环 TCP 后，两个 Brutal trace 均通过；XHTTP/3 转发也恢复，但继承的 `RUST_LOG=warn` 屏蔽了测试要断言的 info 审计事件。修复将许可限定为 `127.0.0.1/32` 和各自的 echo 端口，并在需要断言审计日志的三个用例中显式设置 `RUST_LOG=info`；生产默认规则未改。复验以外部 `RUST_LOG=warn`、Xray 26.9.9 和基于同一代码的 release 服务端运行 VLESS、四种 XHTTP 用例（5/5 通过），并以诊断 feature 构建运行两个 HY2 Brutal trace（2/2 通过，包括用户态 UDP 丢包）。完整命令和基线见 `examples/xray-compatible/README.md` 的 2026-12-05 复验记录。
 - 是否提议升级为强制规则：否；通过显式测试配置即可避免。
 
 ### LESSON-20261016-001: 自动合并策略范围误设为所有同仓 PR

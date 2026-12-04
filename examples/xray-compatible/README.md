@@ -44,6 +44,66 @@ latest stable:      Xray 26.3.27 / d2758a0 / go1.26.1 linux/amd64
 
 The official release archives used for that mKCP refresh were checksum-verified before execution. The older repository fixture remains useful for compatibility coverage, but its Hysteria UDP writer has a client-side 4096-byte serialization-buffer limit described in the Hysteria evidence section below. Fixed-reference release claims use the second build where that distinction matters.
 
+## 2026-12-05 targeted release-prep recheck
+
+On Linux, the server runtime at `217fd55` and the corrected test fixtures in this
+change were checked with Xray 26.9.9 Custom (go1.27rc2, SHA-256
+`3626389b26d5b5b97663ca6ee60960d2075c0d4a442c8c0165f64e7c9e9624bc`). The
+checked-out `ref/xray-core` source is `701af60772cda123492f86e383e1fdba066614a9`;
+the client binary was built from the separate `52a412d9e2f5c2a5142b1b4e2ab3771dacb8b120`
+reference recorded above.
+
+With the normal release server binary, VLESS TCP and XHTTP over TCP, TLS,
+HTTP/3 TLS and REALITY passed the selected domain allow/reject checks (5/5).
+The TCP, HTTP/3 and REALITY cases also checked direct-IP forwarding and its
+unknown-target audit event. A debug server built with diagnostic features passed
+both HY2 `force-brutal` TCP trace tests (2/2), including the user-space UDP
+loss proxy. These runs use local loopback fixtures and do not establish WAN
+throughput, fairness, IPv6, or general protocol compatibility.
+
+The checks used `RUST_LOG=warn` in the parent environment to verify that tests
+asserting the info-level audit event select the necessary log level themselves:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target
+export CARGO_BUILD_JOBS=4
+export XRAY_BIN="$PWD/xray"
+export RUST_LOG=warn
+cargo build --release --locked --package chimera_server_app
+CHIMERA_BIN="$CARGO_TARGET_DIR/release/chimera_server_app" cargo test --locked -p chimera_server_app --features brutal-ack-batch-trace,brutal-pacing-trace --test xray_client_proxy_e2e xray_client_xhttp_ -- --ignored --test-threads=1
+CHIMERA_BIN="$CARGO_TARGET_DIR/release/chimera_server_app" cargo test --locked -p chimera_server_app --features brutal-ack-batch-trace,brutal-pacing-trace --test xray_client_proxy_e2e xray_client_domain_access_policy_allows_and_rejects_vless_target -- --ignored --exact
+cargo test --locked -p chimera_server_app --features brutal-ack-batch-trace,brutal-pacing-trace --test xray_client_proxy_e2e xray_hysteria2_brutal_ -- --ignored --test-threads=1
+```
+
+The same release binary also passed HY2 TCP/UDP including a 4096-byte UDP
+payload, HY2 invalid-auth rejection, VLESS REALITY/Vision TCP and VLESS XUDP
+domain allow/reject (4/4). The REALITY test skipped its IPv6 localhost subcase
+because this host could not bind an IPv6 loopback address:
+
+```sh
+export CHIMERA_BIN="$CARGO_TARGET_DIR/release/chimera_server_app"
+for test_case in \
+  xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_defaults \
+  xray_client_rejects_invalid_hysteria2_auth_without_tunnel \
+  xray_client_can_proxy_tcp_through_chimera_reality_vision \
+  xray_client_xudp_domain_access_policy_allows_and_rejects_target; do
+  cargo test --locked -p chimera_server_app --features brutal-ack-batch-trace,brutal-pacing-trace --test xray_client_proxy_e2e "$test_case" -- --ignored --exact
+done
+```
+
+Two Linux user/network-namespace probes also passed against the same runtime
+source. The Xray TUN probe exercised IPv4/IPv6 TCP/UDP, route-conflict rollback,
+shutdown cleanup and a pinned Xray 26.9.9 XHTTP/3 path. The managed TUN Gateway
+probe covered IPv4/IPv6 routing, TCP/UDP forwarding, occupied-table
+preservation, startup rollback and graceful cleanup. These isolated-network
+checks do not establish physical-network behavior or full Xray TUN parity.
+Both scripts use the repository's default `target` directory:
+
+```sh
+env -u CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 XRAY_BIN="$PWD/xray" bash scripts/test_xray_tun_routes_netns.sh
+env -u CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 bash scripts/test_tun_gateway_managed_routes_netns.sh
+```
+
 ## Evidence levels
 
 - **config-validated**: the materialized JSON5 file passes Chimera's public config validation path in `chimera_server_lib/tests/xray_compatible_examples.rs`.
@@ -183,9 +243,9 @@ XRAY_BIN=/path/to/xray cargo test -p chimera_server_app \
 
 That recovery test passed 3/3 runs with Xray 26.9.9 / `52a412d` on 2026-09-13. It specifically exercises mKCP ACK/RTO retransmission and out-of-order receive behavior after successful UDP sends. Chimera's listener also mirrors Xray's `RetryableWriter` policy for local segment-write failures: one connection serializes each segment, makes at most five write attempts separated by 100 ms, and waits the final 100 ms before giving up, without stalling unrelated mKCP sessions. Focused injected-sender tests cover that local failure path; the real-client fault proxy still does not force kernel `send_to` failures. Arbitrary burst-loss distributions, every protocol/security combination, and masking modes remain outside this certification.
 
-### Shadowsocks candidate release goal: PASS
+### September 2026 Shadowsocks candidate release goal: PASS
 
-The strongest currently refreshed release-goal evidence is **Shadowsocks inbound Xray compatibility**. The following tests all passed against Xray 26.2.6 / `12ee51e`:
+The strongest refreshed release-goal evidence in the 2026-09-10 preparation round was **Shadowsocks inbound Xray compatibility**. The following tests all passed against Xray 26.2.6 / `12ee51e`:
 
 ```sh
 cargo test -p chimera_server_app --test xray_client_proxy_e2e \
@@ -207,7 +267,7 @@ cargo test -p chimera_server_app --test xray_client_proxy_e2e \
 
 Coverage from those tests includes legacy AEAD methods, TCP and UDP relay, multiple legacy users with different methods on one inbound, Shadowsocks 2022 AES/ChaCha methods, and 2022 EIH multi-user TCP/UDP behavior. Dynamic UserManager semantics are additionally covered by focused runtime/gRPC tests, including `shadowsocks_user_mutations_match_xray_legacy_and_2022_semantics` and `handler_alter_shadowsocks_users_does_not_restart_listener`.
 
-This evidence selects a candidate primary goal; it does **not** make the current multi-goal `master` history eligible for a stable tag by itself. The release-scope rules in `AGENTS.md` and the release-prep audit still apply.
+This was a candidate goal in the September 2026 release-prep audit. It does not assess the scope or release readiness of later `master` commits; the release-scope rules in `AGENTS.md` still apply.
 
 ### Hysteria2: fixed-reference TCP/UDP PASS; legacy fixture has a client-side 4 KiB limit
 
