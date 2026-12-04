@@ -2150,7 +2150,7 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
             "dns": {
                 "hosts": {
                     "allowed.example": echo_ip,
@@ -2193,7 +2193,12 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -2276,7 +2281,7 @@ async fn xray_client_xhttp_domain_access_policy_allows_and_rejects_target() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2402,7 +2407,7 @@ async fn xray_client_xhttp_tls_domain_access_policy_allows_and_rejects_target() 
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2544,7 +2549,7 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2603,7 +2608,12 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     thread::sleep(Duration::from_millis(250));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -2696,7 +2706,7 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2756,7 +2766,12 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -5087,7 +5102,7 @@ async fn xray_hysteria2_brutal_ack_batch_trace() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())]
         }),
     );
     write_json(
@@ -5215,7 +5230,7 @@ async fn xray_hysteria2_brutal_pacing_publication_trace() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())]
         }),
     );
     write_json(
@@ -5687,6 +5702,19 @@ fn create_test_dir(name: &str) -> PathBuf {
 fn write_json(path: &Path, value: serde_json::Value) {
     let content = serde_json::to_string_pretty(&value).expect("serialize json");
     fs::write(path, content).expect("write json config");
+}
+
+fn loopback_tcp_freedom_outbound(port: u16) -> Value {
+    json!({
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {"finalRules": [{
+            "action": "allow",
+            "network": "tcp",
+            "port": port,
+            "ip": "127.0.0.1/32"
+        }]}
+    })
 }
 
 #[derive(Clone, PartialEq, Message)]
