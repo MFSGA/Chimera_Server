@@ -16,6 +16,11 @@ the shared configuration schema. Hysteria2 still enables its required QUIC and
 HTTP/3 dependencies. Cargo can unify features when workspace packages are
 built together; inspect this package alone when checking its feature graph.
 
+The test program loads a configuration, starts the HY2 listener, and forwards
+traffic until shutdown. It accepts `--config`, optional `--format` (`json` or
+`json5`), and `--check`. Relative configuration paths are resolved against the
+current working directory.
+
 Build the optimized binary:
 
 ```sh
