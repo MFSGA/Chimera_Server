@@ -39,6 +39,8 @@ The local Quinn GSO transmit-segment cap comparison and its scope limits are rec
 
 The controlled HY2 Q1/Q4 loopback comparison and current-main Server CPU profile are recorded in [the Q1/Q4 server scaling result](results/HY2_SERVER_QPOOL_AND_PROFILE_2026-12-09.md). It covers 512-stream download throughput only and does not select the Client's production default.
 
+The 1,000-stream Q4/Q8 extension is recorded in [the 1,000-flow pool comparison](results/HY2_SERVER_QPOOL_C1000_Q4_Q8_2026-12-09.md). It compares the download-only loopback ceiling with closed-loop, fixed-arrival, and direct-control API probes; it does not choose a product default.
+
 ## Raw TCP baseline
 
 Terminal 1:
