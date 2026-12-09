@@ -2,6 +2,8 @@ use super::*;
 
 const HY2_QUIC_TO_TCP_COPY_BUFFER_SIZE: usize = 128 * 1024;
 const HY2_TCP_TO_QUIC_COPY_BUFFER_SIZE: usize = 32 * 1024;
+const HY2_OWNED_CHUNK_BATCH_SIZE: usize = HY2_QUIC_TO_TCP_COPY_BUFFER_SIZE;
+const HY2_OWNED_CHUNK_BATCH_COUNT: usize = 16;
 
 pub(super) async fn drive_tcp_streams(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
@@ -253,30 +255,25 @@ impl TcpRequest {
     }
 }
 
-pub(super) async fn proxy_tcp<S>(
-    quic_stream: S,
+pub(super) async fn proxy_tcp(
+    quic_stream: H3RawStream,
     tcp_stream: Box<dyn crate::async_stream::AsyncStream>,
     context: TrafficContext,
-) -> std::io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+) -> std::io::Result<()> {
     let _connection_guard = register_connection(Some(&context));
-    let mut quic_stream = MeteredStream::new(
-        quic_stream,
+    let (mut quic_reader, mut quic_writer) = quic_stream.into_relay_parts();
+    let (tcp_reader, mut tcp_writer) = tokio::io::split(tcp_stream);
+    let mut tcp_reader = MeteredStream::new(
+        tcp_reader,
         Some(context.clone()),
-        TrafficDirection::Upload,
+        TrafficDirection::Download,
     );
-    let mut tcp_stream =
-        MeteredStream::new(tcp_stream, Some(context), TrafficDirection::Download);
-    match tokio::io::copy_bidirectional_with_sizes(
-        &mut quic_stream,
-        &mut tcp_stream,
-        HY2_QUIC_TO_TCP_COPY_BUFFER_SIZE,
-        HY2_TCP_TO_QUIC_COPY_BUFFER_SIZE,
-    )
-    .await
-    {
+
+    let result = tokio::try_join!(
+        copy_owned_chunks(&mut quic_reader, &mut tcp_writer, Some(&context)),
+        copy_tcp_to_h3(&mut tcp_reader, &mut quic_writer),
+    );
+    match result {
         Ok((client_to_server, server_to_client)) => {
             debug!(
                 "hysteria2 tcp stream forwarded {} bytes client->server and {} bytes server->client",
@@ -285,6 +282,143 @@ where
             Ok(())
         }
         Err(err) => Err(err),
+    }
+}
+
+trait OwnedChunkReader {
+    fn poll_read_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<Option<Bytes>>>;
+}
+
+enum OwnedChunkPoll {
+    Chunk(Bytes),
+    Pending,
+    Eof,
+}
+
+async fn copy_owned_chunks<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    traffic_context: Option<&TrafficContext>,
+) -> std::io::Result<u64>
+where
+    R: OwnedChunkReader + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut chunks =
+        std::collections::VecDeque::with_capacity(HY2_OWNED_CHUNK_BATCH_COUNT);
+    let mut batch_bytes = 0usize;
+    let mut pending_chunk = None;
+    let mut pending_error = None;
+    let mut eof = false;
+    let mut copied = 0u64;
+
+    loop {
+        while chunks.len() < HY2_OWNED_CHUNK_BATCH_COUNT
+            && batch_bytes < HY2_OWNED_CHUNK_BATCH_SIZE
+            && !eof
+            && pending_error.is_none()
+        {
+            let next = if let Some(chunk) = pending_chunk.take() {
+                Ok(OwnedChunkPoll::Chunk(chunk))
+            } else {
+                poll_fn(|cx| match reader.poll_read_chunk(cx) {
+                    Poll::Ready(Ok(Some(chunk))) => {
+                        Poll::Ready(Ok(OwnedChunkPoll::Chunk(chunk)))
+                    }
+                    Poll::Ready(Ok(None)) => Poll::Ready(Ok(OwnedChunkPoll::Eof)),
+                    Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                    Poll::Pending if chunks.is_empty() => Poll::Pending,
+                    Poll::Pending => Poll::Ready(Ok(OwnedChunkPoll::Pending)),
+                })
+                .await
+            };
+
+            match next {
+                Ok(OwnedChunkPoll::Chunk(chunk)) if chunk.is_empty() => continue,
+                Ok(OwnedChunkPoll::Chunk(mut chunk)) => {
+                    let chunk_len = chunk.len();
+                    let available = HY2_OWNED_CHUNK_BATCH_SIZE - batch_bytes;
+                    if chunk_len > available {
+                        pending_chunk = Some(chunk.split_off(available));
+                    }
+                    let queued_len = chunk.len();
+                    record_transfer_ref(traffic_context, queued_len as u64, 0);
+                    batch_bytes += queued_len;
+                    chunks.push_back(chunk);
+                }
+                Ok(OwnedChunkPoll::Pending) => break,
+                Ok(OwnedChunkPoll::Eof) => {
+                    eof = true;
+                    break;
+                }
+                Err(err) => {
+                    pending_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if !chunks.is_empty() {
+            let written = {
+                let mut slices = [IoSlice::new(&[]); HY2_OWNED_CHUNK_BATCH_COUNT];
+                for (slice, chunk) in slices.iter_mut().zip(&chunks) {
+                    *slice = IoSlice::new(chunk);
+                }
+                writer.write_vectored(&slices[..chunks.len()]).await?
+            };
+            if written == 0 {
+                return Err(Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write Hysteria2 payload to outbound stream",
+                ));
+            }
+
+            let mut remaining = written;
+            while remaining > 0 {
+                let front = chunks
+                    .front_mut()
+                    .expect("written bytes must belong to a queued chunk");
+                if remaining >= front.len() {
+                    remaining -= front.len();
+                    chunks.pop_front();
+                } else {
+                    front.advance(remaining);
+                    remaining = 0;
+                }
+            }
+            batch_bytes -= written;
+            copied += written as u64;
+            continue;
+        }
+
+        if let Some(err) = pending_error.take() {
+            return Err(err);
+        }
+        if eof {
+            writer.shutdown().await?;
+            return Ok(copied);
+        }
+    }
+}
+
+async fn copy_tcp_to_h3<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0; HY2_TCP_TO_QUIC_COPY_BUFFER_SIZE];
+    let mut copied = 0u64;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            writer.shutdown().await?;
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..read]).await?;
+        copied += read as u64;
     }
 }
 
@@ -302,6 +436,97 @@ impl H3RawStream {
             read_buffer: Bytes::new(),
             eof: false,
             pending_read_error: None,
+        }
+    }
+
+    fn into_relay_parts(self) -> (H3OwnedChunkReader, H3SendStreamWriter) {
+        let (send_stream, recv_stream) =
+            <BidiStream<Bytes> as H3BidiStream<Bytes>>::split(self.stream);
+        (
+            H3OwnedChunkReader {
+                stream: recv_stream,
+                read_buffer: self.read_buffer,
+                eof: self.eof,
+                pending_read_error: self.pending_read_error,
+            },
+            H3SendStreamWriter {
+                stream: send_stream,
+            },
+        )
+    }
+}
+
+struct H3OwnedChunkReader {
+    stream: h3_quinn::RecvStream,
+    read_buffer: Bytes,
+    eof: bool,
+    pending_read_error: Option<Error>,
+}
+
+impl OwnedChunkReader for H3OwnedChunkReader {
+    fn poll_read_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<Option<Bytes>>> {
+        if let Some(err) = self.pending_read_error.take() {
+            return Poll::Ready(Err(err));
+        }
+        if self.eof {
+            return Poll::Ready(Ok(None));
+        }
+        if !self.read_buffer.is_empty() {
+            return Poll::Ready(Ok(Some(std::mem::replace(
+                &mut self.read_buffer,
+                Bytes::new(),
+            ))));
+        }
+
+        match H3RecvStream::poll_data(&mut self.stream, cx) {
+            Poll::Ready(Ok(Some(data))) => Poll::Ready(Ok(Some(data))),
+            Poll::Ready(Ok(None)) => {
+                self.eof = true;
+                Poll::Ready(Ok(None))
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(Error::other(err))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+struct H3SendStreamWriter {
+    stream: h3_quinn::SendStream<Bytes>,
+}
+
+impl AsyncWrite for H3SendStreamWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let mut data = buf;
+        match SendStreamUnframed::poll_send(&mut this.stream, cx, &mut data) {
+            Poll::Ready(Ok(written)) => Poll::Ready(Ok(written)),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(Error::other(err))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match H3SendStream::poll_finish(&mut self.get_mut().stream, cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(err)) => Poll::Ready(Err(Error::other(err))),
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -542,4 +767,171 @@ where
     let buf = build_tcp_response(status, message, xray_compat)?;
     stream.write_all(&buf).await.map_err(Error::other)?;
     stream.flush().await.map_err(Error::other)
+}
+
+#[cfg(test)]
+mod owned_chunk_relay_tests {
+    use std::{collections::VecDeque, io::IoSlice};
+
+    use super::*;
+
+    struct TestReader(VecDeque<std::io::Result<Option<Bytes>>>);
+
+    impl OwnedChunkReader for TestReader {
+        fn poll_read_chunk(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<Option<Bytes>>> {
+            Poll::Ready(self.0.pop_front().unwrap_or(Ok(None)))
+        }
+    }
+
+    #[derive(Default)]
+    struct TestWriter {
+        output: Vec<u8>,
+        max_write: usize,
+        write_zero: bool,
+        shutdown: bool,
+    }
+
+    impl TestWriter {
+        fn write_slices(&mut self, slices: &[IoSlice<'_>]) -> usize {
+            if self.write_zero {
+                return 0;
+            }
+            let mut written = 0;
+            let mut remaining = self.max_write;
+            for slice in slices {
+                let take = remaining.min(slice.len());
+                self.output.extend_from_slice(&slice[..take]);
+                written += take;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            written
+        }
+    }
+
+    impl AsyncWrite for TestWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.as_mut().get_mut();
+            Poll::Ready(Ok(this.write_slices(&[IoSlice::new(buf)])))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(self.as_mut().get_mut().write_slices(bufs)))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.as_mut().get_mut().shutdown = true;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_copy_handles_vectored_partial_writes_and_eof() {
+        let mut reader = TestReader(VecDeque::from([
+            Ok(Some(Bytes::from_static(b"abcdefgh"))),
+            Ok(Some(Bytes::from_static(b"ijklmnop"))),
+            Ok(None),
+        ]));
+        let mut writer = TestWriter {
+            max_write: 5,
+            ..TestWriter::default()
+        };
+
+        let copied = copy_owned_chunks(&mut reader, &mut writer, None)
+            .await
+            .expect("owned H3 chunks should be forwarded");
+
+        assert_eq!(copied, 16);
+        assert_eq!(writer.output, b"abcdefghijklmnop");
+        assert!(writer.shutdown, "EOF must half-close the outbound stream");
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_copy_flushes_data_before_a_receive_error() {
+        let mut reader = TestReader(VecDeque::from([
+            Ok(Some(Bytes::from_static(b"payload"))),
+            Err(Error::new(ErrorKind::ConnectionReset, "receive reset")),
+        ]));
+        let mut writer = TestWriter {
+            max_write: 3,
+            ..TestWriter::default()
+        };
+
+        let err = copy_owned_chunks(&mut reader, &mut writer, None)
+            .await
+            .expect_err("the receive error must propagate after buffered data");
+
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        assert_eq!(writer.output, b"payload");
+        assert!(!writer.shutdown);
+    }
+
+    #[tokio::test]
+    async fn owned_chunk_copy_reports_write_zero() {
+        let mut reader = TestReader(VecDeque::from([
+            Ok(Some(Bytes::from_static(b"payload"))),
+            Ok(None),
+        ]));
+        let mut writer = TestWriter {
+            max_write: 0,
+            write_zero: true,
+            ..TestWriter::default()
+        };
+
+        let err = copy_owned_chunks(&mut reader, &mut writer, None)
+            .await
+            .expect_err("zero-byte writes must not spin");
+
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert!(!writer.shutdown);
+    }
+
+    #[tokio::test]
+    async fn tcp_to_h3_copy_finishes_the_send_half_on_reader_eof() {
+        let (mut reader, mut peer) = tokio::io::duplex(64);
+        let peer_task = tokio::spawn(async move {
+            peer.write_all(b"server-to-client")
+                .await
+                .expect("test peer should write the payload");
+            peer.shutdown()
+                .await
+                .expect("test peer should close its write half");
+        });
+        let mut writer = TestWriter {
+            max_write: 4,
+            ..TestWriter::default()
+        };
+
+        let copied = copy_tcp_to_h3(&mut reader, &mut writer)
+            .await
+            .expect("TCP EOF should finish the H3 send half");
+        peer_task.await.expect("test peer task should complete");
+
+        assert_eq!(copied, 16);
+        assert_eq!(writer.output, b"server-to-client");
+        assert!(writer.shutdown, "TCP EOF must finish the H3 send stream");
+    }
 }
