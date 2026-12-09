@@ -41,6 +41,8 @@ The controlled HY2 Q1/Q4 loopback comparison and current-main Server CPU profile
 
 The 1,000-stream Q4/Q8 extension is recorded in [the 1,000-flow pool comparison](results/HY2_SERVER_QPOOL_C1000_Q4_Q8_2026-12-09.md). It compares the download-only loopback ceiling with closed-loop, fixed-arrival, and direct-control API probes; it does not choose a product default.
 
+The latest 1,000-flow CPU profiles and the Server 32 KiB versus 64 KiB relay-buffer A/B are recorded in [the HY2 profile and buffer result](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.md), with a [sanitized machine-readable record](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.json). The profile is diagnostic; the unprofiled A/B found no reason to change the 32 KiB default.
+
 ## Raw TCP baseline
 
 Terminal 1:
