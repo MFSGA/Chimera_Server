@@ -37,6 +37,8 @@ Use these logs to locate transport-level stalls and pacing changes. They are dia
 
 The local Quinn GSO transmit-segment cap comparison and its scope limits are recorded in [the Hysteria 2 cap 10 vs 16 result](results/MINIMAL_HYSTERIA_QUINN_GSO_CAP_2026-11-30.md). The result is specific to verified loopback downloads with a concurrent API probe; it is not a WAN performance claim.
 
+The controlled HY2 Q1/Q4 loopback comparison and current-main Server CPU profile are recorded in [the Q1/Q4 server scaling result](results/HY2_SERVER_QPOOL_AND_PROFILE_2026-12-09.md). It covers 512-stream download throughput only and does not select the Client's production default.
+
 ## Raw TCP baseline
 
 Terminal 1:
