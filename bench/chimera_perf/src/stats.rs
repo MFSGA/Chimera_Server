@@ -52,6 +52,9 @@ mod tests {
     #[test]
     fn percentile_handles_ordering() {
         let values = [5.0, 1.0, 4.0, 2.0, 3.0];
+        assert_eq!(percentile(&values, 10.0), 1.0);
+        let lower_tail_values = (1..=10).map(f64::from).collect::<Vec<_>>();
+        assert_eq!(percentile(&lower_tail_values, 10.0), 2.0);
         assert_eq!(median(&values), 3.0);
         assert_eq!(percentile(&values, 99.0), 5.0);
     }
