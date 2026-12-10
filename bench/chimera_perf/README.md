@@ -10,7 +10,7 @@ This standalone Rust crate measures streaming TCP proxy throughput without buffe
 4. The target returns a fixed-size upload ACK.
 5. Connections synchronize on a download barrier.
 6. The generator sends `DOWNLOAD_READY`; only then does the target stream the response.
-7. Each warmup and measured run is emitted as JSON, followed by a summary record.
+7. Each warmup and measured run is emitted as JSON, followed by a summary record. Run records include upload and download per-connection throughput P10/P50/P99 in Mbps; P10 helps expose slower-flow behavior, and these are throughput percentiles rather than latency percentiles.
 
 The explicit download-ready barrier prevents response bytes coalesced with the ACK from escaping the download timer.
 
