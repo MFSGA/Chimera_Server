@@ -43,6 +43,13 @@ The 1,000-stream Q4/Q8 extension is recorded in [the 1,000-flow pool comparison]
 
 The latest 1,000-flow CPU profiles and the Server 32 KiB versus 64 KiB relay-buffer A/B are recorded in [the HY2 profile and buffer result](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.md), with a [sanitized machine-readable record](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.json). The profile is diagnostic; the unprofiled A/B found no reason to change the 32 KiB default.
 
+Five-pair Hysteria 2 Q4 Server A/B summary JSON can be checked with
+`python3 bench/chimera_perf/validate_paired_q4.py <summary.json>`. The validator enforces
+10 interleaved cells, five samples per Server, full-content warm-up checks, complete API results,
+and recorded binary hashes; `--self-test` checks that incomplete or failed summaries are rejected.
+The [Quinn sent-packet history A/B](results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md) records the
+local Q4 result and its measurement limits.
+
 ## Raw TCP baseline
 
 Terminal 1:
