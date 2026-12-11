@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261211-001 | 2026-12-11 | Test / Performance | Q4 五轮配对 runner 只运行了一格/变体 | 已修复并复验；少采样结果已排除 | 旧 summary 实有 2 格而非 10 格；新的配对摘要验证器拒绝该结果，三批修正后的 10 格结果通过 |
 | LESSON-20261209-001 | 2026-12-09 | Security / Diagnostics | 本地 HY2 压测配置检查输出了测试认证值 | 已轮换临时凭据；未写入仓库 | 临时配置字段检查曾输出完整 `settings` 对象；随后轮换认证值，路径白名单检查和配置校验通过 |
 | LESSON-20261203-005 | 2026-12-03 | Test / Platform | Windows 测试构建缺少父模块函数路径限定 | 修复并通过跨平台 CI 复验 | PR run 47134542936 的 Windows `cargo test --workspace --all-features --locked` 报 E0425；修正后 run 47136741608 Windows tests 通过 |
 | LESSON-20261203-004 | 2026-12-03 | Lifecycle / Shutdown | 零连接宽限期让协作式服务清理立即超时 | 本地修复和回归通过；待维护者审阅 | 修复前零宽限期的协作式 TUN owner 清理返回 TimedOut；分离清理 allowance 后同一测试通过 |
@@ -56,6 +57,21 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261211-001: Q4 五轮配对 runner 只运行了一格/变体
+- 发现日期（UTC）：2026-12-11
+- 分类：Test / Performance
+- 严重度：Low
+- 状态：已修复并复验；少采样结果已排除。
+- 证据：HY2 sent-packet-history 临时汇总文件报告 `cell_count=2`、baseline 与 candidate 各 `n=1`，虽然 runner 名称和轮次字段声称执行了五对。新的结果验证器对该两格摘要返回错误 `expected exactly 10 completed cells`；三批修正后的摘要均有十格且通过验证。
+- 影响范围：性能结论的样本量与统计判断；没有发现应用转发、配置或协议行为受影响。
+- 观察到的失败：预期执行 5 对（10 格），实际只执行一格 baseline 和一格 candidate，样本不足以支持重复性结论。
+- 根本原因：临时 runner 只在 `sample_plan` 中放入两个 tuple，并把轮次数字 `5` 当成执行次数；主循环对每个 tuple 只运行一次。原断言只是重述这两个 tuple，没有验证最终单元数。
+- 修复措施：展开成十个显式交错单元，并增加逐变体数量与完整结果校验；新增 `bench/chimera_perf/validate_paired_q4.py`，拒绝缺样本、校验失败、API 错误和无效二进制摘要。
+- 预防措施：解读或发布 Q4 配对性能结果前，先对每批摘要运行配对结果验证器；不根据轮次标签推断实际样本数。
+- 回归验证：`python3 -m py_compile bench/chimera_perf/validate_paired_q4.py`、`python3 bench/chimera_perf/validate_paired_q4.py --self-test` 通过；三批各 10 格摘要验证通过；旧的两格摘要被验证器拒绝。数值与限制见 [Q4 sent-packet-history report](bench/chimera_perf/results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md)。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；小型样本数量验证器已加入压测工具。
 
 ### LESSON-20261209-001: 本地 HY2 压测配置检查输出了测试认证值
 - 发现日期（UTC）：2026-12-09

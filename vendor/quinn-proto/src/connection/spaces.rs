@@ -1,8 +1,8 @@
 use std::{
     cmp,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
-    ops::{Bound, Index, IndexMut},
+    ops::{Bound, Index, IndexMut, RangeBounds},
 };
 
 use rand::Rng;
@@ -37,8 +37,10 @@ pub(super) struct PacketSpace {
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    // Sorted sent-packet slots with amortized tombstone compaction avoid shifting large
+    // SentPacket values on each ACK/loss removal while keeping old, unacknowledged packet numbers
+    // from making storage grow with the lifetime packet-number span.
+    pub(super) sent_packets: PacketHistory<SentPacket>,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -83,7 +85,7 @@ impl PacketSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: PacketHistory::default(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
@@ -205,7 +207,7 @@ impl PacketSpace {
 
     /// Stop tracking sent packet `number`, and return what we knew about it
     pub(super) fn take(&mut self, number: u64) -> Option<SentPacket> {
-        let packet = self.sent_packets.remove(&number)?;
+        let packet = self.sent_packets.remove(number)?;
         if !packet.ack_eliciting && number > self.largest_ack_eliciting_sent {
             self.unacked_non_ack_eliciting_tail =
                 self.unacked_non_ack_eliciting_tail.checked_sub(1).unwrap();
@@ -228,7 +230,7 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = *self
+            let oldest_after_ack_eliciting = self
                 .sent_packets
                 .range((
                     Bound::Excluded(self.largest_ack_eliciting_sent),
@@ -243,7 +245,7 @@ impl PacketSpace {
             // in-flight counters if padded.
             let packet = self
                 .sent_packets
-                .remove(&oldest_after_ack_eliciting)
+            .remove(oldest_after_ack_eliciting)
                 .unwrap();
             debug_assert!(!packet.ack_eliciting);
             forgotten = Some(packet);
@@ -261,6 +263,215 @@ impl PacketSpace {
         // should be small, since otherwise congestion control wouldn't be effective. Therefore,
         // this shouldn't need to visit many packets before finishing one way or another.
         self.sent_packets.values().any(|x| x.size != 0)
+    }
+}
+
+/// Sorted sent-packet slots. ACK/loss processing leaves tombstones so it does not shift remaining
+/// `SentPacket` values for each removal. Empty edges are trimmed immediately, and interior
+/// tombstones are compacted once they exceed both a fixed floor and the live entry count. This
+/// keeps the backing span bounded by live packets plus a bounded number of holes, even when an old
+/// packet remains tracked while the non-ACK-eliciting tail is repeatedly evicted.
+#[derive(Debug)]
+pub(super) struct PacketHistory<T> {
+    packets: VecDeque<PacketSlot<T>>,
+    live_packets: usize,
+    tombstones: usize,
+}
+
+#[derive(Debug)]
+struct PacketSlot<T> {
+    packet_number: u64,
+    packet: Option<T>,
+}
+
+impl<T> Default for PacketHistory<T> {
+    fn default() -> Self {
+        Self {
+            packets: VecDeque::new(),
+            live_packets: 0,
+            tombstones: 0,
+        }
+    }
+}
+
+impl<T> PacketHistory<T> {
+    pub(super) fn get(&self, packet_number: u64) -> Option<&T> {
+        let index = self.packet_index(packet_number).ok()?;
+        self.packets.get(index)?.packet.as_ref()
+    }
+
+    pub(super) fn insert(&mut self, packet_number: u64, packet: T) -> Option<T> {
+        if self
+            .packets
+            .back()
+            .map_or(true, |slot| slot.packet_number < packet_number)
+        {
+            self.packets.push_back(PacketSlot {
+                packet_number,
+                packet: Some(packet),
+            });
+            self.live_packets += 1;
+            return None;
+        }
+
+        match self.packet_index(packet_number) {
+            Ok(index) => {
+                let slot = &mut self.packets[index];
+                match slot.packet.replace(packet) {
+                    Some(previous) => Some(previous),
+                    None => {
+                        self.tombstones -= 1;
+                        self.live_packets += 1;
+                        None
+                    }
+                }
+            }
+            Err(index) => {
+                let slot = PacketSlot {
+                    packet_number,
+                    packet: Some(packet),
+                };
+                if index == self.packets.len() {
+                    self.packets.push_back(slot);
+                } else {
+                    self.packets.insert(index, slot);
+                }
+                self.live_packets += 1;
+                None
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, packet_number: u64) -> Option<T> {
+        let index = self.packet_index(packet_number).ok()?;
+        let packet = self.packets.get_mut(index)?.packet.take()?;
+        self.live_packets -= 1;
+        self.tombstones += 1;
+        self.trim_empty_edges();
+        self.compact_if_needed();
+        self.shrink_excess_capacity();
+        Some(packet)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &T> {
+        self.packets.iter().filter_map(|slot| slot.packet.as_ref())
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.packets
+            .iter_mut()
+            .filter_map(|slot| slot.packet.as_mut())
+    }
+
+    pub(super) fn range<R>(&self, range: R) -> impl Iterator<Item = (u64, &T)>
+    where
+        R: RangeBounds<u64>,
+    {
+        let start = match range.start_bound() {
+            Bound::Included(&number) => self.lower_bound(number),
+            Bound::Excluded(&number) => self.upper_bound(number),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&number) => self.upper_bound(number),
+            Bound::Excluded(&number) => self.lower_bound(number),
+            Bound::Unbounded => self.packets.len(),
+        }
+        .max(start);
+
+        self.packets
+            .iter()
+            .skip(start)
+            .take(end - start)
+            .filter_map(|slot| {
+                slot.packet
+                    .as_ref()
+                    .map(|packet| (slot.packet_number, packet))
+            })
+    }
+
+    pub(super) fn into_entries(self) -> impl Iterator<Item = (u64, T)> {
+        self.packets
+            .into_iter()
+            .filter_map(|slot| {
+                slot.packet
+                    .map(|packet| (slot.packet_number, packet))
+            })
+    }
+
+    pub(super) fn into_values(self) -> impl Iterator<Item = T> {
+        self.into_entries().map(|(_, packet)| packet)
+    }
+
+    fn packet_index(&self, packet_number: u64) -> Result<usize, usize> {
+        self.packets
+            .binary_search_by_key(&packet_number, |slot| slot.packet_number)
+    }
+
+    fn lower_bound(&self, packet_number: u64) -> usize {
+        match self.packet_index(packet_number) {
+            Ok(index) | Err(index) => index,
+        }
+    }
+
+    fn upper_bound(&self, packet_number: u64) -> usize {
+        match self.packet_index(packet_number) {
+            Ok(index) => index + 1,
+            Err(index) => index,
+        }
+    }
+
+    fn trim_empty_edges(&mut self) {
+        while self
+            .packets
+            .front()
+            .is_some_and(|slot| slot.packet.is_none())
+        {
+            self.packets.pop_front();
+            self.tombstones -= 1;
+        }
+        while self
+            .packets
+            .back()
+            .is_some_and(|slot| slot.packet.is_none())
+        {
+            self.packets.pop_back();
+            self.tombstones -= 1;
+        }
+        if self.packets.is_empty() {
+            self.live_packets = 0;
+            self.tombstones = 0;
+            if self.packets.capacity() > 4_096 {
+                self.packets = VecDeque::new();
+            }
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        const MIN_TOMBSTONES_BEFORE_COMPACT: usize = 256;
+        if self.tombstones >= MIN_TOMBSTONES_BEFORE_COMPACT
+            && self.tombstones >= self.live_packets
+        {
+            self.packets.retain(|slot| slot.packet.is_some());
+            self.tombstones = 0;
+        }
+    }
+
+    fn shrink_excess_capacity(&mut self) {
+        const MIN_RETAINED_CAPACITY: usize = 256;
+        const MAX_CAPACITY_PER_LIVE_PACKET: usize = 4;
+        if self.live_packets == 0 {
+            return;
+        }
+        let max_capacity = self
+            .live_packets
+            .saturating_mul(MAX_CAPACITY_PER_LIVE_PACKET)
+            .max(MIN_RETAINED_CAPACITY);
+        if self.packets.capacity() > max_capacity
+            && self.packets.capacity() > self.packets.len()
+        {
+            self.packets.shrink_to_fit();
+        }
     }
 }
 
@@ -893,6 +1104,196 @@ const MAX_ACK_BLOCKS: usize = 64;
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn assert_history_matches(history: &PacketHistory<u64>, expected: &BTreeMap<u64, u64>) {
+        assert_eq!(history.live_packets, expected.len());
+        assert_eq!(history.tombstones, history.packets.len() - expected.len());
+        assert_eq!(
+            history.range(..).collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(&number, value)| (number, value))
+                .collect::<Vec<_>>()
+        );
+        for number in expected.keys().copied().chain(0..128) {
+            assert_eq!(history.get(number), expected.get(&number));
+        }
+
+        assert_range_matches(history, expected, 0..0);
+        assert_range_matches(history, expected, 0..=0);
+        assert_range_matches(history, expected, 3..18);
+        assert_range_matches(history, expected, 3..=18);
+        assert_range_matches(
+            history,
+            expected,
+            (Bound::Excluded(3), Bound::Included(18)),
+        );
+        assert_range_matches(
+            history,
+            expected,
+            (Bound::Included(3), Bound::Excluded(18)),
+        );
+        assert_range_matches(
+            history,
+            expected,
+            (Bound::Excluded(10), Bound::Unbounded),
+        );
+        assert_range_matches(
+            history,
+            expected,
+            (Bound::Unbounded, Bound::Excluded(10)),
+        );
+        assert_range_matches(
+            history,
+            expected,
+            (Bound::<u64>::Unbounded, Bound::<u64>::Unbounded),
+        );
+    }
+
+    fn assert_range_matches<R>(
+        history: &PacketHistory<u64>,
+        expected: &BTreeMap<u64, u64>,
+        range: R,
+    ) where
+        R: RangeBounds<u64> + Clone,
+    {
+        assert_eq!(
+            history.range(range.clone()).collect::<Vec<_>>(),
+            expected
+                .range(range)
+                .map(|(&number, value)| (number, value))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn packet_history_matches_btree_map_with_sparse_packet_numbers() {
+        let mut history = PacketHistory::default();
+        let mut expected = BTreeMap::new();
+        let mut live_numbers = Vec::new();
+        let mut packet_number = 0u64;
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+
+        for value in 0..4_000u64 {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            packet_number += random % 4 + 1;
+            history.insert(packet_number, value);
+            expected.insert(packet_number, value);
+            live_numbers.push(packet_number);
+
+            if value % 3 == 0 && !live_numbers.is_empty() {
+                let index = (random as usize) % live_numbers.len();
+                let removed_number = live_numbers.swap_remove(index);
+                assert_eq!(history.remove(removed_number), expected.remove(&removed_number));
+            }
+
+            if value % 64 == 0 {
+                assert_history_matches(&history, &expected);
+            }
+        }
+
+        for number in live_numbers {
+            assert_eq!(history.remove(number), expected.remove(&number));
+            assert_history_matches(&history, &expected);
+        }
+        assert!(history.into_entries().next().is_none());
+    }
+
+    #[test]
+    fn packet_history_handles_max_packet_number_ranges() {
+        let mut history = PacketHistory::default();
+        history.insert(u64::MAX - 1, 1);
+        history.insert(u64::MAX, 2);
+
+        assert_eq!(history.range(..=u64::MAX).collect::<Vec<_>>(), [(u64::MAX - 1, &1), (u64::MAX, &2)]);
+        assert!(history
+            .range((Bound::Excluded(u64::MAX), Bound::Unbounded))
+            .next()
+            .is_none());
+        assert_eq!(history.remove(u64::MAX), Some(2));
+        assert_eq!(history.remove(u64::MAX - 1), Some(1));
+        assert!(history.packets.is_empty());
+    }
+
+    #[test]
+    fn packet_history_stays_bounded_with_a_pinned_old_packet() {
+        const SENDS: u64 = 50_000;
+        const MAX_EXPECTED_LIVE: usize = 1_001;
+        const MAX_EXPECTED_SLOTS: usize = MAX_EXPECTED_LIVE * 2;
+
+        let mut space = PacketSpace::new(Instant::now());
+        let mut largest_slot_count = 0;
+        for number in 0..SENDS {
+            let forgotten = space.sent(
+                number,
+                SentPacket {
+                    path_generation: 0,
+                    time_sent: Instant::now(),
+                    size: 0,
+                    ack_eliciting: false,
+                    largest_acked: None,
+                    retransmits: ThinRetransmits::default(),
+                    stream_frames: frame::StreamMetaVec::default(),
+                },
+            );
+            if number >= MAX_EXPECTED_LIVE as u64 {
+                assert!(forgotten.is_some());
+            }
+            largest_slot_count = largest_slot_count.max(space.sent_packets.packets.len());
+            assert!(space.sent_packets.packets.len() <= MAX_EXPECTED_SLOTS);
+            assert!(space.sent_packets.packets.capacity() <= MAX_EXPECTED_LIVE * 4);
+        }
+
+        assert!(space.sent_packets.get(0).is_some());
+        assert_eq!(space.sent_packets.values().count(), MAX_EXPECTED_LIVE);
+        assert_eq!(space.unacked_non_ack_eliciting_tail, MAX_EXPECTED_LIVE as u64);
+        assert!(largest_slot_count <= MAX_EXPECTED_SLOTS);
+    }
+
+    #[test]
+    fn packet_history_shrinks_capacity_after_high_water_mark() {
+        const INITIAL_PACKETS: u64 = 16_384;
+        const REMAINING_PACKETS: u64 = 128;
+
+        let mut history = PacketHistory::default();
+        for packet_number in 0..INITIAL_PACKETS {
+            history.insert(packet_number, packet_number);
+        }
+
+        let high_water_capacity = history.packets.capacity();
+        assert!(high_water_capacity >= INITIAL_PACKETS as usize);
+
+        for packet_number in 0..(INITIAL_PACKETS - REMAINING_PACKETS) {
+            assert_eq!(history.remove(packet_number), Some(packet_number));
+        }
+
+        assert_eq!(history.live_packets, REMAINING_PACKETS as usize);
+        assert!(history.packets.capacity() < high_water_capacity);
+        assert!(history.packets.capacity() <= history.live_packets * 4);
+        assert_eq!(
+            history.values().copied().collect::<Vec<_>>(),
+            (INITIAL_PACKETS - REMAINING_PACKETS..INITIAL_PACKETS).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn packet_history_reuses_tombstones_and_preserves_sorted_iteration() {
+        let mut history = PacketHistory::default();
+        history.insert(1, 10);
+        history.insert(3, 30);
+        history.insert(5, 50);
+        assert_eq!(history.remove(3), Some(30));
+        assert_eq!(history.insert(3, 31), None);
+        for packet in history.values_mut() {
+            *packet += 1;
+        }
+
+        assert_eq!(history.range(..).collect::<Vec<_>>(), [(1, &11), (3, &32), (5, &51)]);
+        assert_eq!(history.into_entries().collect::<Vec<_>>(), [(1, 11), (3, 32), (5, 51)]);
+    }
 
     #[test]
     fn sanity() {
