@@ -49,6 +49,8 @@ Five-pair Hysteria 2 Q4 Server A/B summary JSON can be checked with
 and recorded binary hashes; `--self-test` checks that incomplete or failed summaries are rejected.
 The [Quinn sent-packet history A/B](results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md) records the
 local Q4 result and its measurement limits.
+The [product Client Q4/Q8 mixed-direction comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_CONCURRENT_MIXED_C1000_2026-12-11.md) records the 1,000-flow loopback follow-up, API impact and its full-duplex measurement limit.
+The [product Client Q4/Q8 fixed-work bidirectional comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_IPERF3_BIDIR_C128_2026-12-11.md) records 128 streams per direction, a concurrent API probe and the raw TCP loopback reference, including the actual iperf3 measurement-window caveat.
 
 ## Raw TCP baseline
 
