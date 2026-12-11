@@ -75,9 +75,37 @@ Paired combined-goodput deltas were −1.13%, +2.32%, +0.46%, +1.68%, and −2.6
 
 The same validation script accepted this latest-Client summary and rejected its incomplete/error-injected regression fixtures. The summary records the fixed binary hashes, sample order, workload settings, warm-up checks and all ten timed cells.
 
+## Recheck at 1,000 concurrent flows with fixed work
+
+The earlier 1,000-flow screening run used a minimum-duration loop. Upload and download could therefore complete different numbers of batches, and the generator's nearest-rank median selects the upper value when there are two run samples. Its reported direction medians and their sum are not comparable across those cells. That screening run is excluded here.
+
+The corrected run keeps the latest Client, Q4 pool, target, API workload, CPU affinity and loopback path fixed; only the Server binary changes. Each timed cell starts 500 upload streams and 500 download streams concurrently. Each direction completes exactly two batches of 500 streams, with 64 MiB per stream, for exactly 64,000 MiB (62.5 GiB) in each direction. The measured cell ends after both generators finish. The fixed-arrival API probe runs through that shared cell interval at 40 requests/s. Each precheck transferred and fully verified 1 MiB per stream in both directions; all 10 prechecks and exact timed byte totals passed.
+
+The five pair orders were candidate/baseline, baseline/candidate, candidate/baseline, baseline/candidate, candidate/baseline. Loaded cell windows ranged from 122.3 to 143.9 seconds.
+
+The primary completed-work metric is successful upload plus download bytes divided by the shared API probe wall-clock interval. This accounts for the fact that the two generators can finish at different times. Directional rates below use each direction's own total bytes and elapsed time; they are useful diagnostics but are not additive aggregate goodput.
+
+| Metric | Baseline Server median | Candidate Server median | Candidate change |
+|---|---:|---:|---:|
+| Aggregate goodput over the complete two-direction cell window | 7.717 Gbit/s | 7.666 Gbit/s | −0.66% by arm medians; paired median −0.66% |
+| Upload rate over its direction's completed batches | 3.861 Gbit/s | 3.834 Gbit/s | −0.70% |
+| Download rate over its direction's completed batches | 5.640 Gbit/s | 5.739 Gbit/s | +1.76% |
+| Server CPU per delivered GiB | 2.3288 s/GiB | 2.2631 s/GiB | −2.82% |
+| Server CPU time per cell | 291.10 s | 282.89 s | −2.82% |
+| Server RSS high-water median | 271.3 MiB | 254.3 MiB | −6.3% |
+| Loaded API p95 | 649.8 ms | 657.1 ms | +1.1% |
+| Loaded API p99 | 1,472.0 ms | 1,510.5 ms | +2.6% |
+| Loaded API errors | 0 / 27,022 | 0 / 27,283 | No errors in either arm |
+
+Paired aggregate-goodput changes were +0.39%, −0.66%, −11.20%, +11.56%, and −3.87%. The candidate won 2/5 pairs. The range is much wider than the median difference, so this test does not establish a throughput increase. It does reproduce the small Server CPU-per-GiB reduction seen in the 16-flow latest-Client recheck; memory was also lower in these five cells, while API tail latency did not improve.
+
+The per-batch records show a large within-cell rate change: median upload rose from 2.397 to 10.686 Gbit/s on the baseline and from 2.355 to 10.980 Gbit/s on the candidate between the first and second batch. Download rose from 4.926 to 7.209 Gbit/s on the baseline and from 5.117 to 7.093 Gbit/s on the candidate. In 9/10 cells, both download batches had finished before the second upload batch finished; in most cells they had finished before it started. The second upload rate therefore mostly reflects the upload-only tail, not sustained full-duplex performance. The completed-work goodput is the only aggregate headline used here. A follow-up that needs steady full-duplex capacity should keep both directions active for the same wall-clock interval and count actual bytes within that interval.
+
+The fixed-work summary and raw per-batch generator records are retained in a private `/tmp` directory. The runner script SHA-256 is `390926320520040e76162075f5c06d456acc4d85de80b516e62cad0a05bd303e`. The Server SHA-256 values are the same as the preceding A/B sections; the Client binary SHA-256 is `b702c22265aa7721ee6b327fa404516156ad9a2854e445dd17a8c49100926f67`, generator SHA-256 is `85aa66b893b4fcebe9bf802772728632bc1211d01a520cfb3eeb2dced141aa97`, and target SHA-256 is `60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b`. Source commits: Client `3c710b8079cffb32ce8a7e40f20b525a801b2f78`; baseline Server `811ff0db45f55df0a318e1ab63751381a737e605`; candidate Server is that baseline plus the sent-packet history patch. The normal Quinn GSO/GRO path remained unchanged.
+
 ## Decision and limits
 
-The bounded sent-packet history change is worth retaining as a Server CPU-efficiency optimization. The evidence supports about 1–3% less Server CPU per unit of delivered traffic in this local workload. It does **not** establish a material maximum-throughput increase: the paired median goodput gain is below 1% and its distribution-free interval includes zero. The tested runs had combined-goodput arm medians of 13.8–13.9 Gbit/s; one baseline cell reached 14.185 Gbit/s. These values describe this workload and do not establish a hard host ceiling.
+The bounded sent-packet history change is worth retaining as a Server CPU-efficiency optimization. The evidence supports about 1–3% less Server CPU per unit of delivered traffic in these local workloads. It does **not** establish a material maximum-throughput increase: the 16-flow paired median gain is below 1%, and the corrected 1,000-flow paired median aggregate-goodput change is −0.66%. The 1,000-flow run has only five pairs and visible variation, so it is evidence against claiming a throughput gain, not proof of a regression. The 16-flow runs had combined-goodput arm medians of 13.8–13.9 Gbit/s; one baseline cell reached 14.185 Gbit/s. The fixed-work 1,000-flow run had completed-work medians of about 7.7 Gbit/s. These values describe their separate workloads and do not establish a hard host ceiling.
 
 This result applies only to the tested Chimera Client/Chimera Server Q4 loopback combination. It is not a comparison with the official Go Hysteria Server, does not establish WAN or Bsy performance, and does not show the same gain at other connection counts, RTTs, loss rates, or Client implementations. The current-Client recheck retained the normal Quinn GSO/GRO path; no GSO/GRO ablation was performed.
 
