@@ -747,6 +747,45 @@ struct CountingResolver {
 
 struct FailingResolver;
 
+#[derive(Clone)]
+struct FailAfterFirstResolver {
+    calls: Arc<AtomicUsize>,
+    first_address: SocketAddr,
+}
+
+impl FailAfterFirstResolver {
+    fn new(first_address: SocketAddr) -> Self {
+        Self {
+            calls: Arc::new(AtomicUsize::new(0)),
+            first_address,
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl Resolver for FailAfterFirstResolver {
+    fn resolve_location(
+        &self,
+        _location: &NetLocation,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        let first_address = self.first_address;
+        Box::pin(async move {
+            if call == 0 {
+                Ok(vec![first_address])
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "second DNS lookup should not occur",
+                ))
+            }
+        })
+    }
+}
+
 impl Resolver for FailingResolver {
     fn resolve_location(
         &self,
@@ -916,6 +955,30 @@ fn static_freedom_outbound_compiles_literal_final_rules_and_rejects_ignored_fiel
             .expect_err("unsupported Freedom settings must fail closed");
         assert!(error.contains(field), "{error}");
     }
+}
+
+#[test]
+fn published_freedom_settings_share_compiled_final_rules() {
+    let outbound = freedom_outbound_with_final_rules(
+        "direct",
+        serde_json::json!([{
+            "action": "allow",
+            "network": "tcp",
+            "ip": "192.0.2.0/24"
+        }]),
+    );
+    let routing = RuntimeState::new(Vec::new(), vec![outbound.clone()])
+        .data_plane()
+        .outbound_routing();
+
+    let first = routing
+        .freedom_settings(&outbound)
+        .expect("valid published Freedom settings should compile");
+    let second = routing
+        .freedom_settings(&outbound)
+        .expect("valid published Freedom settings should compile");
+
+    assert!(Arc::ptr_eq(&first, &second));
 }
 
 #[tokio::test]
@@ -4679,7 +4742,7 @@ fn direct_outbound_defaults_to_implicit_freedom() {
         DirectOutboundAction::Freedom {
             tag: None,
             proxy_protocol: 0,
-            final_rules: Vec::new(),
+            final_rules: Arc::from([]),
         }
     );
 }
@@ -4966,6 +5029,41 @@ async fn ip_if_non_match_resolves_after_domain_miss_and_matches_any_ip() {
     .expect("resolved IP rule should route");
 
     assert!(connection.is_none());
+    assert_eq!(counting.calls(), 1);
+}
+
+#[tokio::test]
+async fn ip_if_non_match_reuses_dns_result_for_freedom_dial_target() {
+    let runtime = RuntimeState::new(Vec::new(), vec![outbound("direct", "freedom")]);
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            domain_strategy: Some("IpIfNonMatch".into()),
+            ..RoutingConfig::default()
+        }))
+        .expect("IpIfNonMatch routing config"),
+    );
+    let counting = FailAfterFirstResolver::new("203.0.113.9:443".parse().unwrap());
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let target = NetLocation::from_str("example.test:443", None).unwrap();
+
+    let (action, resolved) = select_direct_outbound_for_location(
+        &resolver,
+        &target,
+        &runtime.data_plane().outbound_routing(),
+        super::routing::OutboundRoutingContext::new(
+            "in",
+            "",
+            "192.0.2.10:12345".parse().unwrap(),
+            2,
+            "tcp",
+            super::routing::InboundRoutingMetadata::default(),
+        ),
+    )
+    .await
+    .expect("the successful route lookup should supply the Freedom target");
+
+    assert!(matches!(action, DirectOutboundAction::Freedom { .. }));
+    assert_eq!(resolved, Some("203.0.113.9:443".parse().unwrap()));
     assert_eq!(counting.calls(), 1);
 }
 

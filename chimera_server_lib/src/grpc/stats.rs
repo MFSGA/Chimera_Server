@@ -30,9 +30,13 @@ impl StatsReset {
             .baselines
             .write()
             .expect("stats reset baselines poisoned");
-        let base = guard.get(name).copied().unwrap_or(0);
-        guard.insert(name.to_string(), value);
-        value.saturating_sub(base)
+        let base = guard.entry(name.to_string()).or_default();
+        // QueryStats snapshots are collected before their baselines are
+        // updated. A concurrent newer reset can therefore overtake this
+        // snapshot; never move a cumulative traffic baseline backwards.
+        let delta = value.saturating_sub(*base).max(0);
+        *base = (*base).max(value);
+        delta
     }
 }
 
@@ -163,40 +167,24 @@ impl StatsServiceImpl {
             Some(self.reset.reset(name, value))
         } else {
             let base = self.reset.read(name);
-            Some(value.saturating_sub(base))
+            Some(value.saturating_sub(base).max(0))
         }
     }
 
     fn online_stats(&self, name: &str) -> Option<i64> {
-        let entries = traffic::active_connections();
         let online = parse_online_name(name)?;
-        let mut ips = HashSet::new();
-        match online {
+        let ips = match online {
             OnlineKey::Inbound(tag) => {
-                for entry in entries {
-                    if entry.inbound_tag.as_deref() == Some(&tag)
-                        && let Some(ip) = entry.client_ip
-                    {
-                        if is_ignored_online_ip(ip) {
-                            continue;
-                        }
-                        ips.insert(ip.to_string());
-                    }
-                }
+                traffic::active_connection_ips_for_inbound(&tag)
             }
             OnlineKey::User(identity) => {
-                for entry in entries {
-                    if entry.identity.as_deref() == Some(&identity)
-                        && let Some(ip) = entry.client_ip
-                    {
-                        if is_ignored_online_ip(ip) {
-                            continue;
-                        }
-                        ips.insert(ip.to_string());
-                    }
-                }
+                traffic::active_connection_ips_for_user(&identity)
             }
-        }
+        };
+        let ips = ips
+            .into_iter()
+            .filter(|ip| !is_ignored_online_ip(*ip))
+            .collect::<HashSet<_>>();
         if ips.is_empty() {
             None
         } else {
@@ -285,7 +273,7 @@ impl StatsServiceImpl {
         if reset {
             self.reset.reset(&name, value)
         } else {
-            value.saturating_sub(self.reset.read(&name))
+            value.saturating_sub(self.reset.read(&name)).max(0)
         }
     }
 
@@ -379,7 +367,7 @@ impl proto::xray::app::stats::command::stats_service_server::StatsService
                 self.reset.reset(&name, value)
             } else {
                 let base = self.reset.read(&name);
-                value.saturating_sub(base)
+                value.saturating_sub(base).max(0)
             };
             stats.push(proto::xray::app::stats::command::Stat {
                 name,

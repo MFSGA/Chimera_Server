@@ -420,3 +420,59 @@
 - 回归验证：`python3 .github/scripts/auto_merge_after_ci.py --self-test`、`python3 -m py_compile .github/scripts/auto_merge_after_ci.py`、`git diff --check` 均通过；修复后远端 Actions 验证尚未执行。
 - 重复事件：无已知关联事件。
 - 是否提议升级为强制规则：否；现有 CI 自测足以覆盖这一具体 API 响应契约。
+
+### LESSON-20261218-001: 乱序统计快照回退了 reset 基线
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Stats
+- 严重度：Medium
+- 状态：Verified
+- 证据：统计服务先读取完整 traffic snapshot，再逐项更新 reset baseline；复现时累计值从 100 reset 到 150 后应用旧快照 100，后续读数又返回 50。新增回归覆盖 `100 -> 150 -> stale 100`，期望返回 `100, 50, 0` 且基线保持 150。
+- 影响范围：并发的 Xray Stats `QueryStats`、`GetStats` 和用户统计 reset/read 可返回负数或重新暴露已清零流量。
+- 根本原因：快照采集与 reset map 写入分开，旧快照可能晚于更新值提交；原实现无条件替换基线。
+- 修复措施：reset 基线只增不减，先用原基线计算并截断非负 delta，再发布 `max(old, snapshot)`。
+- 预防措施：累计计数器的 reset 必须考虑查询快照乱序；覆盖旧快照 reset 和普通 read 的非负行为。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored）；`cargo test --locked -p chimera_traffic`（16 passed, 1 ignored）。首次实现因先更新基线再计算 delta 而被单测发现，顺序修正后整套库测试通过。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；按计数器语义补单测即可防止回退。
+
+### LESSON-20261218-002: Freedom 路由对成功 DNS 结果再次查询
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Routing
+- 严重度：Medium
+- 状态：Verified
+- 证据：使用只允许第一次解析成功的 resolver 和 `IpIfNonMatch`，路由第一次获得 `203.0.113.9:443` 后，旧 Freedom 目标表达式仍执行第二次解析并返回测试错误；新增用例要求解析一次并复用该地址。
+- 影响范围：`IpIfNonMatch` / `IpOnDemand` 为路由解析域名后，Freedom 连接还会重复 DNS；第二次失败会丢掉首次有效结果并拒绝连接。
+- 根本原因：`Option::unwrap_or` 的参数会先求值，传入其中的 async DNS 查询即使已有地址也会执行。
+- 修复措施：改为显式分支，只有没有已解析地址时才运行记录 DNS 失败的 fallback 查询。
+- 预防措施：带副作用或异步操作的默认分支使用惰性控制流；用 first-success-then-fail resolver 验证调用次数和结果。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored），包含 `ip_if_non_match_reuses_dns_result_for_freedom_dial_target`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；目标 DNS 复用测试覆盖该路径。
+
+### LESSON-20261218-003: XHTTP 关闭后 TTL 等待任务继续存活
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Lifecycle
+- 严重度：Medium
+- 状态：Verified
+- 证据：XHTTP session 的 TTL task 只等待 TTL 或 server shutdown；连接 cleanup 已关闭 session，但 task 仍保留 session 引用到 30 秒 TTL。新增 30 秒 TTL 用例关闭已连接 session，并要求 tracked task 数立刻回到 0。
+- 影响范围：大量短生命周期 split XHTTP session 会让已完成的 cleanup task 暂时保留状态，并可能拖慢服务 drain。
+- 根本原因：TTL timer 没有观察 `XhttpSession.closed` cancellation token。
+- 修复措施：TTL waiter 同时监听 session close 并在取消时退出。
+- 预防措施：会话 cleanup timer 应同时绑定会话关闭、服务 shutdown 和超时；生命周期测试检查 task owner 登记数。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored），包含 `closed_xhttp_session_releases_ttl_cleanup_task_immediately`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；跟踪任务的关闭测试覆盖该生命周期。
+
+### LESSON-20261218-004: HY2 UDP 分片未完成时创建出站资源
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Hysteria2 UDP
+- 严重度：Medium
+- 状态：Verified
+- 证据：旧分派器在分片重组前解析目标、绑定 UDP socket、启动接收任务并登记连接；新的 pending-session 用例验证这些资源初始均不存在，Xray HY2 TCP/UDP 端到端用例（含 4 KiB UDP payload）通过。
+- 影响范围：不完整或重复分片可触发不必要的 DNS、socket、后台任务和 online-session 计数，增加资源压力。
+- 根本原因：把每个新 Hysteria session ID 直接建成 active outbound session，资源创建早于完整数据报和路由决策。
+- 修复措施：先创建只含有界分片缓存的 pending session；完整 payload 经过域名策略、DNS 和路由之后，再创建 UDP socket、响应 task 与连接 guard。session drop 仍 abort 响应 task。
+- 预防措施：新会话只持有分片状态；转发资源在完整、获准的请求上按需初始化，并保留取消 owner。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored）；`XRAY_BIN=/home/si/Desktop/mfsga/Chimera_Server/xray cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e --all-features -- --ignored --exact xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_defaults --nocapture`（1 passed，Xray 26.9.9 Custom）。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；pending/active 资源生命周期测试及 Xray 互通用例覆盖该路径。

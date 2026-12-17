@@ -70,6 +70,22 @@ use static_config::{StaticOutboundGrpcSettings, encode_static_grpc_config};
 pub(crate) use static_config::{compile_static_outbound, parse_xray_uuid};
 pub(crate) use vless_udp::{VlessUdpOutboundStream, VlessUdpSendOutcome};
 
+#[derive(Debug)]
+pub(crate) struct CompiledFreedomSettings {
+    pub(crate) proxy_protocol: u32,
+    pub(crate) final_rules: Arc<[freedom_rules::FreedomFinalRule]>,
+}
+
+pub(crate) fn compile_freedom_settings(
+    outbound: &OutboundSummary,
+) -> std::io::Result<Arc<CompiledFreedomSettings>> {
+    let (proxy_protocol, final_rules) = decode::decode_freedom_settings(outbound)?;
+    Ok(Arc::new(CompiledFreedomSettings {
+        proxy_protocol,
+        final_rules: Arc::from(final_rules),
+    }))
+}
+
 #[cfg(feature = "api")]
 pub(crate) fn validate_freedom_outbound_settings(
     outbound: &OutboundSummary,
@@ -78,14 +94,15 @@ pub(crate) fn validate_freedom_outbound_settings(
 }
 
 pub(crate) fn freedom_requires_target_ip_check(
+    runtime: &OutboundRoutingRuntime,
     outbound: Option<&OutboundSummary>,
     inbound_protocol: Option<&str>,
 ) -> std::io::Result<bool> {
     let final_rules = outbound
-        .map(decode::decode_freedom_settings)
+        .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|(_, rules)| rules)
-        .unwrap_or_default();
+        .map(|settings| Arc::clone(&settings.final_rules))
+        .unwrap_or_else(|| Arc::from([]));
     Ok(freedom_rules::requires_target_ip_check(
         &final_rules,
         inbound_protocol,
@@ -93,16 +110,17 @@ pub(crate) fn freedom_requires_target_ip_check(
 }
 
 pub(crate) fn freedom_allows_targets(
+    runtime: &OutboundRoutingRuntime,
     outbound: Option<&OutboundSummary>,
     inbound_protocol: Option<&str>,
     network: i32,
     targets: &[SocketAddr],
 ) -> std::io::Result<bool> {
     let final_rules = outbound
-        .map(decode::decode_freedom_settings)
+        .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|(_, rules)| rules)
-        .unwrap_or_default();
+        .map(|settings| Arc::clone(&settings.final_rules))
+        .unwrap_or_else(|| Arc::from([]));
     let allowed = targets.iter().all(|target| {
         freedom_rules::allows(
             &final_rules,
@@ -120,7 +138,7 @@ use crate::{
     async_stream::AsyncStream,
     resolver::{Resolver, resolve_single_address},
     routing_state::OutboundObservation,
-    runtime::{DataPlaneRuntime, OutboundSummary},
+    runtime::{DataPlaneRuntime, OutboundRoutingRuntime, OutboundSummary},
     transport::tcp::build_proxy_protocol_header,
     util::socket::new_tcp_socket,
 };

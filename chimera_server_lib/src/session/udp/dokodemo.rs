@@ -1806,6 +1806,7 @@ pub(crate) async fn select_udp_outbound(
     match outbound.protocol.trim().to_ascii_lowercase().as_str() {
         "freedom" => {
             let needs_ip_check = crate::outbound::freedom_requires_target_ip_check(
+                outbound_routing,
                 Some(&outbound),
                 Some("dokodemo-door"),
             )?;
@@ -1827,6 +1828,7 @@ pub(crate) async fn select_udp_outbound(
                 candidates.extend(resolved);
             }
             if !crate::outbound::freedom_allows_targets(
+                outbound_routing,
                 Some(&outbound),
                 Some("dokodemo-door"),
                 3,
