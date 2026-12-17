@@ -118,6 +118,7 @@ impl SessionStore {
         self.runtime.spawn_inbound_connection(async move {
             tokio::select! {
                 _ = sleep(ttl) => {}
+                _ = session.closed.cancelled() => return,
                 _ = shutdown.cancelled() => {
                     let mut current = sessions.write().unwrap();
                     if same_xhttp_session(current.get(&session_id), &session) {

@@ -873,6 +873,24 @@ impl ActiveConnections {
         let guard = self.inner.read().expect("active connections poisoned");
         guard.len()
     }
+
+    fn client_ips_for_user(&self, identity: &str) -> Vec<IpAddr> {
+        let guard = self.inner.read().expect("active connections poisoned");
+        guard
+            .values()
+            .filter(|entry| entry.identity.as_deref() == Some(identity))
+            .filter_map(|entry| entry.client_ip)
+            .collect()
+    }
+
+    fn client_ips_for_inbound(&self, inbound_tag: &str) -> Vec<IpAddr> {
+        let guard = self.inner.read().expect("active connections poisoned");
+        guard
+            .values()
+            .filter(|entry| entry.inbound_tag.as_deref() == Some(inbound_tag))
+            .filter_map(|entry| entry.client_ip)
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -909,9 +927,49 @@ pub fn active_connection_count() -> usize {
     ActiveConnections::global().count()
 }
 
+/// Return only the client IPs for connections belonging to one user.
+///
+/// Unlike `active_connections`, this does not clone identity, inbound-tag, or
+/// timestamp data for unrelated connections.
+pub fn active_connection_ips_for_user(identity: &str) -> Vec<IpAddr> {
+    ActiveConnections::global().client_ips_for_user(identity)
+}
+
+/// Return only the client IPs for connections accepted by one inbound.
+pub fn active_connection_ips_for_inbound(inbound_tag: &str) -> Vec<IpAddr> {
+    ActiveConnections::global().client_ips_for_inbound(inbound_tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_connection_ip_queries_copy_only_matching_addresses() {
+        let entries = ActiveConnections::default();
+        entries.insert(ActiveConnection {
+            inbound_tag: Some("in-a".into()),
+            identity: Some("alice".into()),
+            client_ip: Some("192.0.2.1".parse().unwrap()),
+            started_at: SystemTime::now(),
+        });
+        entries.insert(ActiveConnection {
+            inbound_tag: Some("in-b".into()),
+            identity: Some("bob".into()),
+            client_ip: Some("192.0.2.2".parse().unwrap()),
+            started_at: SystemTime::now(),
+        });
+
+        assert_eq!(
+            entries.client_ips_for_user("alice"),
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            entries.client_ips_for_inbound("in-b"),
+            vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+        assert!(entries.client_ips_for_user("unknown").is_empty());
+    }
 
     #[test]
     fn traffic_record_plan_derives_all_index_keys_before_mutation() {

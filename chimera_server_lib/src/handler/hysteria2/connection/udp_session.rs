@@ -131,6 +131,25 @@ pub(super) async fn drive_udp_datagrams(
             }
         };
 
+        if fragment_count <= 1 {
+            if !accept_unfragmented_udp_datagram(
+                fragment_count,
+                auth_ctx.xray_compat,
+            ) {
+                warn!(
+                    "Ignoring hysteria2 UDP packet {} with zero fragments",
+                    session_id
+                );
+                continue;
+            }
+        } else if fragment_id as usize >= fragment_count as usize {
+            warn!(
+                "Ignoring hysteria2 UDP packet {} with invalid fragment id {}",
+                session_id, fragment_id
+            );
+            continue;
+        }
+
         // Check the authenticated user's domain policy before the first DNS
         // lookup needed to create a UDP session. The later routing check is
         // still required because policy and destination can change while a
@@ -148,32 +167,7 @@ pub(super) async fn drive_udp_datagrams(
         let session = match sessions.entry(session_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let remote_addr = match resolve_single_address(
-                    &resolver,
-                    &remote_location,
-                )
-                .await
-                {
-                    Ok(addr) => addr,
-                    Err(err) => {
-                        runtime.record_user_domain_dns_failure();
-                        warn!(
-                            "Failed to resolve hysteria2 UDP destination {}: {}",
-                            remote_location, err
-                        );
-                        continue;
-                    }
-                };
-                let session = create_udp_session(
-                    session_id,
-                    remote_location.clone(),
-                    remote_addr,
-                    connection.clone(),
-                    base_context.clone(),
-                    auth_ctx.xray_compat,
-                )
-                .await?;
-                entry.insert(session)
+                entry.insert(UdpSession::new(base_context.clone()))
             }
         };
         if refresh_udp_activity_on_datagram(auth_ctx.xray_compat) {
@@ -183,29 +177,8 @@ pub(super) async fn drive_udp_datagrams(
             session.mark_active();
         }
         let (complete_payload, completed_location) = if fragment_count <= 1 {
-            // Xray's Defragger treats FragCount 0 and 1 as complete datagrams.
-            // Keep accepting the legacy zero value in Xray compatibility mode,
-            // while shoes/native mode retains shoes' stricter zero-fragment rejection.
-            if !accept_unfragmented_udp_datagram(
-                fragment_count,
-                auth_ctx.xray_compat,
-            ) {
-                warn!(
-                    "Ignoring hysteria2 UDP packet {} with zero fragments",
-                    session_id
-                );
-                continue;
-            }
             (payload_fragment, remote_location)
         } else {
-            if fragment_id as usize >= fragment_count as usize {
-                warn!(
-                    "Ignoring hysteria2 UDP packet {} with invalid fragment id {}",
-                    session_id, fragment_id
-                );
-                continue;
-            }
-
             prepare_fragment_cache(
                 &mut session.fragments,
                 packet_id,
@@ -289,7 +262,8 @@ pub(super) async fn drive_udp_datagrams(
         // Both shoes and Xray hand a destination to the forwarding path only
         // after defragmentation completes. Incomplete fragments must not resolve
         // or mutate the session destination on their own.
-        if completed_location != session.last_location {
+        if session.last_location.as_ref() != Some(&completed_location) {
+            let remove_pending_session = session.is_pending();
             if !allows_hysteria2_domain(
                 &outbound_routing,
                 &policy_identities,
@@ -312,20 +286,32 @@ pub(super) async fn drive_udp_datagrams(
                         "Failed to resolve updated hysteria2 UDP destination {}: {}",
                         completed_location, err
                     );
+                    if remove_pending_session {
+                        sessions.remove(&session_id);
+                    }
                     continue;
                 }
             };
-            session.last_location = completed_location;
-            session.last_socket_addr = updated_addr;
+            session.last_location = Some(completed_location);
+            session.last_socket_addr = Some(updated_addr);
         }
+
+        let last_location = session
+            .last_location
+            .as_ref()
+            .expect("completed UDP packet must have a destination")
+            .clone();
+        let last_socket_addr = session
+            .last_socket_addr
+            .expect("resolved UDP destination must have a socket address");
 
         let mut route_input = connection_routing_input(
             inbound_tag.as_str(),
             &identity,
             3,
             peer_addr,
-            session.last_socket_addr,
-            &session.last_location,
+            last_socket_addr,
+            &last_location,
         );
         route_input.protocol = "hysteria2".to_string();
         route_input.vless_route = auth_ctx.vless_route;
@@ -379,23 +365,33 @@ pub(super) async fn drive_udp_datagrams(
             }
         }
 
+        session.activate_udp_path(
+            session_id,
+            connection.clone(),
+            auth_ctx.xray_compat,
+        )?;
+
         session
             .response_contexts
+            .as_ref()
+            .expect("active UDP session must have response contexts")
             .write()
             .expect("hysteria2 UDP contexts lock poisoned")
             .insert(
-                session.last_socket_addr,
+                last_socket_addr,
                 UdpResponseContext {
                     traffic_context: traffic_context.clone(),
-                    client_location: session.last_location.clone(),
+                    client_location: last_location,
                 },
             );
 
         match session
             .socket
+            .as_ref()
+            .expect("active UDP session must have a socket")
             .send_to(
                 complete_payload.as_ref(),
-                hysteria2_udp_send_addr(session.last_socket_addr),
+                hysteria2_udp_send_addr(last_socket_addr),
             )
             .await
         {
@@ -478,18 +474,83 @@ pub(super) fn udp_session_is_idle(
 }
 
 pub(super) struct UdpSession {
-    socket: Arc<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
     fragments: LruCache<u16, FragmentedPacket>,
-    last_location: NetLocation,
-    last_socket_addr: SocketAddr,
+    last_location: Option<NetLocation>,
+    last_socket_addr: Option<SocketAddr>,
     last_active: Arc<RwLock<Instant>>,
     base_context: TrafficContext,
-    response_contexts: Arc<RwLock<HashMap<SocketAddr, UdpResponseContext>>>,
-    remote_task: tokio::task::JoinHandle<()>,
-    _connection_guard: ConnectionGuard,
+    response_contexts: Option<Arc<RwLock<HashMap<SocketAddr, UdpResponseContext>>>>,
+    remote_task: Option<tokio::task::JoinHandle<()>>,
+    _connection_guard: Option<ConnectionGuard>,
 }
 
 impl UdpSession {
+    fn new(base_context: TrafficContext) -> Self {
+        Self {
+            socket: None,
+            fragments: hysteria2_fragment_cache(),
+            last_location: None,
+            last_socket_addr: None,
+            last_active: Arc::new(RwLock::new(Instant::now())),
+            base_context,
+            response_contexts: None,
+            remote_task: None,
+            _connection_guard: None,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.last_location.is_none() && self.socket.is_none()
+    }
+
+    fn activate_udp_path(
+        &mut self,
+        session_id: u32,
+        connection: quinn::Connection,
+        xray_compat: bool,
+    ) -> std::io::Result<()> {
+        if self.socket.is_some() {
+            return Ok(());
+        }
+
+        // Create the socket, response task and online-connection guard only
+        // after a complete UDP payload is ready to be forwarded.
+        let socket = Arc::new(new_hysteria2_udp_socket()?);
+        let response_contexts = Arc::new(RwLock::new(HashMap::new()));
+        let connection_for_task = connection.clone();
+        let socket_for_task = socket.clone();
+        let contexts_for_task = response_contexts.clone();
+        let activity_for_task = self.last_active.clone();
+        let fallback_context = self.base_context.clone();
+        let connection_guard = register_connection(Some(&self.base_context));
+
+        let remote_task = tokio::spawn(async move {
+            if let Err(err) = run_udp_remote_to_local_loop(
+                session_id,
+                connection_for_task,
+                socket_for_task,
+                contexts_for_task,
+                activity_for_task,
+                fallback_context,
+                xray_compat,
+            )
+            .await
+            {
+                debug!(
+                    "hysteria2 UDP remote-to-local loop for session {} ended: {}",
+                    session_id, err
+                );
+            }
+        });
+
+        self.socket = Some(socket);
+        self.response_contexts = Some(response_contexts);
+        self.remote_task = Some(remote_task);
+        self._connection_guard = Some(connection_guard);
+        Ok(())
+    }
+
     fn mark_active(&self) {
         *self
             .last_active
@@ -507,7 +568,9 @@ impl UdpSession {
 
 impl Drop for UdpSession {
     fn drop(&mut self) {
-        self.remote_task.abort();
+        if let Some(remote_task) = &self.remote_task {
+            remote_task.abort();
+        }
     }
 }
 
@@ -624,59 +687,6 @@ pub(super) fn normalize_hysteria2_udp_peer_addr(addr: SocketAddr) -> SocketAddr 
             .unwrap_or(SocketAddr::V6(addr)),
         SocketAddr::V4(_) => addr,
     }
-}
-
-pub(super) async fn create_udp_session(
-    session_id: u32,
-    remote_location: NetLocation,
-    remote_addr: SocketAddr,
-    connection: quinn::Connection,
-    base_context: TrafficContext,
-    xray_compat: bool,
-) -> std::io::Result<UdpSession> {
-    // Match shoes: one Hysteria UDP session can change destination address
-    // families, so keep a dual-stack socket instead of binding to the family
-    // of the first destination.
-    let socket = Arc::new(new_hysteria2_udp_socket()?);
-    let socket_for_task = socket.clone();
-    let connection_for_task = connection.clone();
-    let response_contexts = Arc::new(RwLock::new(HashMap::new()));
-    let contexts_for_task = response_contexts.clone();
-    let last_active = Arc::new(RwLock::new(Instant::now()));
-    let activity_for_task = last_active.clone();
-    let fallback_context = base_context.clone();
-    let connection_guard = register_connection(Some(&base_context));
-
-    let remote_task = tokio::spawn(async move {
-        if let Err(err) = run_udp_remote_to_local_loop(
-            session_id,
-            connection_for_task,
-            socket_for_task,
-            contexts_for_task,
-            activity_for_task,
-            fallback_context,
-            xray_compat,
-        )
-        .await
-        {
-            debug!(
-                "hysteria2 UDP remote-to-local loop for session {} ended: {}",
-                session_id, err
-            );
-        }
-    });
-
-    Ok(UdpSession {
-        socket,
-        fragments: hysteria2_fragment_cache(),
-        last_location: remote_location,
-        last_socket_addr: remote_addr,
-        last_active,
-        base_context,
-        response_contexts,
-        remote_task,
-        _connection_guard: connection_guard,
-    })
 }
 
 pub(super) async fn run_udp_remote_to_local_loop(
@@ -885,7 +895,20 @@ pub(super) fn udp_datagram_address_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::response_max_datagram_size;
+    use crate::traffic::TrafficContext;
+
+    use super::{UdpSession, response_max_datagram_size};
+
+    #[test]
+    fn pending_udp_session_has_no_outbound_resources() {
+        let session = UdpSession::new(TrafficContext::new("hysteria2"));
+
+        assert!(session.fragments.is_empty());
+        assert!(session.socket.is_none());
+        assert!(session.response_contexts.is_none());
+        assert!(session.remote_task.is_none());
+        assert!(session._connection_guard.is_none());
+    }
 
     #[test]
     fn xray_response_datagrams_are_capped_to_xray_reader_limit() {

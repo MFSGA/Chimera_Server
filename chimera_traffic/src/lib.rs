@@ -363,6 +363,14 @@ mod traffic_noop {
         Vec::new()
     }
 
+    pub fn active_connection_ips_for_user(_: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    pub fn active_connection_ips_for_inbound(_: &str) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
     pub fn active_connection_count() -> usize {
         0
     }
@@ -371,7 +379,8 @@ mod traffic_noop {
 #[cfg(not(feature = "traffic"))]
 pub use traffic_noop::{
     ActiveConnectionSnapshot, ConnectionGuard, TrafficContext, TrafficSnapshot,
-    TransferTotals, active_connection_count, active_connections, inbound_traffic,
+    TransferTotals, active_connection_count, active_connection_ips_for_inbound,
+    active_connection_ips_for_user, active_connections, inbound_traffic,
     outbound_traffic, record_transfer, record_transfer_ref, register_connection,
     register_identity, snapshot, user_traffic, user_traffic_for,
 };

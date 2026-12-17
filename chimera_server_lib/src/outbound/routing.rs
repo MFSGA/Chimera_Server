@@ -21,7 +21,7 @@ pub(crate) enum DirectOutboundAction {
     Freedom {
         tag: Option<String>,
         proxy_protocol: u32,
-        final_rules: Vec<super::freedom_rules::FreedomFinalRule>,
+        final_rules: Arc<[super::freedom_rules::FreedomFinalRule]>,
     },
     Blackhole {
         tag: String,
@@ -294,7 +294,8 @@ pub(crate) async fn select_direct_outbound_for_location(
             .map_err(invalid_routing_error)?
     };
 
-    let action = classify_selected_outbound(selected, context.network_name)?;
+    let action =
+        classify_selected_outbound(selected, context.network_name, runtime)?;
     match action {
         DirectOutboundAction::Blackhole { .. }
         | DirectOutboundAction::Socks { .. }
@@ -357,17 +358,21 @@ pub(crate) async fn select_direct_outbound_for_location(
                             "freedom finalRules DNS lookup returned no addresses",
                         )
                     })?,
-                None if routing_location == *remote_location => resolved_for_routing
-                    .as_ref()
-                    .and_then(|addresses| addresses.first().copied())
-                    .unwrap_or(
+                None if routing_location == *remote_location => {
+                    if let Some(address) = resolved_for_routing
+                        .as_ref()
+                        .and_then(|addresses| addresses.first().copied())
+                    {
+                        address
+                    } else {
                         resolve_single_address_recorded(
                             resolver,
                             remote_location,
                             runtime,
                         )
-                        .await?,
-                    ),
+                        .await?
+                    }
+                }
                 None => {
                     resolve_single_address_recorded(
                         resolver,
@@ -539,7 +544,7 @@ pub(crate) fn select_direct_outbound_with_policy_identities(
     let outbound = runtime
         .select_outbound_checked(input)
         .map_err(invalid_routing_error)?;
-    classify_selected_outbound(outbound, network_name)
+    classify_selected_outbound(outbound, network_name, runtime)
 }
 
 #[cfg(any(test, feature = "hysteria", feature = "tuic"))]
@@ -569,22 +574,22 @@ fn decode_target_ip(bytes: &[u8]) -> Option<IpAddr> {
 fn classify_selected_outbound(
     outbound: Option<OutboundSummary>,
     network_name: &str,
+    runtime: &OutboundRoutingRuntime,
 ) -> std::io::Result<DirectOutboundAction> {
     let Some(outbound) = outbound else {
         return Ok(DirectOutboundAction::Freedom {
             tag: None,
             proxy_protocol: 0,
-            final_rules: Vec::new(),
+            final_rules: Arc::from([]),
         });
     };
     match outbound.protocol.trim().to_ascii_lowercase().as_str() {
         "freedom" => {
-            let (proxy_protocol, final_rules) =
-                super::decode::decode_freedom_settings(&outbound)?;
+            let compiled = runtime.freedom_settings(&outbound)?;
             Ok(DirectOutboundAction::Freedom {
                 tag: Some(outbound.tag),
-                proxy_protocol,
-                final_rules,
+                proxy_protocol: compiled.proxy_protocol,
+                final_rules: compiled.final_rules.clone(),
             })
         }
         "blackhole" => Ok(DirectOutboundAction::Blackhole { tag: outbound.tag }),

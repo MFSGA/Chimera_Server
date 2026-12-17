@@ -23,6 +23,10 @@ pub(super) struct RoutingPublication {
     pub(super) routing: Arc<RoutingState>,
     pub(super) outbounds: Arc<Vec<OutboundSummary>>,
     pub(super) balancer_targets: crate::routing_state::BalancerTargetMap,
+    compiled_freedom: HashMap<
+        OutboundSummary,
+        Result<Arc<crate::outbound::CompiledFreedomSettings>, String>,
+    >,
 }
 
 impl RoutingPublication {
@@ -31,10 +35,24 @@ impl RoutingPublication {
         outbounds: Arc<Vec<OutboundSummary>>,
     ) -> Self {
         let balancer_targets = routing.compile_balancer_targets(&outbounds);
+        let compiled_freedom = outbounds
+            .iter()
+            .filter(|outbound| {
+                outbound.protocol.trim().eq_ignore_ascii_case("freedom")
+            })
+            .map(|outbound| {
+                (
+                    outbound.clone(),
+                    crate::outbound::compile_freedom_settings(outbound)
+                        .map_err(|error| error.to_string()),
+                )
+            })
+            .collect();
         Self {
             routing,
             outbounds,
             balancer_targets,
+            compiled_freedom,
         }
     }
 }
@@ -148,6 +166,20 @@ impl OutboundRoutingRuntime {
         input: &RoutingInput,
     ) -> Result<Option<OutboundSummary>, String> {
         self.select_outbound_checked_internal(input, false)
+    }
+
+    pub(crate) fn freedom_settings(
+        &self,
+        outbound: &OutboundSummary,
+    ) -> std::io::Result<Arc<crate::outbound::CompiledFreedomSettings>> {
+        match self.routing_publication().compiled_freedom.get(outbound) {
+            Some(Ok(settings)) => Ok(Arc::clone(settings)),
+            Some(Err(error)) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                error.clone(),
+            )),
+            None => crate::outbound::compile_freedom_settings(outbound),
+        }
     }
 
     pub(crate) fn routing_domain_strategy(
