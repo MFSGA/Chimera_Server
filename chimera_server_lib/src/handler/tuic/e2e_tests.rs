@@ -19,49 +19,6 @@ const TEST_PASSWORD: &str = "tuic-test-password";
 const TEST_INBOUND: &str = "tuic-e2e-in";
 const TEST_OUTBOUND: &str = "tuic-e2e-out";
 
-#[derive(Debug)]
-struct AcceptTestServerCert;
-
-impl rustls::client::danger::ServerCertVerifier for AcceptTestServerCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::ED25519,
-        ]
-    }
-}
-
 #[tokio::test]
 async fn udp_stream_and_datagram_roundtrips_record_stats() {
     let payloads = [b"TUIC datagram".as_slice(), b"TUIC stream".as_slice()];
@@ -154,11 +111,12 @@ async fn start_test_connection() -> (
     ));
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(generated_cert.cert.der().clone()).unwrap();
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptTestServerCert))
+        .with_root_certificates(roots)
         .with_no_client_auth();
     client_crypto.alpn_protocols = vec![b"h3".to_vec()];
     let client_config = quinn::ClientConfig::new(Arc::new(

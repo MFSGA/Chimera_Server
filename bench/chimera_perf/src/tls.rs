@@ -31,6 +31,10 @@ pub type BoxedBenchIo = Box<dyn BenchIo>;
 
 pub fn install_provider() {
     PROVIDER.call_once(|| {
+        #[expect(
+            deprecated,
+            reason = "retain the Ring provider for comparable benchmark results"
+        )]
         let _ = CryptoProvider::install_default(
             rustls::crypto::ring::default_provider(),
         );
@@ -50,10 +54,15 @@ pub fn server_config(cert_path: &Path, key_path: &Path) -> Result<ServerConfig> 
         .context("parse TLS private key")?
         .context("TLS private key is missing")?;
 
-    ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)
-        .context("build TLS server config")
+    ServerConfig::builder_with_provider(
+        CryptoProvider::get_default()
+            .cloned()
+            .context("TLS provider missing")?,
+    )
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certificates, key)
+    .context("build TLS server config")
 }
 
 pub async fn accept(
@@ -69,11 +78,15 @@ pub async fn accept(
 
 pub async fn connect(stream: TcpStream, server_name: &str) -> Result<BoxedBenchIo> {
     install_provider();
-    let config =
-        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(
+        CryptoProvider::get_default()
+            .cloned()
+            .context("TLS provider missing")?,
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])?
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+    .with_no_client_auth();
     let server_name = ServerName::try_from(server_name.to_owned())
         .context("invalid TLS server name")?;
     let stream = TlsConnector::from(Arc::new(config))

@@ -928,9 +928,11 @@ async fn tls_xhttp_honors_xray_tls_version_settings() {
             generated.cert.der().to_vec(),
         ))
         .expect("trust test certificate");
-    let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-    ])
+    let client_config = rustls::ClientConfig::builder_with_provider(
+        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("test TLS versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));

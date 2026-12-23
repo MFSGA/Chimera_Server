@@ -534,16 +534,20 @@ fn tls_server_config(cert_path: &Path, key_path: &Path) -> RustlsServerConfig {
     let key = private_key(&mut BufReader::new(key_file))
         .expect("parse TLS private key")
         .expect("TLS private key present");
-    RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("build TLS server config")
+    RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, key)
+    .expect("build TLS server config")
 }
 
 fn install_rustls_provider() {
     RUSTLS_PROVIDER.call_once(|| {
         let _ = CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         );
     });
 }
