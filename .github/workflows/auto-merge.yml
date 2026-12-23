@@ -2,34 +2,28 @@ name: Auto-merge Dependabot updates
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Dependabot PR state]
     types: [completed]
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, closed]
-  pull_request_review:
-    types: [dismissed, edited, submitted]
 
 permissions:
   contents: read
 
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  group: auto-merge-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   merge-dependabot-pr:
     if: >-
-      (github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.head_repository.full_name == github.repository) ||
-      (github.event_name == 'pull_request_target' &&
-      github.event.action != 'closed' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository) ||
-      (github.event_name == 'pull_request_review' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository)
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      ((github.event.workflow_run.name == 'CI' &&
+        github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+        github.event.workflow_run.event == 'pull_request') ||
+       (github.event.workflow_run.name == 'Dependabot PR state' &&
+        github.event.workflow_run.path == '.github/workflows/dependabot-state.yml' &&
+        (github.event.workflow_run.event == 'pull_request' ||
+         github.event.workflow_run.event == 'pull_request_review')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -53,23 +47,6 @@ jobs:
 
   refresh-open-dependabot-prs:
     needs: [merge-dependabot-pr]
-    if: >-
-      always() &&
-      (
-        (github.event_name == 'pull_request_target' &&
-        github.event.action == 'closed' &&
-        github.event.pull_request.merged == true &&
-        github.event.pull_request.user.login == 'dependabot[bot]' &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.base.ref == 'master') ||
-        (github.event_name == 'workflow_run' &&
-        needs.merge-dependabot-pr.result == 'success' &&
-        github.event.workflow_run.name == 'CI' &&
-        github.event.workflow_run.path == '.github/workflows/ci.yml' &&
-        github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository)
-      )
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
