@@ -1515,7 +1515,7 @@ fn build_tls_client_config(
             "no CA certificates were available for outbound TLS",
         ));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| std::io::Error::other(error.to_string()))?

@@ -326,7 +326,8 @@ fn signed_user_domain_policy(default_action: &str) -> String {
     });
     let canonical = canonical_json(&value);
     let digest = Sha256::digest(canonical.as_bytes());
-    value["checksum"] = serde_json::Value::String(format!("sha256:{digest:x}"));
+    value["checksum"] =
+        serde_json::Value::String(format!("sha256:{}", hex::encode(digest)));
     value.to_string()
 }
 

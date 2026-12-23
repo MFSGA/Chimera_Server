@@ -5874,7 +5874,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
 }
 
 fn tls_client_hello_payload(server_name: &str) -> Vec<u8> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default TLS protocol versions")

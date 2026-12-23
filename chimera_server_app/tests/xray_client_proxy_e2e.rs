@@ -5914,7 +5914,7 @@ fn to_lower_hex(bytes: &[u8]) -> String {
 fn install_rustls_provider() {
     RUSTLS_PROVIDER.call_once(|| {
         let _ = CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         );
     });
 }
@@ -6644,18 +6644,26 @@ fn tls_server_config(workspace: &Path) -> RustlsServerConfig {
     let key = private_key(&mut BufReader::new(key_file))
         .expect("parse tls private key")
         .expect("tls private key present");
-    RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("build tls server config")
+    RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, key)
+    .expect("build tls server config")
 }
 
 fn tls_test_client_config() -> RustlsClientConfig {
     install_rustls_provider();
-    RustlsClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptTestServerCert))
-        .with_no_client_auth()
+    RustlsClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptTestServerCert))
+    .with_no_client_auth()
 }
 
 async fn assert_socks5_echo_async(
