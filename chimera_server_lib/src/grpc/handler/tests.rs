@@ -2466,11 +2466,15 @@ async fn handler_add_inbound_starts_xhttp_h3_listener() {
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     let service = HandlerServiceImpl::new(runtime.clone());
     let tag = unique_tag("xhttp-h3-runtime");
+    // QUIC needs a UDP port. A free TCP port can be reserved for UDP on Windows.
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind ephemeral UDP port");
+    let port = socket.local_addr().expect("read UDP address").port();
     let request = proto::xray::app::proxyman::command::AddInboundRequest {
         inbound: Some(proto::xray::core::InboundHandlerConfig {
             tag: tag.clone(),
             receiver_settings: Some(build_receiver_settings(
-                free_localhost_port(),
+                port,
                 Some(StreamConfigPayload {
                     protocol_name: "xhttp".to_string(),
                     transport_settings: vec![TransportConfigPayload {
@@ -2535,6 +2539,7 @@ async fn handler_add_inbound_starts_xhttp_h3_listener() {
         }),
     };
 
+    drop(socket);
     service
         .add_inbound(Request::new(request))
         .await
