@@ -88,7 +88,7 @@ prost-types = "0.14"
 tokio-stream = { version = "0.1", features = ["net"] }
 protoc-bin-vendored = "3"
 
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
 
@@ -100,8 +100,8 @@ quinn = { version = "0.11", default-features = false, features = [
     "rustls",
 ] }
 
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http = { version = "1.4" }
 httpdate = "1"
 time = { version = "0.3", features = ["parsing"] }
@@ -166,7 +166,7 @@ libc = "0.2"
 dashmap = "6"
 lru = "0.19"
 log = "0.4"
-rcgen = { version = "0.14", features = ["x509-parser"] }
+rcgen = { version = "0.14.12", features = ["x509-parser"] }
 subtle = "2"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 md-5 = "0.11"
@@ -176,7 +176,8 @@ aes = "0.8"
 chacha20poly1305 = "0.10"
 shake = "0.1"
 sha1 = "0.11"
-sha2 = "0.10"
+hex = "0.4"
+sha2 = "0.11.3"
 boringtun = { version = "0.7.1", default-features = false }
 tun = { version = "0.8.11", features = ["async", "tokio"] }
 rtnetlink = { version = "0.24.0", default-features = false, features = ["tokio_socket"] }

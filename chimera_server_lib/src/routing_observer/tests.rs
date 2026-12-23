@@ -1229,7 +1229,7 @@ async fn observatory_probe_uses_configured_trojan_tls_outbound() {
             generated.signing_key.serialize_der(),
         ),
     );
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("select TLS protocol versions")

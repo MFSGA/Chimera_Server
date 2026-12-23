@@ -99,6 +99,7 @@ chimera_tun_linux = { workspace = true, optional = true }
 watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", package = "watfaq-netstack", optional = true }
 
 [dev-dependencies]
+hex = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 etherparse = "0.21.0"
 json5 = { workspace = true }
