@@ -371,6 +371,13 @@ mod traffic_noop {
         Vec::new()
     }
 
+    pub fn visit_online_connections(
+        _: Option<&str>,
+        _: Option<&str>,
+        _: impl FnMut(Option<&str>, IpAddr, SystemTime),
+    ) {
+    }
+
     pub fn active_connection_count() -> usize {
         0
     }
@@ -383,6 +390,7 @@ pub use traffic_noop::{
     active_connection_ips_for_user, active_connections, inbound_traffic,
     outbound_traffic, record_transfer, record_transfer_ref, register_connection,
     register_identity, snapshot, user_traffic, user_traffic_for,
+    visit_online_connections,
 };
 
 #[cfg(test)]

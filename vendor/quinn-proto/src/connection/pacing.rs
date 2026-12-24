@@ -6,13 +6,16 @@ use tracing::warn;
 
 /// A simple token-bucket pacer
 ///
-/// The pacer's capacity is derived on a fraction of the congestion window
+/// BBR uses send-time credit and the current bandwidth model. Fixed-rate
+/// controllers account for credit separately. By default, the capacity
+/// is derived from a fraction of the congestion window
 /// which can be sent in regular intervals
 /// Once the bucket is empty, further transmission is blocked.
 /// The bucket refills at a rate slightly faster
 /// than one congestion window per RTT, as recommended in
 /// <https://tools.ietf.org/html/draft-ietf-quic-recovery-34#section-7.7>
 pub(super) struct Pacer {
+    pace_from_last_send: bool,
     capacity: u64,
     last_window: u64,
     last_mtu: u16,
@@ -23,7 +26,7 @@ pub(super) struct Pacer {
     fractional_tokens: u32,
     prev: Instant,
     /// Budget and timestamp after the most recently transmitted packet.
-    /// The fixed-rate minimum-capacity path uses this stable origin like Xray,
+    /// BBR and the minimum fixed-rate bucket use this stable origin like Xray,
     /// whose pacing deadline is measured from the last send rather than from
     /// the most recent ACK-driven budget update.
     last_sent: Option<Instant>,
@@ -36,6 +39,7 @@ impl Pacer {
         let capacity = optimal_capacity(smoothed_rtt, window, mtu);
         Self {
             capacity,
+            pace_from_last_send: false,
             last_window: window,
             last_mtu: mtu,
             last_rate_override: None,
@@ -45,6 +49,63 @@ impl Pacer {
             last_sent: None,
             tokens_at_last_sent: 0,
         }
+    }
+
+    pub(super) fn with_controller(
+        mut self,
+        controller: &dyn crate::congestion::Controller,
+    ) -> Self {
+        self.pace_from_last_send = controller.pace_from_last_send();
+        self
+    }
+
+    pub(super) fn uses_last_send(&self) -> bool {
+        self.pace_from_last_send
+    }
+
+    // As in Xray v26.12.22 common.Pacer.Budget, checking is read-only. Only
+    // transmitting a packet commits credit. Model updates between sends
+    // apply the current rate to the entire interval since the last send.
+    fn send_budget(&self, rate: u64, mtu: u16, now: Instant) -> u64 {
+        // Four milliseconds of credit, with room for timer jitter at low
+        // rates and a datagram ceiling at high rates.
+        let capacity = (rate / 250).clamp(
+            MIN_BURST_SIZE * u64::from(mtu),
+            MAX_BBR_BURST * u64::from(mtu),
+        );
+        let Some(sent) = self.last_sent else {
+            return capacity;
+        };
+        let elapsed = now.saturating_duration_since(sent);
+        if elapsed.is_zero() {
+            return self.tokens_at_last_sent.min(capacity);
+        }
+        let credit = u128::from(rate).saturating_mul(elapsed.as_nanos()) / 1_000_000_000;
+        (u128::from(self.tokens_at_last_sent) + credit).min(u128::from(capacity)) as u64
+    }
+
+    fn send_deadline(
+        &self,
+        rate: u64,
+        mtu: u16,
+        bytes: u64,
+        now: Instant,
+    ) -> Option<Instant> {
+        // A GSO check includes the pending uncommitted datagram. Using
+        // just one MTU here can overdraw the bucket or schedule a past timer.
+        let required = bytes.max(u64::from(mtu));
+        if self.send_budget(rate, mtu, now) >= required {
+            return None;
+        }
+        let missing = required.saturating_sub(self.tokens_at_last_sent);
+        let ns = (u128::from(missing) * 1_000_000_000)
+            .div_ceil(u128::from(rate))
+            .min(u128::from(u64::MAX)) as u64;
+        // ACKs can wake the sender earlier if the datagram already fits.
+        // Otherwise the timer is anchored at the last actual send.
+        self.last_sent?.checked_add(Duration::from_nanos(
+            ns.max(FIXED_RATE_MIN_PACING_DELAY_NANOS),
+        ))
     }
 
     /// Record that a packet has been transmitted.
@@ -63,12 +124,23 @@ impl Pacer {
 
         let Some(rate) = pacing_rate_override else {
             self.tokens = self.tokens.saturating_sub(packet_length.into());
-            if self.last_rate_override.is_some() {
+            // A BBR path starts on the window pacer. Preserve its unspent
+            // bytes and send time so switching to the model cannot grant a
+            // second bucket at the same instant.
+            if self.pace_from_last_send || self.last_rate_override.is_some() {
                 self.last_sent = Some(effective_now);
                 self.tokens_at_last_sent = self.tokens;
             }
             return;
         };
+
+        if self.pace_from_last_send {
+            self.tokens_at_last_sent = self
+                .send_budget(rate, mtu, effective_now)
+                .saturating_sub(u64::from(packet_length));
+            self.last_sent = Some(effective_now);
+            return;
+        }
 
         let policy_changed = self.last_rate_override != Some(rate) || self.last_mtu != mtu;
         if policy_changed {
@@ -161,6 +233,10 @@ impl Pacer {
         );
 
         let pacing_rate_override = pacing_rate_override.filter(|rate| *rate > 0);
+        if let Some(rate) = pacing_rate_override.filter(|_| self.pace_from_last_send) {
+            return self.send_deadline(rate, mtu, bytes_to_send, now);
+        }
+
         if pacing_rate_override != self.last_rate_override {
             // Settle elapsed time using the *previous* pacing policy before
             // switching rates. Otherwise ACK-driven rate changes rewrite the
@@ -403,6 +479,11 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
     // use the channel's buffer capacity. Large bursts might block the connection on sending.
     capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
 }
+
+/// Bound the BBR budget after idle or a late wake. Keeping only the
+/// 4 ms time bound allowed hundreds of datagrams of credit on fast paths.
+/// This caps banked credit, not the number sent over any fixed interval.
+const MAX_BBR_BURST: u64 = 64;
 
 /// The burst interval
 ///
