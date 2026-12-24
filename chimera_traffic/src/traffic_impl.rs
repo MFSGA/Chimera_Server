@@ -2,9 +2,10 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fmt,
+    hash::{BuildHasher, RandomState},
     net::IpAddr,
     sync::{
-        OnceLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::SystemTime,
@@ -834,10 +835,73 @@ impl From<ActiveConnection> for ActiveConnectionSnapshot {
     }
 }
 
+// Keep a single point-in-time view across all users and inbounds. Readers pin
+// pages under the same lock as insert/remove, then scan them without the lock.
+// A writer overlapping a slow reader copies at most two bounded pages, even
+// when all connections belong to one user.
+const CONNECTION_PAGE_SIZE: usize = 64;
+const USER_BUCKETS: usize = 256;
+type ConnectionPage = Arc<Vec<(usize, ActiveConnection)>>;
+
+#[derive(Default)]
+struct ConnectionBucket {
+    pages: Vec<ConnectionPage>,
+}
+
+impl ConnectionBucket {
+    fn push(&mut self, id: usize, entry: ActiveConnection) -> usize {
+        if self
+            .pages
+            .last()
+            .is_none_or(|page| page.len() == CONNECTION_PAGE_SIZE)
+        {
+            self.pages.push(Arc::default());
+        }
+        let page_index = self.pages.len() - 1;
+        let page = Arc::make_mut(&mut self.pages[page_index]);
+        let slot = page_index * CONNECTION_PAGE_SIZE + page.len();
+        page.push((id, entry));
+        slot
+    }
+
+    // Dense slots keep snapshot cost proportional to live connections, not
+    // the historical high-water mark. Return the ID that moved, if any.
+    fn swap_remove(&mut self, slot: usize) -> Option<usize> {
+        let last = self.pages.len() - 1;
+        let page = Arc::make_mut(&mut self.pages[last]);
+        let tail = page.pop().expect("indexed bucket has a nonempty tail");
+        let last_slot = last * CONNECTION_PAGE_SIZE + page.len();
+        if page.is_empty() {
+            self.pages.pop();
+        }
+        if slot == last_slot {
+            return None;
+        }
+        let moved = tail.0;
+        let page = Arc::make_mut(&mut self.pages[slot / CONNECTION_PAGE_SIZE]);
+        page[slot % CONNECTION_PAGE_SIZE] = tail;
+        Some(moved)
+    }
+}
+
+struct ConnectionTable {
+    positions: slab::Slab<(usize, usize)>,
+    buckets: [ConnectionBucket; USER_BUCKETS + 1],
+}
+
+impl Default for ConnectionTable {
+    fn default() -> Self {
+        Self {
+            positions: slab::Slab::new(),
+            buckets: std::array::from_fn(|_| ConnectionBucket::default()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ActiveConnections {
-    next_id: AtomicU64,
-    inner: RwLock<HashMap<u64, ActiveConnection>>,
+    hash: RandomState,
+    inner: RwLock<ConnectionTable>,
 }
 
 impl ActiveConnections {
@@ -846,56 +910,118 @@ impl ActiveConnections {
         INSTANCE.get_or_init(ActiveConnections::default)
     }
 
-    fn insert(&self, entry: ActiveConnection) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.inner.write().expect("active connections poisoned");
-        guard.insert(id, entry);
+    fn user_bucket(&self, identity: &str) -> usize {
+        self.hash.hash_one(identity) as usize % USER_BUCKETS
+    }
+
+    fn insert(&self, entry: ActiveConnection) -> usize {
+        let bucket = entry
+            .identity
+            .as_deref()
+            .map_or(USER_BUCKETS, |user| self.user_bucket(user));
+        let mut table = self.inner.write().expect("active connections poisoned");
+        // One non-cloneable guard owns each live slot. Reuse is safe after
+        // removal; a pinned page never dereferences its old IDs.
+        let table = &mut *table;
+        let position = table.positions.vacant_entry();
+        let id = position.key();
+        let slot = table.buckets[bucket].push(id, entry);
+        position.insert((bucket, slot));
         id
     }
 
-    fn remove(&self, id: u64) {
-        let mut guard = self.inner.write().expect("active connections poisoned");
-        guard.remove(&id);
+    fn remove(&self, id: usize) {
+        let mut table = self.inner.write().expect("active connections poisoned");
+        let (bucket, slot) = table.positions.remove(id);
+        if let Some(moved) = table.buckets[bucket].swap_remove(slot) {
+            table.positions[moved].1 = slot;
+        }
+    }
+
+    fn pages(&self, identity: Option<&str>) -> Vec<ConnectionPage> {
+        let bucket = identity.map(|user| self.user_bucket(user));
+        let table = self.inner.read().expect("active connections poisoned");
+        if let Some(index) = bucket {
+            return table.buckets[index].pages.clone();
+        }
+        let mut pages = Vec::with_capacity(
+            table.positions.len() / CONNECTION_PAGE_SIZE + USER_BUCKETS + 1,
+        );
+        for bucket in &table.buckets {
+            pages.extend_from_slice(&bucket.pages);
+        }
+        pages
     }
 
     fn snapshot(&self) -> Vec<ActiveConnectionSnapshot> {
-        let entries = {
-            let guard = self.inner.read().expect("active connections poisoned");
-            guard.values().cloned().collect::<Vec<_>>()
-        };
+        let pages = self.pages(None);
+        let mut entries =
+            Vec::with_capacity(pages.iter().map(|page| page.len()).sum());
+        for page in pages {
+            entries
+                .extend(page.iter().map(|(_, entry)| {
+                    ActiveConnectionSnapshot::from(entry.clone())
+                }));
+        }
         entries
-            .into_iter()
-            .map(ActiveConnectionSnapshot::from)
-            .collect()
     }
 
     fn count(&self) -> usize {
-        let guard = self.inner.read().expect("active connections poisoned");
-        guard.len()
+        self.inner
+            .read()
+            .expect("active connections poisoned")
+            .positions
+            .len()
+    }
+
+    fn visit_online(
+        &self,
+        identity: Option<&str>,
+        inbound_tag: Option<&str>,
+        mut visit: impl FnMut(Option<&str>, IpAddr, SystemTime),
+    ) {
+        for page in self.pages(identity) {
+            for (_, entry) in page.iter() {
+                let Some(ip) = entry.client_ip else { continue };
+                // A bucket only narrows the search. Always check exact names.
+                if identity.is_some() && entry.identity.as_deref() != identity
+                    || inbound_tag.is_some()
+                        && entry.inbound_tag.as_deref() != inbound_tag
+                {
+                    continue;
+                }
+                visit(entry.identity.as_deref(), ip, entry.started_at);
+            }
+        }
     }
 
     fn client_ips_for_user(&self, identity: &str) -> Vec<IpAddr> {
-        let guard = self.inner.read().expect("active connections poisoned");
-        guard
-            .values()
-            .filter(|entry| entry.identity.as_deref() == Some(identity))
-            .filter_map(|entry| entry.client_ip)
-            .collect()
+        let mut ips = Vec::new();
+        self.visit_online(Some(identity), None, |_, ip, _| ips.push(ip));
+        ips
     }
 
     fn client_ips_for_inbound(&self, inbound_tag: &str) -> Vec<IpAddr> {
-        let guard = self.inner.read().expect("active connections poisoned");
-        guard
-            .values()
-            .filter(|entry| entry.inbound_tag.as_deref() == Some(inbound_tag))
-            .filter_map(|entry| entry.client_ip)
-            .collect()
+        let mut ips = Vec::new();
+        self.visit_online(None, Some(inbound_tag), |_, ip, _| ips.push(ip));
+        ips
     }
+}
+
+/// Visit the visible identity, client IP and start time of each matching
+/// connection with an IP. Omitted filters match all. The view is captured
+/// atomically and the callback never runs under the connection table lock.
+pub fn visit_online_connections(
+    identity: Option<&str>,
+    inbound_tag: Option<&str>,
+    visit: impl FnMut(Option<&str>, IpAddr, SystemTime),
+) {
+    ActiveConnections::global().visit_online(identity, inbound_tag, visit);
 }
 
 #[derive(Debug)]
 pub struct ConnectionGuard {
-    id: Option<u64>,
+    id: Option<usize>,
 }
 
 impl Drop for ConnectionGuard {

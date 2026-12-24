@@ -749,6 +749,7 @@ name = "chimera_traffic"
 version = "26.12.4"
 dependencies = [
  "chimera_stream",
+ "slab",
  "tokio",
  "tracing",
 ]
