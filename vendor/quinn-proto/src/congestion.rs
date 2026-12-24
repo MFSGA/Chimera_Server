@@ -127,9 +127,19 @@ pub trait Controller: Send + Sync {
 
     /// Optional sender pacing rate in bytes per second, independent of the
     /// congestion window. Defaults to the existing cwnd/RTT-based pacer for
-    /// congestion controllers that do not require a fixed target rate.
+    /// congestion controllers that do not supply an explicit byte rate.
     fn pacing_rate_override(&self) -> Option<u64> {
         None
+    }
+
+    /// Pace a variable rate from the last packet send, rather than accumulating
+    /// fixed-rate credit on ACKs. This is a per-path policy, chosen at creation.
+    /// When a controller starts in window-based mode, its available credit
+    /// carries into the first interval at an explicit rate. That transition
+    /// is one-way. Once a positive override is supplied, it must remain
+    /// positive for the rest of the controller's lifetime.
+    fn pace_from_last_send(&self) -> bool {
+        false
     }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled

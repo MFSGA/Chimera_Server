@@ -76,7 +76,8 @@ impl PathData {
                 congestion.initial_window(),
                 config.get_initial_mtu(),
                 now,
-            ),
+            )
+            .with_controller(&*congestion),
             congestion,
             challenge: None,
             challenge_pending: false,
@@ -119,7 +120,8 @@ impl PathData {
         Self {
             remote,
             rtt: prev.rtt,
-            pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
+            pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now)
+                .with_controller(&*congestion),
             sending_ecn: true,
             congestion,
             challenge: None,
@@ -146,6 +148,16 @@ impl PathData {
             .congestion_controller_factory
             .clone()
             .build(now, config.get_initial_mtu());
+        // A replacement BBR controller has no last-send history on the new path.
+        if self.pacing.uses_last_send() || self.congestion.pace_from_last_send() {
+            self.pacing = Pacer::new(
+                config.initial_rtt,
+                self.congestion.initial_window(),
+                config.get_initial_mtu(),
+                now,
+            )
+            .with_controller(&*self.congestion);
+        }
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
     }
 
@@ -325,6 +337,19 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
+    }
+
+    /// A measured sample for BBR's minimum, excluding the initial estimate.
+    pub(crate) fn min_rtt_sample(&self) -> Option<Duration> {
+        self.smoothed?;
+        // A same-tick ACK can pin the path minimum to zero. BBR can still
+        // track a positive minimum from subsequent measurements.
+        let sample = if self.min.is_zero() {
+            self.latest
+        } else {
+            self.min
+        };
+        (!sample.is_zero()).then_some(sample)
     }
 
     // PTO computed as described in RFC9002#6.2.1
