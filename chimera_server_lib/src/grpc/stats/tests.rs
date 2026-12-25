@@ -316,7 +316,10 @@ fn stats_single_counter_query_probe() {
         "user>>>{}>>>traffic>>>uplink",
         users.last().expect("at least one probe user")
     );
-    assert_eq!(service.current_stats()[&counter_name], INBOUND_COUNT as i64);
+    assert_eq!(
+        service.current_stats().collect::<HashMap<_, _>>()[&counter_name],
+        INBOUND_COUNT as i64
+    );
     assert_eq!(
         service.get_stat_value(&counter_name, false),
         Some(INBOUND_COUNT as i64)
@@ -324,7 +327,7 @@ fn stats_single_counter_query_probe() {
 
     let started = Instant::now();
     for _ in 0..ITERATIONS {
-        let current_stats = service.current_stats();
+        let current_stats = service.current_stats().collect::<HashMap<_, _>>();
         let value = current_stats
             .get(&counter_name)
             .copied()
@@ -991,7 +994,7 @@ async fn get_users_stats_without_traffic_probe() {
     for _ in 0..ITERATIONS {
         // This recreates the unconditional full-snapshot work performed by
         // the previous GetUsersStats implementation when traffic was omitted.
-        black_box(service.current_stats());
+        black_box(service.current_stats().collect::<HashMap<_, _>>());
         let response = service
             .get_users_stats(request())
             .await
@@ -1026,7 +1029,7 @@ async fn get_users_stats_without_traffic_probe() {
 
     let started = Instant::now();
     for _ in 0..ITERATIONS {
-        black_box(service.current_stats());
+        black_box(service.current_stats().collect::<HashMap<_, _>>());
     }
     let full_snapshot_elapsed = started.elapsed();
 

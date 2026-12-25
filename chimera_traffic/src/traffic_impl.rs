@@ -1,3 +1,4 @@
+use super::CounterSnapshot;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -532,6 +533,37 @@ fn merge_stats_into_snapshot(snapshot: &mut TrafficSnapshot, stats: &StatsInner)
         .extend(stats.known_identities.iter().cloned());
 }
 
+// Reuse two contiguous buffers across shards. Copying just the name bytes and
+// counters avoids allocating a String and hashing it for every row under the
+// read lock. End offsets preserve arbitrary names, including empty ones.
+#[derive(Default)]
+struct CounterRows {
+    names: String,
+    rows: Vec<(usize, TrafficBytes)>,
+}
+
+impl CounterRows {
+    fn push(&mut self, name: &str, bytes: TrafficBytes) {
+        self.names.push_str(name);
+        self.rows.push((self.names.len(), bytes));
+    }
+
+    fn merge_into(&mut self, totals: &mut HashMap<String, TrafficBytes>) {
+        let mut start = 0;
+        for (end, bytes) in self.rows.drain(..) {
+            let name = &self.names[start..end];
+            if let Some(entry) = totals.get_mut(name) {
+                entry.0 = entry.0.saturating_add(bytes.0);
+                entry.1 = entry.1.saturating_add(bytes.1);
+            } else {
+                totals.insert(name.to_owned(), bytes);
+            }
+            start = end;
+        }
+        self.names.clear();
+    }
+}
+
 struct TrafficRecorder {
     shards: [RwLock<StatsInner>; TRAFFIC_SHARD_COUNT],
     fast_shards: [FastTrafficShard; TRAFFIC_SHARD_COUNT],
@@ -612,6 +644,43 @@ impl TrafficRecorder {
             merge_stats_into_snapshot(&mut snapshot, &guard);
         }
         merge_fast_traffic_into_snapshot(&mut snapshot, &self.fast_shards);
+        snapshot
+    }
+
+    fn counter_snapshot(&self) -> CounterSnapshot {
+        let mut snapshot = CounterSnapshot::default();
+        let mut users = CounterRows::default();
+        let mut inbounds = CounterRows::default();
+        let mut outbounds = CounterRows::default();
+        for shard in &self.shards {
+            {
+                let guard = shard.read().expect("traffic stats shard poisoned");
+                for identity in &guard.known_identities {
+                    users.push(identity, (0, 0));
+                }
+                for (tag, inbound) in &guard.per_inbound {
+                    let totals = &inbound.totals;
+                    if totals.connections != 0 {
+                        inbounds
+                            .push(tag, (totals.upload_bytes, totals.download_bytes));
+                    }
+                    // User and inbound accounting can be enabled independently.
+                    for (identity, totals) in &inbound.per_user {
+                        users.push(
+                            identity,
+                            (totals.upload_bytes, totals.download_bytes),
+                        );
+                    }
+                }
+                for (tag, totals) in &guard.per_outbound {
+                    outbounds
+                        .push(tag, (totals.upload_bytes, totals.download_bytes));
+                }
+            }
+            users.merge_into(&mut snapshot.users);
+            inbounds.merge_into(&mut snapshot.inbounds);
+            outbounds.merge_into(&mut snapshot.outbounds);
+        }
         snapshot
     }
 
@@ -753,6 +822,12 @@ pub fn register_identity(identity: impl Into<String>) {
 
 pub fn snapshot() -> TrafficSnapshot {
     TrafficRecorder::global().snapshot()
+}
+
+/// Capture only stats API counters, merging each shard after releasing its lock.
+/// As with `snapshot`, each shard is sampled once, not at a single global instant.
+pub fn counter_snapshot() -> CounterSnapshot {
+    TrafficRecorder::global().counter_snapshot()
 }
 
 /// Read one user's aggregate inbound traffic without materializing a full

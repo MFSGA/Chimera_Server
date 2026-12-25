@@ -6,6 +6,7 @@ mod traffic_impl;
 pub use traffic_impl::*;
 
 use std::{
+    collections::HashMap,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -13,6 +14,21 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use chimera_stream::{AsyncPing, AsyncStream, RawTcpRelayState};
+
+/// Cumulative (upload, download) byte counters exposed by the stats API.
+/// User totals span all inbounds and include registered, idle identities.
+#[derive(Default)]
+pub struct CounterSnapshot {
+    pub users: HashMap<String, (u64, u64)>,
+    pub inbounds: HashMap<String, (u64, u64)>,
+    pub outbounds: HashMap<String, (u64, u64)>,
+}
+
+/// Counter queries are empty when traffic recording is disabled.
+#[cfg(not(feature = "traffic"))]
+pub fn counter_snapshot() -> CounterSnapshot {
+    CounterSnapshot::default()
+}
 
 #[derive(Clone, Copy)]
 pub enum TrafficDirection {

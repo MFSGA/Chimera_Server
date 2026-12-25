@@ -94,60 +94,22 @@ impl StatsServiceImpl {
             ..Self::new()
         }
     }
-    fn current_stats(&self) -> HashMap<String, i64> {
-        let snapshot = traffic::snapshot();
-        let mut stats = HashMap::new();
-
-        for identity in snapshot.known_identities {
-            stats
-                .entry(format!("user>>>{identity}>>>traffic>>>uplink"))
-                .or_insert(0);
-            stats
-                .entry(format!("user>>>{identity}>>>traffic>>>downlink"))
-                .or_insert(0);
-        }
-
-        for (tag, totals) in snapshot.per_inbound {
-            stats.insert(
-                format!("inbound>>>{}>>>traffic>>>uplink", tag),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("inbound>>>{}>>>traffic>>>downlink", tag),
-                totals.download_bytes as i64,
-            );
-        }
-        for (tag, totals) in snapshot.per_outbound {
-            stats.insert(
-                format!("outbound>>>{}>>>traffic>>>uplink", tag),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("outbound>>>{}>>>traffic>>>downlink", tag),
-                totals.download_bytes as i64,
-            );
-        }
-        let mut user_totals: HashMap<String, traffic::TransferTotals> =
-            HashMap::new();
-        for ((_, identity), totals) in snapshot.per_inbound_user {
-            let entry = user_totals.entry(identity).or_default();
-            entry.upload_bytes =
-                entry.upload_bytes.saturating_add(totals.upload_bytes);
-            entry.download_bytes =
-                entry.download_bytes.saturating_add(totals.download_bytes);
-        }
-        for (identity, totals) in user_totals {
-            stats.insert(
-                format!("user>>>{}>>>traffic>>>uplink", identity),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("user>>>{}>>>traffic>>>downlink", identity),
-                totals.download_bytes as i64,
-            );
-        }
-
-        stats
+    fn current_stats(&self) -> impl Iterator<Item = (String, i64)> {
+        let snapshot = traffic::counter_snapshot();
+        [
+            ("user", snapshot.users),
+            ("inbound", snapshot.inbounds),
+            ("outbound", snapshot.outbounds),
+        ]
+        .into_iter()
+        .flat_map(|(scope, counters)| {
+            counters.into_iter().flat_map(move |(key, (up, down))| {
+                [
+                    (format!("{scope}>>>{key}>>>traffic>>>uplink"), up as i64),
+                    (format!("{scope}>>>{key}>>>traffic>>>downlink"), down as i64),
+                ]
+            })
+        })
     }
 
     fn get_stat_value(&self, name: &str, reset: bool) -> Option<i64> {
