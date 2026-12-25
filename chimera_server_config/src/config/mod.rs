@@ -373,33 +373,6 @@ fn parse_xray_range_string(value: &str) -> Option<(i32, i32)> {
     Some((left, right))
 }
 
-#[cfg(test)]
-mod xhttp_range_tests {
-    use super::XhttpRange;
-
-    #[test]
-    fn xhttp_range_accepts_xray_integer_and_string_forms() {
-        let integer: XhttpRange =
-            serde_json::from_str("128").expect("plain integer range");
-        assert_eq!((integer.from, integer.to), (128, 128));
-
-        let range: XhttpRange =
-            serde_json::from_str("\"256-128\"").expect("string range");
-        assert_eq!((range.from, range.to), (128, 256));
-
-        let negative: XhttpRange =
-            serde_json::from_str("\"-1919--810\"").expect("negative string range");
-        assert_eq!((negative.from, negative.to), (-1919, -810));
-    }
-
-    #[test]
-    fn xhttp_range_keeps_legacy_object_form() {
-        let range: XhttpRange =
-            serde_json::from_str(r#"{"from": 20, "to": 80}"#).expect("object range");
-        assert_eq!((range.from, range.to), (20, 80));
-    }
-}
-
 #[cfg(feature = "ws")]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WsSettings {
@@ -642,4 +615,31 @@ pub struct RealitySettings {
     pub show: Option<bool>,
     #[serde(default)]
     pub xver: Option<i64>,
+}
+
+#[cfg(test)]
+mod xhttp_range_tests {
+    use super::XhttpRange;
+
+    #[test]
+    fn xhttp_range_accepts_xray_integer_and_string_forms() {
+        let integer: XhttpRange =
+            serde_json::from_str("128").expect("plain integer range");
+        assert_eq!((integer.from, integer.to), (128, 128));
+
+        let range: XhttpRange =
+            serde_json::from_str("\"256-128\"").expect("string range");
+        assert_eq!((range.from, range.to), (128, 256));
+
+        let negative: XhttpRange =
+            serde_json::from_str("\"-1919--810\"").expect("negative string range");
+        assert_eq!((negative.from, negative.to), (-1919, -810));
+    }
+
+    #[test]
+    fn xhttp_range_keeps_legacy_object_form() {
+        let range: XhttpRange =
+            serde_json::from_str(r#"{"from": 20, "to": 80}"#).expect("object range");
+        assert_eq!((range.from, range.to), (20, 80));
+    }
 }

@@ -1671,7 +1671,11 @@ fn routing_subscribe_routing_stats_executes() {
 
         let next = tokio::time::timeout(IO_TIMEOUT, stream.message())
             .await
-            .map_err(|_| Status::deadline_exceeded("timed out waiting for routing stream event"))?? // Result<Option<_>, Status>
+            .map_err(|_| {
+                Status::deadline_exceeded(
+                    "timed out waiting for routing stream event",
+                )
+            })??
             .ok_or_else(|| Status::unavailable("routing stream closed"))?;
 
         Ok::<RoutingContext, Status>(next)
