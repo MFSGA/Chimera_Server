@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261225-001 | 2026-12-25 | CI / Rust | 本地旧工具链漏检了格式和 Clippy 问题 | Rust 1.101.0 本地检查通过 | [CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) |
 | LESSON-20261211-003 | 2026-12-11 | Test / Performance | 探针将已测得的 API 超时当成测试执行失败，跳过完整汇总 | 十格数据已恢复并验证；临时 runner 需修正完成状态语义 | Q4/Q8 的 10 格、精确吞吐字节和全部 API 结果已持久化；Q8 有 1 次 timeout；runner 在结束后因零错误断言退出 1，独立分析器据保留数据生成并验证汇总 |
 | LESSON-20261211-002 | 2026-12-11 | Test / Performance | 1,000 流吞吐汇总把可变批次数和上中位数当作可比速率 | 固定工作量复测完成；初始筛查已排除 | 初筛 cell 的方向批次数为 1 或 2；双批 cell 的 `upload_median_mbps` 选中 6.496 Gbit/s，而总字节数/完整方向时长为 4.395 Gbit/s；固定两批/方向、共同窗口除总字节的五对复测见性能报告 |
 | LESSON-20261211-001 | 2026-12-11 | Test / Performance | Q4 五轮配对 runner 只运行了一格/变体 | 已修复并复验；少采样结果已排除 | 旧 summary 实有 2 格而非 10 格；新的配对摘要验证器拒绝该结果，三批修正后的 10 格结果通过 |
@@ -476,3 +477,17 @@
 - 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored）；`XRAY_BIN="$PWD/xray" cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e --all-features -- --ignored --exact xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_defaults --nocapture`（1 passed，Xray 26.9.9 Custom）。
 - 重复事件：无已知关联事件。
 - 是否提议升级为强制规则：否；pending/active 资源生命周期测试及 Xray 互通用例覆盖该路径。
+
+### LESSON-20261225-001: 本地旧工具链漏检了格式和 Clippy 问题
+- 发现日期（UTC）：2026-12-25
+- 分类：CI / Rust
+- 严重度：Medium
+- 状态：已在 Linux 使用 Rust 1.101.0 复现并验证修复。
+- 证据：[CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) 在 Format 步骤失败。相同代码在本地 1.98.0 格式检查通过，1.101.0 报告 gRPC 测试的闭包换行差异。修正格式后，本地严格 Clippy 检查又报告测试模块位置和 8 处 UDP 定时器分配问题。
+- 影响范围：Required checks 失败。远端该次运行未执行到 Clippy。
+- 根本原因：CI 使用 stable，本地默认版本较旧，两者对行尾注释的格式处理及启用的 lint 有差异。
+- 修复措施：移除过时的类型注释并格式化闭包，移至文件末尾的 XHTTP 测试保持原样，UDP 定时器使用局部固定，保留原超时和重置逻辑。
+- 预防措施：排查 Lint 失败时核对 runner 的工具链版本，并在修复首个失败步骤后继续检查后续步骤。
+- 回归验证：`cargo +1.101.0 fmt --all -- --check` 和 `cargo +1.101.0 clippy --workspace --all-targets --all-features --locked -- -D warnings`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否。

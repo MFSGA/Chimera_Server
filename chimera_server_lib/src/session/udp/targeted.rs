@@ -327,7 +327,7 @@ async fn start_trojan_targeted_udp_session(
 
     session_tasks.spawn(async move {
         let mut response_buffer = vec![0u8; VMESS_UDP_MESSAGE_BUFFER_SIZE];
-        let mut idle = Box::pin(sleep(UDP_SESSION_IDLE_TIMEOUT));
+        let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
             tokio::select! {
                 _ = idle.as_mut() => break,
@@ -412,7 +412,7 @@ async fn start_targeted_udp_session(
 
     session_tasks.spawn(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
-        let mut idle = Box::pin(sleep(UDP_SESSION_IDLE_TIMEOUT));
+        let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
             tokio::select! {
                 _ = idle.as_mut() => break,

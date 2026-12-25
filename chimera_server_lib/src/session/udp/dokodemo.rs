@@ -1104,7 +1104,7 @@ async fn run_vless_udp_session(
     };
     let mut response = vec![0u8; UDP_BUFFER_SIZE];
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         tokio::select! {
@@ -1275,7 +1275,7 @@ async fn run_reverse_udp_session(
         target_location: target.clone(),
     };
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
     let send_failure = loop {
         tokio::select! {
             _ = idle.as_mut() => break None,
@@ -1465,7 +1465,7 @@ async fn run_trojan_dokodemo_udp_session(
     let outbound_tag = key.outbound_tag.clone();
     let mut response_buf = vec![0u8; UDP_BUFFER_SIZE];
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         tokio::select! {
@@ -1643,7 +1643,7 @@ async fn run_freedom_udp_session(
     let route_identity = UdpOutboundIdentity::Freedom(outbound_tag.clone());
     let outbound_label = outbound_tag.as_deref().unwrap_or("implicit-freedom");
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         let mut response_buf = vec![0u8; UDP_BUFFER_SIZE];
