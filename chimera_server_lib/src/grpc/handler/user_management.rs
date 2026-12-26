@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "vless")]
+use crate::config::server_config::vless_inbound;
 #[cfg(feature = "wireguard")]
 use crate::{
     config::server_config::{
@@ -224,6 +226,7 @@ impl HandlerServiceImpl {
         &self,
         users: &mut Vec<VlessUser>,
         operation: AlterInboundOperation,
+        supports_vision: bool,
     ) -> Result<bool, Status> {
         match operation {
             AlterInboundOperation::Noop => return Ok(true),
@@ -231,7 +234,18 @@ impl HandlerServiceImpl {
                 let user = operation.user.as_ref().ok_or_else(|| {
                     Status::invalid_argument("AddUserOperation.user is required")
                 })?;
+                // The store owns this detached candidate. Reject it before
+                // registering statistics or publishing a new compiled snapshot.
                 self.add_vless_user(users, user)?;
+                if !supports_vision
+                    && users
+                        .last()
+                        .is_some_and(|user| user.flow == "xtls-rprx-vision")
+                {
+                    return Err(Status::invalid_argument(
+                        vless_inbound::VISION_TRANSPORT_ERROR,
+                    ));
+                }
                 let stats = self.runtime.policy_user_stats(user.level);
                 if stats.uplink || stats.downlink {
                     register_identity(user.email.clone());
@@ -602,13 +616,16 @@ impl HandlerServiceImpl {
 
     pub(super) fn apply_add_user_operation(
         &self,
-        protocol: &mut ServerProxyConfig,
+        inbound: &mut ServerConfig,
         operation: proto::xray::app::proxyman::command::AddUserOperation,
     ) -> Result<(), Status> {
         let user = operation.user.ok_or_else(|| {
             Status::invalid_argument("AddUserOperation.user is required")
         })?;
-        if self.apply_add_user_to_protocol(protocol, &user)? {
+        if self.apply_add_user_to_protocol(&mut inbound.protocol, &user)? {
+            #[cfg(feature = "vless")]
+            vless_inbound::validate_transport(inbound)
+                .map_err(Status::invalid_argument)?;
             let stats = self.runtime.policy_user_stats(user.level);
             if stats.uplink || stats.downlink {
                 register_identity(user.email.clone());
@@ -765,7 +782,7 @@ impl HandlerServiceImpl {
         match operation {
             AlterInboundOperation::Noop => Ok(()),
             AlterInboundOperation::AddUser(op) => {
-                self.apply_add_user_operation(&mut inbound.protocol, op)
+                self.apply_add_user_operation(inbound, op)
             }
             AlterInboundOperation::RemoveUser(op) => {
                 self.apply_remove_user_operation(&mut inbound.protocol, op)

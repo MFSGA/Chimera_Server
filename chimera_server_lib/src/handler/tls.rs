@@ -663,7 +663,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("dynamic VLESS user update must not rebuild TLS handler")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: vision_user_id.into(),
                         user_label: "vision-user".into(),

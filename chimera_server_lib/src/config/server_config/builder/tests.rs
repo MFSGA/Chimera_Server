@@ -1818,8 +1818,67 @@ fn vless_invalid_user_list_fails_instead_of_falling_back() {
 
 #[cfg(feature = "vless")]
 #[test]
+fn vless_unsupported_security_settings_are_rejected_with_safe_context() {
+    for (mut settings, path) in [
+        (
+            serde_json::json!({"testseed":[1,2,3,4]}),
+            "settings.testseed",
+        ),
+        (
+            serde_json::json!({"users":[{"id":"a", "testseed":[1,2,3,4]}]}),
+            "users[0].testseed",
+        ),
+        (serde_json::json!({"xorMode": 1}), "settings.decryption"),
+        (
+            serde_json::json!({"seconds_from": 1}),
+            "settings.decryption",
+        ),
+        (serde_json::json!({"secondsTo": 1}), "settings.decryption"),
+        (
+            serde_json::json!({"padding": "SECRET"}),
+            "settings.decryption",
+        ),
+        (
+            serde_json::json!({"users":[{"id":"a", "Encryption":"SECRET"}]}),
+            "users[0].encryption",
+        ),
+        (
+            serde_json::json!({"users":[{"id":"a", "xorMode":1}]}),
+            "users[0].encryption",
+        ),
+        (
+            serde_json::json!({"users":[{"id":"a", "seconds":1}]}),
+            "users[0].encryption",
+        ),
+        (
+            serde_json::json!({"clients":[{"id":"a", "padding":"SECRET"}]}),
+            "clients[0].encryption",
+        ),
+        (
+            serde_json::json!({"clients":[{"id":"a", "flow":"SECRET"}]}),
+            "clients[0].flow",
+        ),
+        (
+            serde_json::json!({"clients":[{"id":"a", "reverse":{"Tag":"r", "Sniffing":{}}}]}),
+            "clients[0].reverse",
+        ),
+    ] {
+        settings["decryption"] = serde_json::json!("none");
+        let message = ServerConfig::try_from(vless_settings_inbound(settings))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(path), "{message}");
+        assert!(message.contains("vless-config-test"));
+        assert!(!message.contains("SECRET"));
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
 fn vless_invalid_decryption_errors_never_include_the_value() {
     for value in [
+        serde_json::json!("NONE"),
+        serde_json::json!(" none "),
         serde_json::json!("Private-Value"),
         serde_json::json!(987654321),
         serde_json::json!(["Private-Value"]),
@@ -2172,7 +2231,7 @@ fn vless_builder_rejects_unknown_settings_flow() {
         .expect_err("unsupported vless settings flow should fail validation");
     assert!(
         err.to_string()
-            .contains("vless settings.flow doesn't support xtls-rprx-vision-udp443")
+            .contains("vless settings.flow must be empty or xtls-rprx-vision")
     );
 }
 
@@ -2199,10 +2258,9 @@ fn vless_builder_rejects_unknown_client_flow() {
 
     let err = ServerConfig::try_from(inbound)
         .expect_err("unsupported vless flow should fail validation");
-    assert!(
-        err.to_string()
-            .contains("vless clients.flow doesn't support xtls-rprx-vision-udp443")
-    );
+    assert!(err.to_string().contains(
+        "vless settings.clients[0].flow must be empty or xtls-rprx-vision"
+    ));
 }
 
 #[cfg(feature = "vless")]

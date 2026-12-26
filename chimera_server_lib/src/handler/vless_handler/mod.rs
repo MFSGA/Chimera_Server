@@ -995,7 +995,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: added_user_id.into(),
                         user_label: "added-user".into(),
@@ -1042,7 +1042,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.retain(|user| user.user_id != original_user_id);
                     Ok(true)
                 },
@@ -1106,7 +1106,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: user_id.into(),
                         user_label: "dynamic-reverse-user".into(),
@@ -1158,7 +1158,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.retain(|user| user.user_id != user_id);
                     Ok(true)
                 },

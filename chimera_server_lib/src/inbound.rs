@@ -546,22 +546,29 @@ impl InboundManager {
     where
         E: Send,
         F: FnOnce(&ServerConfig) -> Result<ServerConfig, E> + Send,
-        U: FnOnce(&mut Vec<VlessUser>) -> Result<bool, E> + Send,
+        U: FnOnce(&mut Vec<VlessUser>, bool) -> Result<bool, E> + Send,
     {
         let _operation_guard = self.operation_lock(tag).lock().await;
-        let vless_store = {
+        let (vless_store, supports_vision) = {
             let state = self.state.read().expect("inbound manager lock poisoned");
             let Some(entry) =
                 state.configs.iter().find(|entry| entry.config.tag == tag)
             else {
                 return Err(AlterInboundError::NotFound);
             };
-            entry.vless_users.clone()
+            // Take the capability and store from the same generation under the
+            // operation guard. A separate lookup can race with replacement.
+            (
+                entry.vless_users.clone(),
+                crate::config::server_config::vless_inbound::supports_vision(
+                    &entry.config,
+                ),
+            )
         };
 
         if let Some(store) = vless_store {
             let update_in_place = store
-                .update(update_vless_users)
+                .update(|users| update_vless_users(users, supports_vision))
                 .map_err(AlterInboundError::Update)?;
             if update_in_place {
                 return Ok(());

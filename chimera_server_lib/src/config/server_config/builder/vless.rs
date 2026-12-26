@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::server_config::vless_inbound;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6,36 +7,23 @@ struct VlessInboundSettings {
     #[serde(default)]
     decryption: Option<serde_json::Value>,
     #[serde(default)]
+    xor_mode: u32,
+    #[serde(default, alias = "seconds_from")]
+    seconds_from: i64,
+    #[serde(default, alias = "seconds_to")]
+    seconds_to: i64,
+    #[serde(default)]
+    padding: String,
+    #[serde(default)]
     flow: Option<String>,
+    #[serde(default)]
+    testseed: Vec<u32>,
     #[serde(default)]
     clients: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     users: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     fallbacks: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct VlessInboundClient {
-    id: String,
-    #[serde(default)]
-    encryption: Option<String>,
-    #[serde(default)]
-    email: String,
-    #[serde(default)]
-    flow: String,
-    #[serde(default)]
-    level: u32,
-    #[serde(default)]
-    reverse: Option<VlessInboundReverse>,
-}
-
-#[derive(Debug, Deserialize)]
-struct VlessInboundReverse {
-    #[serde(default)]
-    tag: String,
-    #[serde(default)]
-    sniffing: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,51 +150,8 @@ fn parse_vless_fallback_dest(
     }
 }
 
-fn validate_vless_flow(flow: &str, field: &str) -> Result<(), Error> {
-    match flow {
-        "" | "xtls-rprx-vision" => Ok(()),
-        unsupported => Err(Error::InvalidConfig(format!(
-            "vless {field}.flow doesn't support {unsupported}"
-        ))),
-    }
-}
-
 fn has_vless_vision_flow(users: &[crate::config::server_config::VlessUser]) -> bool {
     users.iter().any(|user| user.flow == "xtls-rprx-vision")
-}
-
-fn compile_vless_inbound_reverse(
-    reverse: Option<VlessInboundReverse>,
-    field: &str,
-) -> Result<Option<crate::config::server_config::VlessReverseConfig>, Error> {
-    let Some(reverse) = reverse else {
-        return Ok(None);
-    };
-
-    #[cfg(not(feature = "vless-reverse"))]
-    {
-        let _ = (&reverse.tag, &reverse.sniffing);
-        Err(Error::InvalidConfig(format!(
-            "vless {field}[].reverse requires the vless-reverse feature"
-        )))
-    }
-
-    #[cfg(feature = "vless-reverse")]
-    {
-        if reverse.tag.is_empty() {
-            return Err(Error::InvalidConfig(format!(
-                "vless {field}[].reverse.tag cannot be empty"
-            )));
-        }
-        if reverse.sniffing.is_some() {
-            return Err(Error::InvalidConfig(format!(
-                "vless inbound {field}[].reverse cannot have sniffing"
-            )));
-        }
-        Ok(Some(crate::config::server_config::VlessReverseConfig {
-            tag: reverse.tag,
-        }))
-    }
 }
 
 struct VlessCorePlan {
@@ -221,7 +166,18 @@ fn plan_vless_core(
     let mut raw = settings.unwrap_or_default().0;
     crate::config::normalize_xray_fields(
         &mut raw,
-        &["clients", "users", "decryption", "flow", "fallbacks"],
+        &[
+            "clients",
+            "users",
+            "decryption",
+            "xorMode",
+            "secondsFrom",
+            "secondsTo",
+            "padding",
+            "flow",
+            "testseed",
+            "fallbacks",
+        ],
     )
     .map_err(|field| {
         Error::InvalidConfig(format!(
@@ -239,32 +195,29 @@ fn plan_vless_core(
             "inbound {tag} vless settings must be an object"
         )));
     };
-    // A decryption value may contain key material. Never interpolate it or
-    // forward a deserializer error containing the supplied value.
-    let decryption = vless_settings
-        .decryption
-        .as_ref()
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            Error::InvalidConfig(format!(
-                "inbound {tag} vless settings.decryption must be explicitly set to none"
-            ))
-        })?;
-    if !decryption.eq_ignore_ascii_case("none") {
-        return Err(Error::InvalidConfig(format!(
-            "inbound {tag} vless settings.decryption must be none"
-        )));
-    }
+    vless_inbound::validate_decryption(
+        vless_settings
+            .decryption
+            .as_ref()
+            .and_then(serde_json::Value::as_str),
+        vless_settings.xor_mode,
+        vless_settings.seconds_from,
+        vless_settings.seconds_to,
+        &vless_settings.padding,
+    )
+    .map_err(|reason| {
+        Error::InvalidConfig(format!("inbound {tag} vless settings.{reason}"))
+    })?;
 
-    let settings_flow = vless_settings
-        .flow
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    validate_vless_flow(&settings_flow, "settings")?;
+    vless_inbound::validate_testseed(&vless_settings.testseed).map_err(
+        |reason| {
+            Error::InvalidConfig(format!("inbound {tag} vless settings.{reason}"))
+        },
+    )?;
+    let settings_flow = vless_settings.flow.as_deref().unwrap_or_default();
+    vless_inbound::validate_flow(settings_flow).map_err(|reason| {
+        Error::InvalidConfig(format!("inbound {tag} vless settings.{reason}"))
+    })?;
     // Like Xray, decode only the selected list. An explicit clients: []
     // clears users, while clients: null leaves users in effect.
     let (field, entries) = match vless_settings.clients {
@@ -285,43 +238,31 @@ fn plan_vless_core(
             }
             crate::config::normalize_xray_fields(
                 &mut entry,
-                &["id", "email", "level", "flow", "encryption", "reverse"],
+                &[
+                    "id",
+                    "email",
+                    "level",
+                    "flow",
+                    "testseed",
+                    "encryption",
+                    "xorMode",
+                    "seconds",
+                    "padding",
+                    "reverse",
+                ],
             )
             .map_err(|key| error(&format!(".{key} is duplicated")))?;
-            let client: VlessInboundClient =
+            if let Some(reverse) = entry.get_mut("reverse") {
+                crate::config::normalize_xray_fields(reverse, &["tag", "sniffing"])
+                    .map_err(|key| {
+                        error(&format!(".reverse.{key} is duplicated"))
+                    })?;
+            }
+            let client: vless_inbound::Account =
                 serde_json::from_value(entry).map_err(|_| error(" is invalid"))?;
-            if client
-                .encryption
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-            {
-                return Err(error(".encryption is not permitted for inbound users"));
-            }
-            crate::outbound::parse_xray_uuid(&client.id)
-                .map_err(|_| error(".id is invalid"))?;
-            let flow = if client.flow.trim().is_empty() {
-                settings_flow.clone()
-            } else {
-                client.flow
-            };
-            validate_vless_flow(&flow, field)?;
-            let reverse = compile_vless_inbound_reverse(client.reverse, field)?;
-            if reverse.is_some() && !flow.is_empty() {
-                return Err(Error::InvalidConfig(
-                    "vless reverse users currently require an empty flow".into(),
-                ));
-            }
-            Ok(crate::config::server_config::VlessUser {
-                user_id: client.id.clone(),
-                user_label: if client.email.is_empty() {
-                    client.id
-                } else {
-                    client.email
-                },
-                user_level: client.level,
-                flow,
-                reverse,
-            })
+            client
+                .compile(settings_flow)
+                .map_err(|reason| error(&format!(".{reason}")))
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let uses_vision = has_vless_vision_flow(&users);

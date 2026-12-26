@@ -2,6 +2,8 @@ mod builder;
 mod plan;
 pub mod quic;
 mod types;
+#[cfg(feature = "vless")]
+pub(crate) mod vless_inbound;
 
 #[cfg(feature = "api")]
 pub(crate) use builder::collect_xhttp_settings_from_json;

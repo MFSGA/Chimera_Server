@@ -1,0 +1,219 @@
+//! Shared validation before file or HandlerService inputs become runtime users.
+//! All errors here are literals. A decryption string or account ID can be secret.
+use serde::Deserialize;
+
+use super::{ServerConfig, ServerProxyConfig, VlessReverseConfig, VlessUser};
+use crate::config::Transport;
+
+pub(crate) fn validate_decryption(
+    decryption: Option<&str>,
+    xor_mode: u32,
+    seconds_from: i64,
+    seconds_to: i64,
+    padding: &str,
+) -> Result<(), &'static str> {
+    match decryption {
+        None | Some("") => return Err("decryption must be explicitly set to none"),
+        Some("none") => {}
+        Some(_) => return Err("decryption must be none"),
+    }
+    if xor_mode != 0 {
+        return Err("decryption parameter xorMode is unsupported");
+    }
+    if seconds_from != 0 {
+        return Err("decryption parameter secondsFrom is unsupported");
+    }
+    if seconds_to != 0 {
+        return Err("decryption parameter secondsTo is unsupported");
+    }
+    if !padding.is_empty() {
+        return Err("decryption parameter padding is unsupported");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_testseed(seed: &[u32]) -> Result<(), &'static str> {
+    // Xray's Vision writer only consults the seed when four values exist.
+    if seed.len() >= 4 {
+        return Err("testseed for Vision padding is unsupported");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_flow(flow: &str) -> Result<(), &'static str> {
+    match flow {
+        "" | "xtls-rprx-vision" => Ok(()),
+        _ => Err("flow must be empty or xtls-rprx-vision"),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Account {
+    pub id: String,
+    pub email: String,
+    pub level: u32,
+    pub flow: String,
+    pub testseed: Vec<u32>,
+    pub encryption: Option<String>,
+    pub xor_mode: u32,
+    pub seconds: u32,
+    pub padding: String,
+    pub reverse: Option<Reverse>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Reverse {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default, deserialize_with = "field_present")]
+    pub sniffing: bool,
+}
+
+// Any non-null sniffing object is forbidden on an inbound reverse account.
+fn field_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<serde::de::IgnoredAny>::deserialize(d)?.is_some())
+}
+
+impl Account {
+    pub(crate) fn compile(
+        self,
+        default_flow: &str,
+    ) -> Result<VlessUser, &'static str> {
+        if self
+            .encryption
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Err("encryption is not permitted for inbound users");
+        }
+        if self.xor_mode != 0 {
+            return Err("encryption parameter xorMode is unsupported");
+        }
+        if self.seconds != 0 {
+            return Err("encryption parameter seconds is unsupported");
+        }
+        if !self.padding.is_empty() {
+            return Err("encryption parameter padding is unsupported");
+        }
+        if self.id.trim().is_empty() {
+            return Err("id is required");
+        }
+        crate::outbound::parse_xray_uuid(&self.id).map_err(|_| "id is invalid")?;
+        let flow = if self.flow.is_empty() {
+            default_flow.to_owned()
+        } else {
+            self.flow
+        };
+        validate_flow(&flow)?;
+        validate_testseed(&self.testseed)?;
+        let reverse = self
+            .reverse
+            .map(|reverse| {
+                if !cfg!(feature = "vless-reverse") {
+                    return Err("reverse requires the vless-reverse feature");
+                }
+                if reverse.tag.is_empty() {
+                    return Err("reverse.tag cannot be empty");
+                }
+                if reverse.sniffing {
+                    return Err("reverse cannot have sniffing");
+                }
+                if !flow.is_empty() {
+                    return Err("reverse users currently require an empty flow");
+                }
+                Ok(VlessReverseConfig { tag: reverse.tag })
+            })
+            .transpose()?;
+        Ok(VlessUser {
+            user_label: if self.email.trim().is_empty() {
+                self.id.clone()
+            } else {
+                self.email
+            },
+            user_id: self.id,
+            user_level: self.level,
+            flow,
+            reverse,
+        })
+    }
+}
+
+// Only these two handlers own the record layer needed to switch individual
+// users to Vision. TLS wrapping WebSocket, XHTTP or gRPC is not sufficient.
+pub(crate) fn supports_vision(config: &ServerConfig) -> bool {
+    if !matches!(config.transport, Transport::Tcp) {
+        return false;
+    }
+    match &config.protocol {
+        #[cfg(feature = "tls")]
+        ServerProxyConfig::Tls(tls) => {
+            matches!(*tls.inner, ServerProxyConfig::Vless { .. })
+        }
+        #[cfg(feature = "reality")]
+        ServerProxyConfig::Reality(reality) => {
+            matches!(*reality.inner, ServerProxyConfig::Vless { .. })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) const VISION_TRANSPORT_ERROR: &str =
+    "xtls-rprx-vision requires direct VLESS over TCP with TLS or REALITY";
+
+pub(crate) fn validate_transport(config: &ServerConfig) -> Result<(), &'static str> {
+    if supports_vision(config) {
+        return Ok(());
+    }
+    let mut uses_vision = false;
+    visit_users(&config.protocol, &mut |users| {
+        uses_vision |= users.iter().any(|user| user.flow == "xtls-rprx-vision");
+    });
+    if uses_vision {
+        return Err(VISION_TRANSPORT_ERROR);
+    }
+    Ok(())
+}
+
+// Keep the store's single-target selection and plan validation on the same
+// traversal, including multi-target WebSocket configurations.
+pub(crate) fn single_user_list(
+    protocol: &ServerProxyConfig,
+) -> Option<&[VlessUser]> {
+    let mut first = None;
+    let mut multiple = false;
+    visit_users(protocol, &mut |users| {
+        multiple |= first.replace(users).is_some();
+    });
+    first.filter(|_| !multiple)
+}
+
+fn visit_users<'a>(
+    protocol: &'a ServerProxyConfig,
+    visit: &mut impl FnMut(&'a [VlessUser]),
+) {
+    match protocol {
+        ServerProxyConfig::Vless { users, .. } => visit(users),
+        #[cfg(feature = "ws")]
+        ServerProxyConfig::Websocket { targets } => match targets.as_ref() {
+            crate::util::option::OneOrSome::One(target) => {
+                visit_users(&target.protocol, visit);
+            }
+            crate::util::option::OneOrSome::Some(targets) => {
+                for target in targets {
+                    visit_users(&target.protocol, visit);
+                }
+            }
+        },
+        #[cfg(feature = "tls")]
+        ServerProxyConfig::Tls(config) => visit_users(&config.inner, visit),
+        #[cfg(feature = "reality")]
+        ServerProxyConfig::Reality(config) => visit_users(&config.inner, visit),
+        ServerProxyConfig::Xhttp { inner, .. } => visit_users(inner, visit),
+        #[cfg(feature = "httpupgrade")]
+        ServerProxyConfig::HttpUpgrade(config) => visit_users(&config.inner, visit),
+        #[cfg(feature = "grpc_transport")]
+        ServerProxyConfig::Grpc(config) => visit_users(&config.inner, visit),
+        _ => {}
+    }
+}
