@@ -7,7 +7,12 @@ license.workspace = true
 [dependencies]
 chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = [
     "hysteria",
-    "traffic",
 ] }
 clap = { workspace = true }
 tokio = { workspace = true }
+
+[features]
+default = ["traffic", "freedom-firewall", "freedom-default-policy"]
+traffic = ["chimera_server_lib/traffic"]
+freedom-firewall = ["chimera_server_lib/freedom-firewall"]
+freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]

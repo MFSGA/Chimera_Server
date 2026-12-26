@@ -454,7 +454,7 @@ Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verif
 Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4`，以下 Cargo 测试、Clippy 与文档构建命令均加 `--locked`：
 
 - 提取前 `cargo test -p chimera_server_lib --lib mcp::tests::` 通过 3 项新建的响应基线；提取后 `cargo test -p chimera_mcp` 通过 6 项，覆盖初始化身份、资源读取、JSON-RPC 错误、订阅与取消、实际 WebSocket 通知、监听失败及已订阅/未订阅连接随 owner 退出。独立新增的 server 用例 `cargo test -p chimera_server_lib --lib server::tests::startup_failure_rolls_back_mcp_listener -- --exact` 通过 1 项；`cargo test -p chimera_server_lib --lib` 通过 1365 项、4 项 ignored。
-- `CHIMERA_TEST_EXPECT_COUNT=0 cargo test -p chimera_server_app --no-default-features --features minimal-vless --test mcp_feature_e2e -- --nocapture` 通过，真实 SOCKS 活动连接期间 MCP 返回 0；将期望改为 1、feature 改为 `minimal-hysteria` 后通过并返回 1。`cargo test -p chimera_server_app --test mcp_feature_e2e -- --nocapture` 的默认 feature 构建也返回 1。三个测试均验证连接结束后计数回到 0；它们使用本地客户端而非 Xray。对应 app feature 反向依赖树确认前者没有启用 `chimera_traffic/traffic`，后者启用该 feature。
+- 历史基线（下述无统计返回 0 的行为已由配置阶段拒绝 `mcp.listen` 取代，当前测试自动识别构建能力）。`CHIMERA_TEST_EXPECT_COUNT=0 cargo test -p chimera_server_app --no-default-features --features minimal-vless --test mcp_feature_e2e -- --nocapture` 通过，真实 SOCKS 活动连接期间 MCP 返回 0；将期望改为 1、feature 改为 `minimal-hysteria` 后通过并返回 1。`cargo test -p chimera_server_app --test mcp_feature_e2e -- --nocapture` 的默认 feature 构建也返回 1。三个测试均验证连接结束后计数回到 0；它们使用本地客户端而非 Xray。对应 app feature 反向依赖树确认前者没有启用 `chimera_traffic/traffic`，后者启用该 feature。
 - `cargo clippy -p chimera_mcp --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 和 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；前者为交叉编译，不是 Windows 运行测试。`cargo tree -p chimera_mcp --edges normal --depth 1` 的直接生产依赖为 Axum、futures、serde_json、Tokio、tracing，没有 server、traffic 或管理 gRPC 反向依赖。22 个 workspace package 的 normal/build 依赖图经 `cargo metadata --no-deps` 检查无环。
 - `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_mcp --no-deps`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。Linux 精简 feature 构建有未修改 server 代码的 unused/dead-code warnings。本轮没有改变 Xray inbound 协议或声称新增 Xray 互通。提交 `3c8eb4b307d775aa3843aeb0187428f2d89f0362` 的 [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451) 全部 12 个 job 通过，包括 Linux/Windows tests、GNU/musl/MSVC builds、feature compatibility、Clippy 与 `Required checks`；推送时账号绕过了当时尚未生成的 `Required checks` 状态。
 
@@ -520,6 +520,14 @@ Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --fe
 | 核心保障 | 生命周期、取消、必要校验与错误处理保持必需 | 不能作为关闭后“更快”或“更容易排障”的选项 |
 
 上表是目标分类，不是现有 feature 清单。当前 manifest 已包含协议/传输 feature、`full`、`minimal-vless`、`minimal-vless-tls` 等组合；XHTTP、MCP 是否独立裁剪等事项仍需审计。先验证既有边界是否真实有效，再决定新增或调整 feature；本文件不授权立即重命名或修改默认构建。
+
+#### Freedom 与计量的编译边界
+
+服务和库默认包含 `freedom-firewall` 与 `freedom-default-policy`。前者负责静态规则与 HandlerService 的解析、编译和匹配。缺少它时仍识别规则字段并拒绝发布，避免丢失规则后放行。后者只决定普通入站在没有匹配规则时是否拒绝私网。VLESS Reverse 的默认拒绝独立保留。关闭私网保护的完整服务计划会产生警告。该组合有意偏离 Xray 默认行为，不能替代网络隔离。UDP 会话仍须复查当前路由与用户域名策略。
+
+`traffic` 管理字节计量与在线表。关掉计量时，完整配置编译拒绝要求这些数据的配置。TCP 在路由、用户级别与连接登记步骤之后释放计量上下文，计量流不再保存方向与上下文，splice 不分配共享原子计数器。超时监督和半关闭仍由会话层持有。管理 `api` 与 gRPC 传输保持独立。`protocols` 可单独组合上述四项，原有 app 预设默认保留两项保护。按包验证依赖图，并分别测试四种规则组合和无计量组合，不能用全特性构建替代。
+
+本地 Linux x86_64 验证了 17 组依赖图、五种构建的 55 次 CLI 配置检查，以及官方 Xray 26.12.22（`cb0b20e`）经 VLESS TCP 和 HY2 UDP 的 54 次目标端观察。默认与精简构建拒绝回环地址，缺少私网保护的构建按预期放行。未编译自定义规则时，HandlerService 添加规则失败后原出站列表不变，普通出站可复用标签。此验证不覆盖全部协议或平台。
 
 ### 11.2 依赖与能力记录
 

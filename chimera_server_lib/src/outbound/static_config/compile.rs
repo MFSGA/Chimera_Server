@@ -166,7 +166,15 @@ pub(crate) fn compile_static_outbound(
                     item.tag
                 ));
             }
+            #[cfg(not(feature = "freedom-firewall"))]
+            if config.firewall.is_some() || config.final_rules.is_some() {
+                return Err(format!(
+                    "freedom outbound {} firewall/finalRules requires the freedom-firewall feature",
+                    item.tag
+                ));
+            }
             // Xray falls back to finalRules only for a nil firewall, never for [].
+            #[cfg(feature = "freedom-firewall")]
             let (field, rules) = match config.firewall {
                 Some(rules) => ("firewall", rules),
                 None => ("finalRules", config.final_rules.unwrap_or_default()),
@@ -178,6 +186,9 @@ pub(crate) fn compile_static_outbound(
                 fragment: None,
                 proxy_protocol: config.proxy_protocol,
                 noises: Vec::new(),
+                #[cfg(not(feature = "freedom-firewall"))]
+                final_rules: Vec::new(),
+                #[cfg(feature = "freedom-firewall")]
                 final_rules:
                     super::super::freedom_rules::compile_static_final_rules(
                         rules, &item.tag, field,

@@ -492,6 +492,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        not(feature = "freedom-firewall"),
+        ignore = "loopback success requires an explicit Freedom allow rule in this build"
+    )]
     async fn reverse_source_reaches_freedom_proxy_protocol_consumer() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

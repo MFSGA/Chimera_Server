@@ -26,7 +26,7 @@ pub(crate) enum DirectOutboundAction {
     Freedom {
         tag: Option<String>,
         proxy_protocol: u32,
-        final_rules: Arc<[super::freedom_rules::FreedomFinalRule]>,
+        final_rules: super::freedom_rules::CompiledRules,
     },
     Blackhole {
         tag: String,
@@ -586,7 +586,7 @@ fn classify_selected_outbound(
         return Ok(DirectOutboundAction::Freedom {
             tag: None,
             proxy_protocol: 0,
-            final_rules: Arc::from([]),
+            final_rules: Default::default(),
         });
     };
     match outbound.protocol.trim().to_ascii_lowercase().as_str() {

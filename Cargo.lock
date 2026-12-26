@@ -750,7 +750,6 @@ dependencies = [
  "chimera_stream",
  "slab",
  "tokio",
- "tracing",
 ]
 
 [[package]]

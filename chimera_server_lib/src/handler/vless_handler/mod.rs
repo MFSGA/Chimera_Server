@@ -1541,6 +1541,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+        ignore = "loopback success requires an explicit Freedom allow rule in this build"
+    )]
     async fn udp_request_roundtrips_through_runtime() {
         let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1705,6 +1709,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+        ignore = "loopback success requires an explicit Freedom allow rule in this build"
+    )]
     async fn mux_request_roundtrips_xudp_through_runtime() {
         let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await

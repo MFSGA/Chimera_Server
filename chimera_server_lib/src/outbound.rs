@@ -69,7 +69,7 @@ pub(crate) use vless_udp::{VlessUdpOutboundStream, VlessUdpSendOutcome};
 #[derive(Debug)]
 pub(crate) struct CompiledFreedomSettings {
     pub(crate) proxy_protocol: u32,
-    pub(crate) final_rules: Arc<[freedom_rules::FreedomFinalRule]>,
+    pub(crate) final_rules: freedom_rules::CompiledRules,
 }
 
 pub(crate) fn compile_freedom_settings(
@@ -78,7 +78,7 @@ pub(crate) fn compile_freedom_settings(
     let (proxy_protocol, final_rules) = decode::decode_freedom_settings(outbound)?;
     Ok(Arc::new(CompiledFreedomSettings {
         proxy_protocol,
-        final_rules: Arc::from(final_rules),
+        final_rules,
     }))
 }
 
@@ -97,8 +97,8 @@ pub(crate) fn freedom_requires_target_ip_check(
     let final_rules = outbound
         .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|settings| Arc::clone(&settings.final_rules))
-        .unwrap_or_else(|| Arc::from([]));
+        .map(|settings| settings.final_rules.clone())
+        .unwrap_or_default();
     Ok(freedom_rules::requires_target_ip_check(
         &final_rules,
         inbound_protocol,
@@ -115,8 +115,8 @@ pub(crate) fn freedom_allows_targets(
     let final_rules = outbound
         .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|settings| Arc::clone(&settings.final_rules))
-        .unwrap_or_else(|| Arc::from([]));
+        .map(|settings| settings.final_rules.clone())
+        .unwrap_or_default();
     Ok(freedom_rules::allows_targets(
         &final_rules,
         inbound_protocol,
@@ -1591,6 +1591,6 @@ fn unix_time_secs() -> i64 {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{
-    freedom_outbound_allow_loopback, freedom_outbound_with_final_rules,
-};
+pub(crate) use tests::freedom_outbound_allow_loopback;
+#[cfg(all(test, feature = "freedom-firewall"))]
+pub(crate) use tests::freedom_outbound_with_final_rules;

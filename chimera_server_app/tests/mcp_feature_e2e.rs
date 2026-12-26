@@ -108,6 +108,23 @@ async fn exercise_mcp_traffic_state() {
         "mcp":{"listen":format!("127.0.0.1:{mcp_port}"), "path":"/mcp", "updateIntervalMs":20}
     });
     std::fs::write(&config_path, config.to_string()).expect("write MCP test config");
+    if !cfg!(feature = "traffic") {
+        let output = Command::new(env!("CARGO_BIN_EXE_chimera_server_app"))
+            .arg("--config")
+            .arg(&config_path)
+            .args(["--format", "json", "--check"])
+            .output()
+            .expect("validate MCP listener without counters");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            message.contains("mcp.listen") && message.contains("traffic"),
+            "{message}"
+        );
+        echo_task.abort();
+        std::fs::remove_dir_all(test_dir).expect("remove MCP test directory");
+        return;
+    }
     let stderr_path = test_dir.join("server.stderr.log");
     let stderr = std::fs::File::create(&stderr_path).expect("create server log");
     let child = Command::new(env!("CARGO_BIN_EXE_chimera_server_app"))
@@ -187,21 +204,7 @@ async fn exercise_mcp_traffic_state() {
     assert_eq!(&echoed, b"mcp-count");
 
     let observed = read_count(&mut client, 2).await;
-    let expected = std::env::var("CHIMERA_TEST_EXPECT_COUNT")
-        .ok()
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .expect("expected count must be numeric")
-        })
-        .or_else(|| {
-            cfg!(any(feature = "full", feature = "minimal-hysteria")).then_some(1)
-        });
-    if let Some(expected) = expected {
-        assert_eq!(observed, expected, "MCP count for active SOCKS connection");
-    } else {
-        assert!(observed <= 1, "unexpected MCP connection count: {observed}");
-    }
+    assert_eq!(observed, 1, "MCP count for active SOCKS connection");
     eprintln!("MCP count with active SOCKS connection: {observed}");
     socks.shutdown().await.expect("shutdown SOCKS connection");
     drop(socks);

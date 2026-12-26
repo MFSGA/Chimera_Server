@@ -973,7 +973,11 @@ mod tests {
         assert_eq!(&received[..len], payload);
         let response_context = responses.get(&target_addr).unwrap();
         assert_eq!(response_context.outbound_tag.as_deref(), Some(outbound_tag));
-        let after = snapshot().per_outbound[outbound_tag].upload_bytes;
-        assert_eq!(after - before, payload.len() as u64);
+        if cfg!(feature = "traffic") {
+            let after = snapshot().per_outbound[outbound_tag].upload_bytes;
+            assert_eq!(after - before, payload.len() as u64);
+        } else {
+            assert!(!snapshot().per_outbound.contains_key(outbound_tag));
+        }
     }
 }

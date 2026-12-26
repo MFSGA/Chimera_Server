@@ -345,10 +345,18 @@ impl OutboundRoutingRuntime {
         }
         let mut outbounds = current.outbounds.as_ref().clone();
         outbounds.push(outbound);
-        self.publish_routing_publication(RoutingPublication::new(
+        let next = RoutingPublication::new(
             Arc::clone(&current.routing),
             Arc::new(outbounds),
-        ));
+        );
+        // Direct Rust API callers bypass the file and HandlerService adapters.
+        // Reuse the candidate's validation, before making its tag visible.
+        if let Some(added) = next.outbounds.last()
+            && let Some(Err(error)) = next.compiled_freedom.get(added)
+        {
+            return Err(error.clone());
+        }
+        self.publish_routing_publication(next);
         Ok(())
     }
 

@@ -1176,6 +1176,10 @@ fn direct_data_plane_runtime() -> crate::runtime::DataPlaneRuntime {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "freedom-firewall"),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn mux_server_maps_tcp_overlay_target_before_real_outbound_dial() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1264,6 +1268,10 @@ async fn mux_server_maps_tcp_overlay_target_before_real_outbound_dial() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    not(feature = "freedom-firewall"),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn mux_server_maps_udp_overlay_target_and_restores_response_source() {
     let echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await

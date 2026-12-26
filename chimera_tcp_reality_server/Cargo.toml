@@ -8,11 +8,13 @@ license.workspace = true
 chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = [
     "vless",
     "reality",
-    "traffic",
 ] }
 clap = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = ["tcp-reality"]
+default = ["tcp-reality", "traffic", "freedom-firewall", "freedom-default-policy"]
 tcp-reality = []
+traffic = ["chimera_server_lib/traffic"]
+freedom-firewall = ["chimera_server_lib/freedom-firewall"]
+freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]

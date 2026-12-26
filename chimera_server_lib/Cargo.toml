@@ -135,7 +135,12 @@ tuic = ["dashmap", "lru", "uuid", "dep:quinn", "dep:quinn-proto", "chimera_serve
 traffic = ["chimera_traffic/traffic"]
 api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 
-full = [
+# Positive features keep the private-address policy independent of the
+# ordered Freedom rule compiler. Raw protocol selection opts into neither.
+freedom-firewall = []
+freedom-default-policy = []
+freedom-protection = ["freedom-firewall", "freedom-default-policy"]
+protocols = [
     "hysteria",
     "mkcp",
     "http",
@@ -152,8 +157,7 @@ full = [
     "vmess",
     "wireguard",
     "tuic",
-    "api",
-    "traffic",
 ]
+full = ["protocols", "api", "traffic", "freedom-protection"]
 
 default = ["full"]

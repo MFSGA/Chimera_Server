@@ -412,18 +412,24 @@ WireGuard 和 TUN 可能复用包处理接口、网络栈适配代码或地址�
 
 模块职责清晰是前提；feature 是构建选择工具，不能代替所有权设计，也不能精确证明线上故障来自哪个模块。
 
+**部署注意**  原有 app 预设保留两项 Freedom 保护。直接使用 library 的 `--no-default-features` 或专用服务的同名选项时，两项保护都需要显式加回。未启用 `freedom-default-policy` 时常规入站可能访问私网和回环地址。部署前按包检查最终依赖图，例如 `cargo tree -p chimera_server_app --no-default-features --features full-core -e normal --depth 1 -f '{p} {f}'`。同时构建其他包可能通过 Cargo feature 合并重新开启能力。
+
 ### 13.2 当前可用的构建入口
 
 以下名称已核对当前 Cargo manifest。`minimal-hysteria` 已完成独立 release 构建和本机 HY2 吞吐验证；其他入口仍只说明 feature 转发，不代表已完成互通或性能测试。
 
 | 入口 | 当前意义 |
 | --- | --- |
-| app 默认 feature | 启用 `full`，转发到 library 的 `full` |
-| app `minimal-hysteria` | 编译 Hysteria2 与生产流量计量，不启用其他可选协议或 library gRPC `api` feature；MCP 是否运行仍由配置决定。本机结果见[精简 HY2 基线](bench/chimera_perf/MINIMAL_HYSTERIA_LOCAL_BASELINE_2026-11-28.md) |
-| `chimera_hysteria2_server` | 独立 HY2 性能测试入口，只启用 library `hysteria` 与 `traffic`，显式编译计划、准备 runtime、启动并监督 listener，复用生产实现；不启动控制面，不替代 `chimera_perf` 负载发生器 |
-| `chimera_tcp_reality_server` | 专用 TCP REALITY / Vision 入口，显式编译计划、准备 runtime、启动并监督 listener，复用生产配置和生命周期；不启动控制面 |
-| app `minimal-vless` | 转发 library `vless` |
-| app `minimal-vless-tls` | 转发 library `vless`、`tls` |
+| app 默认 feature | `full` 包含协议、管理 API、统计、自定义 Freedom 规则与默认私网保护 |
+| app `full-core` | 保留默认私网保护、协议、管理 API 和统计，不能配置自定义规则 |
+| app `full-performance` | 协议、管理 API 和统计，移除两项 Freedom 保护。名称不保证性能提升 |
+| app / library `protocols` | 与 `full` 相同的协议集合。按需加回 `api`、`traffic`、`freedom-firewall`、`freedom-default-policy`。后两项可合写为 `freedom-protection` |
+| app `minimal-vless-core` / `minimal-hysteria-core` | 仅选择相应协议，保留 app 共用的 mKCP。需要保护与统计时请明确添加 |
+| app `minimal-hysteria` | 编译 Hysteria2、两项 Freedom 保护与生产流量计量，不启用其他可选协议或 library gRPC `api` feature；MCP 是否运行仍由配置决定。本机结果见[精简 HY2 基线](bench/chimera_perf/MINIMAL_HYSTERIA_LOCAL_BASELINE_2026-11-28.md) |
+| `chimera_hysteria2_server` | 独立 HY2 性能测试入口，默认启用 library `hysteria`、`traffic` 及两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产实现；不启动控制面，不替代 `chimera_perf` 负载发生器 |
+| `chimera_tcp_reality_server` | 专用 TCP REALITY / Vision 入口，默认启用统计和两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产配置和生命周期；不启动控制面 |
+| app `minimal-vless` | 转发 library `vless` 及两项 Freedom 保护，无统计 |
+| app `minimal-vless-tls` | 在 `minimal-vless` 基础上增加 `tls` |
 | library `grpc_transport` | gRPC 入站传输能力 |
 | library `api` | 管理 API 相关能力，与 `grpc_transport` 分开 |
 | `brutal-ack-batch-trace`、`brutal-pacing-trace` | 现有诊断 feature；不等同于默认 full 功能集合 |

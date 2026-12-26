@@ -215,8 +215,59 @@ pub(crate) struct ValidatedServerPlan {
     pub(crate) xray_tuns: Vec<tun_gateway::XrayTunPlan>,
 }
 
+// Counters and the online registry share the traffic capability. Reject
+// requests for them before binding, including the MCP connection-count feed.
+// Generic metrics and timeout-only policies remain usable without counters.
+#[cfg(not(feature = "traffic"))]
+fn validate_unmetered_config(config: &LiteralConfig) -> Result<(), Error> {
+    let policy = config.policy.as_ref();
+    let field = if config.stats.is_some() {
+        "stats"
+    } else if policy.is_some_and(|p| {
+        p.levels.values().flatten().any(|level| {
+            level.stats_user_uplink
+                || level.stats_user_downlink
+                || level.stats_user_online
+        })
+    }) {
+        "policy.levels user statistics"
+    } else if policy
+        .and_then(|p| p.system.as_ref())
+        .is_some_and(|system| {
+            system.stats_inbound_uplink
+                || system.stats_inbound_downlink
+                || system.stats_outbound_uplink
+                || system.stats_outbound_downlink
+        })
+    {
+        "policy.system statistics"
+    } else if config.api.as_ref().is_some_and(|api| {
+        api.services
+            .iter()
+            .any(|service| service.eq_ignore_ascii_case("StatsService"))
+    }) {
+        "api.services StatsService"
+    } else if config.mcp.as_ref().is_some_and(|mcp| mcp.listen.is_some()) {
+        "mcp.listen connection count"
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidConfig(format!(
+        "{field} requires the \"traffic\" feature"
+    )))
+}
+
 impl ValidatedServerPlan {
     pub(crate) fn compile(config: LiteralConfig) -> Result<Self, Error> {
+        #[cfg(not(feature = "traffic"))]
+        validate_unmetered_config(&config)?;
+
+        #[cfg(not(feature = "freedom-default-policy"))]
+        tracing::warn!(
+            feature = "freedom-default-policy",
+            "built without Freedom private-address protection; private and loopback destinations may be reachable"
+        );
+
         let LiteralConfig {
             inbounds,
             outbounds,
@@ -626,4 +677,71 @@ fn compile_configured_resolver(
     )
     .map(|resolver| Arc::new(resolver) as Arc<dyn Resolver>)
     .map_err(|error| Error::InvalidConfig(format!("invalid dns.hosts: {error}")))
+}
+
+#[cfg(all(test, not(feature = "traffic")))]
+mod unmetered_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn compile(mut config: Value) -> Result<ValidatedServerPlan, Error> {
+        config["inbounds"] = json!([]);
+        config["outbounds"] = json!([]);
+        ValidatedServerPlan::compile(serde_json::from_value(config).unwrap())
+    }
+
+    fn expect_disabled(config: Value, field: &str) {
+        let Err(Error::InvalidConfig(message)) = compile(config) else {
+            panic!("expected a missing traffic capability error for {field}");
+        };
+        assert!(
+            message.contains(field) && message.contains("traffic"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unmetered_build_rejects_requested_counters_and_online_registry() {
+        expect_disabled(json!({"stats": {}}), "stats");
+        expect_disabled(
+            json!({"api": {"services": ["HandlerService", "sTatSService"]}}),
+            "StatsService",
+        );
+        expect_disabled(json!({"mcp": {"listen": "127.0.0.1:9000"}}), "mcp.listen");
+        for field in ["statsUserUplink", "statsUserDownlink", "statsUserOnline"] {
+            expect_disabled(
+                json!({"policy":{"levels":{"7":{(field):true}}}}),
+                "policy.levels",
+            );
+        }
+        for field in [
+            "statsInboundUplink",
+            "statsInboundDownlink",
+            "statsOutboundUplink",
+            "statsOutboundDownlink",
+        ] {
+            expect_disabled(
+                json!({"policy":{"system":{(field):true}}}),
+                "policy.system",
+            );
+        }
+    }
+
+    #[test]
+    fn unmetered_build_keeps_timeout_policy_and_process_metrics() {
+        let plan = compile(json!({
+            "metrics": {"listen":"127.0.0.1:9000"},
+            "mcp": {},
+            "policy": {
+                "levels":{"0":{"handshake":4, "connIdle":30, "statsUserOnline":false}},
+                "system":{"statsOutboundDownlink":false}
+            }
+        })).unwrap();
+        assert!(plan.metrics.is_some());
+        assert!(plan.mcp.is_none());
+        let policy = plan.policy.unwrap();
+        let level = policy.levels[&0].as_ref().unwrap();
+        assert_eq!(level.handshake, Some(4));
+        assert_eq!(level.connection_idle, Some(30));
+    }
 }

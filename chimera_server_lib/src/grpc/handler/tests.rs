@@ -212,6 +212,25 @@ fn handler_preserves_freedom_proxy_protocol() {
     assert!(error.message().contains("proxyProtocol must be 0, 1, or 2"));
 }
 
+#[cfg(not(feature = "freedom-firewall"))]
+#[test]
+fn freedom_profile_grpc_rejects_rule_when_firewall_is_not_compiled() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    let error = service
+        .parse_add_outbound(proto::xray::core::OutboundHandlerConfig {
+            tag: "blocked".into(),
+            proxy_settings: Some(proto::xray::common::serial::TypedMessage {
+                r#type: TYPE_PROXY_FREEDOM_CONFIG.into(),
+                value: vec![0x42, 0x02, 0x08, 0x01],
+            }),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("freedom-firewall"));
+}
+
+#[cfg(feature = "freedom-firewall")]
 #[test]
 fn handler_validates_freedom_final_rules_before_publishing_outbound() {
     let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));

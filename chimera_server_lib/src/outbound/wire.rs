@@ -112,6 +112,13 @@ pub(super) struct FreedomNoisePayload {
     pub(super) apply_to: String,
 }
 
+// Decode presence of field 8 even without the engine. Dropping the
+// protobuf field would silently accept a management rule as unrestricted.
+#[cfg(not(feature = "freedom-firewall"))]
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct FreedomFinalRulePayload {}
+
+#[cfg(feature = "freedom-firewall")]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct FreedomFinalRulePayload {
     #[prost(int32, tag = "1")]
@@ -126,12 +133,14 @@ pub(super) struct FreedomFinalRulePayload {
     pub(super) block_delay: Option<FreedomRangePayload>,
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct FreedomPortListPayload {
     #[prost(message, repeated, tag = "1")]
     pub(super) range: Vec<FreedomPortRangePayload>,
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct FreedomPortRangePayload {
     #[prost(uint32, tag = "1")]
@@ -140,6 +149,7 @@ pub(super) struct FreedomPortRangePayload {
     pub(super) to: u32,
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct FreedomRangePayload {
     #[prost(uint64, tag = "1")]

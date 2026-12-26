@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::freedom_rules::{FreedomFinalRule, decode_final_rules};
+use super::freedom_rules::{CompiledRules, compile_rules};
 use super::*;
 #[cfg(feature = "vless-reverse")]
 use crate::handler::vless_reverse::site_policy::{
@@ -99,9 +99,9 @@ pub(super) fn decode_freedom_proxy_protocol(
 
 pub(super) fn decode_freedom_settings(
     outbound: &OutboundSummary,
-) -> std::io::Result<(u32, Vec<FreedomFinalRule>)> {
+) -> std::io::Result<(u32, CompiledRules)> {
     let Some(message_type) = outbound.proxy_settings_type.as_deref() else {
-        return Ok((0, Vec::new()));
+        return Ok((0, CompiledRules::default()));
     };
     let message_type = message_type.trim_start_matches('.');
     if message_type != TYPE_PROXY_FREEDOM_CONFIG
@@ -116,7 +116,7 @@ pub(super) fn decode_freedom_settings(
         ));
     }
     let Some(value) = outbound.proxy_settings_value.as_deref() else {
-        return Ok((0, Vec::new()));
+        return Ok((0, CompiledRules::default()));
     };
     let config = FreedomConfigPayload::decode(value).map_err(|error| {
         std::io::Error::new(
@@ -181,7 +181,7 @@ pub(super) fn decode_freedom_settings(
             ),
         ));
     }
-    let final_rules = decode_final_rules(&config.final_rules, &outbound.tag)?;
+    let final_rules = compile_rules(&config.final_rules, &outbound.tag)?;
     Ok((config.proxy_protocol, final_rules))
 }
 

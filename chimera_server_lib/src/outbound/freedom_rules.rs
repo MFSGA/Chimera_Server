@@ -1,27 +1,62 @@
-use std::{
-    io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    ops::RangeInclusive,
-};
+#[cfg(any(feature = "freedom-default-policy", feature = "freedom-firewall"))]
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "freedom-firewall")]
+use std::ops::RangeInclusive;
+use std::{io, net::SocketAddr};
 
+#[cfg(feature = "freedom-firewall")]
 use serde_json::Value;
 
-use super::wire::{
-    FreedomFinalRulePayload, FreedomPortListPayload, FreedomPortRangePayload,
-};
+use super::wire::FreedomFinalRulePayload;
+#[cfg(feature = "freedom-firewall")]
+use super::wire::{FreedomPortListPayload, FreedomPortRangePayload};
 
+#[cfg(feature = "freedom-firewall")]
+pub(crate) type CompiledRules = std::sync::Arc<[FreedomFinalRule]>;
+
+// Preserve the validation boundary without carrying an empty Arc in every
+// route when the rule engine is absent.
+#[cfg(not(feature = "freedom-firewall"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompiledRules {}
+
+pub(super) fn compile_rules(
+    payload: &[FreedomFinalRulePayload],
+    tag: &str,
+) -> io::Result<CompiledRules> {
+    #[cfg(feature = "freedom-firewall")]
+    {
+        decode_final_rules(payload, tag).map(Into::into)
+    }
+
+    #[cfg(not(feature = "freedom-firewall"))]
+    if payload.is_empty() {
+        Ok(CompiledRules::default())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "freedom outbound {tag} finalRules requires the freedom-firewall feature"
+            ),
+        ))
+    }
+}
+
+#[cfg(feature = "freedom-firewall")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FreedomRuleAction {
     Allow,
     Block,
 }
 
+#[cfg(any(feature = "freedom-firewall", feature = "freedom-default-policy"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Cidr {
     address: IpAddr,
     prefix: u8,
 }
 
+#[cfg(any(feature = "freedom-firewall", feature = "freedom-default-policy"))]
 impl Cidr {
     fn contains(&self, address: IpAddr) -> bool {
         match (self.address, address) {
@@ -46,17 +81,20 @@ impl Cidr {
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IpMatcher {
     cidrs: Vec<Cidr>,
 }
 
+#[cfg(feature = "freedom-firewall")]
 impl IpMatcher {
     fn matches(&self, address: IpAddr) -> bool {
         self.cidrs.iter().any(|cidr| cidr.contains(address))
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FreedomFinalRule {
     action: FreedomRuleAction,
@@ -65,6 +103,7 @@ pub(crate) struct FreedomFinalRule {
     ip: Option<IpMatcher>,
 }
 
+#[cfg(feature = "freedom-firewall")]
 impl FreedomFinalRule {
     fn matches(&self, network: i32, address: IpAddr, port: u16) -> bool {
         (self.networks.is_empty() || self.networks.contains(&network))
@@ -77,6 +116,7 @@ impl FreedomFinalRule {
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
 pub(super) fn compile_static_final_rules(
     raw_rules: impl IntoIterator<Item = Value>,
     outbound_tag: &str,
@@ -147,6 +187,7 @@ pub(super) fn compile_static_final_rules(
         .collect()
 }
 
+#[cfg(feature = "freedom-firewall")]
 pub(super) fn decode_final_rules(
     payload: &[FreedomFinalRulePayload],
     outbound_tag: &str,
@@ -263,25 +304,37 @@ pub(super) fn decode_final_rules(
 }
 
 pub(super) fn allows_targets(
-    final_rules: &[FreedomFinalRule],
+    rules: &CompiledRules,
     inbound_protocol: Option<&str>,
     network: i32,
     targets: &[SocketAddr],
 ) -> bool {
-    !targets.is_empty()
-        && targets.iter().all(|addr| {
-            allows(
-                final_rules,
-                inbound_protocol,
-                network,
-                addr.ip(),
-                addr.port(),
-            )
-        })
+    if targets.is_empty() {
+        return false;
+    }
+    #[cfg(feature = "freedom-firewall")]
+    if !rules.is_empty() {
+        return targets.iter().all(|addr| {
+            allows(rules, inbound_protocol, network, addr.ip(), addr.port())
+        });
+    }
+    #[cfg(not(feature = "freedom-firewall"))]
+    let _ = (rules, network);
+
+    // Determine the protocol default only once for the whole DNS answer.
+    match default_policy(inbound_protocol) {
+        DefaultPolicy::Block => false,
+        DefaultPolicy::Allow => true,
+        #[cfg(feature = "freedom-default-policy")]
+        DefaultPolicy::BlockPrivate => targets
+            .iter()
+            .all(|addr| !is_xray_private_ip(addr.ip().to_canonical())),
+    }
 }
 
 enum DefaultPolicy {
     Allow,
+    #[cfg(feature = "freedom-default-policy")]
     BlockPrivate,
     Block,
 }
@@ -291,8 +344,12 @@ fn default_policy(protocol: Option<&str>) -> DefaultPolicy {
         return DefaultPolicy::Allow;
     };
     if protocol.eq_ignore_ascii_case("vless-reverse") {
-        DefaultPolicy::Block
-    } else if [
+        // Reverse is deny-all unless explicitly allowed, independent of
+        // whether normal inbounds restrict private networks.
+        return DefaultPolicy::Block;
+    }
+    #[cfg(feature = "freedom-default-policy")]
+    if [
         "vless",
         "vmess",
         "trojan",
@@ -306,12 +363,12 @@ fn default_policy(protocol: Option<&str>) -> DefaultPolicy {
             .get(.."shadowsocks".len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shadowsocks"))
     {
-        DefaultPolicy::BlockPrivate
-    } else {
-        DefaultPolicy::Allow
+        return DefaultPolicy::BlockPrivate;
     }
+    DefaultPolicy::Allow
 }
 
+#[cfg(feature = "freedom-firewall")]
 pub(super) fn allows(
     final_rules: &[FreedomFinalRule],
     inbound_protocol: Option<&str>,
@@ -329,19 +386,26 @@ pub(super) fn allows(
 
     match default_policy(inbound_protocol) {
         DefaultPolicy::Block => false,
+        #[cfg(feature = "freedom-default-policy")]
         DefaultPolicy::BlockPrivate => !is_xray_private_ip(address),
         DefaultPolicy::Allow => true,
     }
 }
 
 pub(super) fn requires_target_ip_check(
-    final_rules: &[FreedomFinalRule],
+    rules: &CompiledRules,
     inbound_protocol: Option<&str>,
 ) -> bool {
-    !final_rules.is_empty()
-        || !matches!(default_policy(inbound_protocol), DefaultPolicy::Allow)
+    #[cfg(feature = "freedom-firewall")]
+    if !rules.is_empty() {
+        return true;
+    }
+    #[cfg(not(feature = "freedom-firewall"))]
+    let _ = rules;
+    !matches!(default_policy(inbound_protocol), DefaultPolicy::Allow)
 }
 
+#[cfg(feature = "freedom-default-policy")]
 fn is_xray_private_ip(address: IpAddr) -> bool {
     const V4: &[(Ipv4Addr, u8)] = &[
         (Ipv4Addr::new(0, 0, 0, 0), 8),
@@ -384,6 +448,7 @@ fn is_xray_private_ip(address: IpAddr) -> bool {
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_networks(value: Option<&Value>, path: &str) -> Result<Vec<i32>, String> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         // Freedom only builds a NetworkList when provided. No filter matches all networks.
@@ -401,6 +466,7 @@ fn parse_networks(value: Option<&Value>, path: &str) -> Result<Vec<i32>, String>
         .collect())
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_ports(
     value: Option<&Value>,
     path: &str,
@@ -460,12 +526,14 @@ fn parse_ports(
     Ok(Some(FreedomPortListPayload { range: ranges }))
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_port(value: &str, path: &str) -> Result<u16, String> {
     value
         .parse::<u16>()
         .map_err(|_| format!("{path}.port must contain values between 0 and 65535"))
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_ip_rules(
     value: Option<&Value>,
     path: &str,
@@ -490,6 +558,7 @@ fn parse_ip_rules(
     parse_ip_rule_values(values, path, &geodata)
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_ip_rule_values(
     values: Vec<String>,
     path: &str,
@@ -582,6 +651,7 @@ fn parse_ip_rule_values(
         .collect()
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
     match value {
         Value::String(value) => Ok(value.split(',').map(str::to_owned).collect()),
@@ -598,11 +668,12 @@ fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> 
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
 fn invalid_config(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "freedom-firewall"))]
 mod tests {
     use super::*;
 
@@ -640,6 +711,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "freedom-default-policy")]
     #[test]
     fn default_rules_match_xray_vless_and_reverse_behavior() {
         assert!(!allows(

@@ -62,6 +62,20 @@ cargo run -p chimera_server_app -- --help
 
 部分示例需要证书、地理数据文件、Linux TUN 或特定编译 feature。每个组合的状态和前置条件见对应示例说明，不要将示例通过配置检查视为互通验证。
 
+### 选择构建档位
+
+普通部署建议保留默认构建。以下三档的协议集、流量统计和管理 API 相同。表中参数追加到 `cargo build --release --locked -p chimera_server_app`，一次只构建一个包。
+
+| 档位 | 追加参数 | Freedom 自定义规则 | 适用协议的默认私网保护 |
+| --- | --- | --- | --- |
+| 标准 | 无 | 开 | 开 |
+| 精简 | `--no-default-features --features full-core` | 关 | 开 |
+| 双关 | `--no-default-features --features full-performance` | 关 | 关 |
+
+**关闭默认私网保护会改变访问权限。** 普通 VLESS、HY2 等入站可能访问本机、内网和链路本地地址。双关档只适用于已在其他层限制目标地址的环境。VLESS Reverse 仍默认拒绝，没有自定义放行规则时无法通过 Freedom 访问目标。精简档也无法添加私网放行例外。未编译自定义规则时，配置 `firewall` 或 `finalRules` 会报错，包含空数组。
+
+如需单独裁剪统计和管理服务，可用 `--no-default-features --features protocols,freedom-protection` 保留两项保护，按需加回 `traffic`、`api`。只选 `protocols` 会同时去掉这四项。无统计版本不提供流量计费或在线人数，配置统计或 MCP 监听会被拒绝。先用目标二进制运行 `--config <文件> --check`。详见[构建入口](ITERATION_GUIDE.md#132-当前可用的构建入口)和[出站行为](chimera_server_lib/src/config/README.md#freedom-firewall-and-finalrules-subset)。
+
 ## 安装
 
 Linux 发布版安装、从源码安装、服务注册、升级与回滚流程见[安装指南](AGENT_INSTALL.md)。安装脚本默认保留目标机器上已有的配置文件。发布资产和支持平台以 Releases 与安装指南为准。

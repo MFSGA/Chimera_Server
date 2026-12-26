@@ -367,6 +367,26 @@ the two tests cover the site path and RPC projection independently. Both Xray's
 
 ## Freedom `firewall` and `finalRules` subset
 
+**Build contract.** The main app, library and both dedicated servers enable
+`freedom-firewall` and `freedom-default-policy` by default. The app and library
+also expose `freedom-protection` for both. Raw library or dedicated builds
+using `--no-default-features` must explicitly add back the desired features.
+The app's existing named presets retain both protections.
+
+- Without `freedom-firewall`, the compiler rejects non-null `firewall` and
+  `finalRules`, even `[]`. HandlerService rejects Freedom rules before publishing
+  an outbound. Omission and null remain valid.
+- Without `freedom-default-policy`, ordinary inbounds can reach local and
+  private networks unless another layer denies access. The server plan emits
+  a warning. Explicit rules still apply when compiled. VLESS Reverse still
+  denies every unmatched target, including when both features are absent.
+- Without `traffic`, the server plan rejects `stats` (including `{}`), enabled
+  system or user statistics, `StatsService`, and `mcp.listen`. Timeout policies
+  remain valid. Without `api`, the server rejects nonempty API service lists.
+  These options preserve authentication, user-domain policy and routing.
+
+The following behavior describes default builds.
+
 Static Freedom outbounds use `settings.firewall` when present and non-null.
 An empty array disables the configured list and retains the protocol defaults.
 Only a missing or null `firewall` selects the legacy `settings.finalRules`.

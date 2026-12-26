@@ -38,7 +38,9 @@ pub enum TrafficDirection {
 
 pub struct MeteredStream<S> {
     inner: S,
+    #[cfg(feature = "traffic")]
     context: Option<TrafficContext>,
+    #[cfg(feature = "traffic")]
     direction: TrafficDirection,
 }
 
@@ -48,9 +50,13 @@ impl<S> MeteredStream<S> {
         context: Option<TrafficContext>,
         direction: TrafficDirection,
     ) -> Self {
+        #[cfg(not(feature = "traffic"))]
+        let _ = (context, direction);
         Self {
             inner,
+            #[cfg(feature = "traffic")]
             context,
+            #[cfg(feature = "traffic")]
             direction,
         }
     }
@@ -62,8 +68,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        #[cfg(feature = "traffic")]
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        #[cfg(feature = "traffic")]
         if let Poll::Ready(Ok(())) = &result {
             let bytes = buf.filled().len().saturating_sub(before) as u64;
             if bytes != 0 {
@@ -337,17 +345,13 @@ mod traffic_noop {
         }
     }
 
-    pub fn record_transfer(_: Option<TrafficContext>, _: u64, _: u64) {
-        tracing::warn!(
-            "Traffic recording is disabled because the 'traffic' feature is not enabled."
-        );
-    }
+    // Explicit accounting requests are rejected during plan compilation.
+    // Logging here would turn every forwarded chunk into a warning.
+    #[inline]
+    pub fn record_transfer(_: Option<TrafficContext>, _: u64, _: u64) {}
 
-    pub fn record_transfer_ref(_: Option<&TrafficContext>, _: u64, _: u64) {
-        tracing::warn!(
-            "Traffic recording is disabled because the 'traffic' feature is not enabled."
-        );
-    }
+    #[inline]
+    pub fn record_transfer_ref(_: Option<&TrafficContext>, _: u64, _: u64) {}
 
     pub fn register_identity(_: impl Into<String>) {}
 
@@ -473,4 +477,13 @@ mod tests {
         assert_eq!(totals.upload_bytes, 4);
         assert_eq!(totals.download_bytes, 0);
     }
+}
+
+#[cfg(all(test, not(feature = "traffic")))]
+#[test]
+fn disabled_metering_stores_only_the_stream() {
+    assert_eq!(
+        std::mem::size_of::<MeteredStream<tokio::io::DuplexStream>>(),
+        std::mem::size_of::<tokio::io::DuplexStream>()
+    );
 }
