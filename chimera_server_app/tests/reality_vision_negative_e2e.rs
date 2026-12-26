@@ -14,7 +14,7 @@ async fn run_rejected_case(
     client: VisionClientOptions,
 ) -> reality_vision_support::VisionHarness {
     let target = start_tcp_echo_server();
-    let mut harness = start_vision_harness(name, server, client).await;
+    let mut harness = start_vision_harness(name, target, server, client).await;
     harness.assert_running();
     assert_socks5_proxy_fails(harness.socks_addr, target);
     harness
@@ -31,6 +31,7 @@ async fn reality_omitted_minimum_accepts_current_xray() {
     };
     let mut harness = start_vision_harness(
         "omitted-minimum-version",
+        target,
         server,
         VisionClientOptions::default(),
     )

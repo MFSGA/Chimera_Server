@@ -1245,11 +1245,10 @@ fn run_hub_overlay_access_interop() {
                     "tag": "to-hub",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "users": [{"id": user_id, "encryption": "none"}]
-                        }]
+                        "address": "127.0.0.1",
+                        "port": server_port,
+                        "id": user_id,
+                        "encryption": "none"
                     },
                     "streamSettings": stream_settings
                 }]
@@ -1283,11 +1282,10 @@ fn run_hub_overlay_access_interop() {
                     "tag": "to-hub-ws",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": hub_ws_port,
-                            "users": [{"id": user_id, "encryption": "none"}]
-                        }]
+                        "address": "127.0.0.1",
+                        "port": hub_ws_port,
+                        "id": user_id,
+                        "encryption": "none"
                     },
                     "streamSettings": {
                         "network": "ws",
@@ -1466,11 +1464,10 @@ fn run_hub_overlay_access_interop() {
                     "tag": "to-hub",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": server_port,
-                            "users": [{"id": user_id, "encryption": "none"}]
-                        }]
+                        "address": "127.0.0.1",
+                        "port": server_port,
+                        "id": user_id,
+                        "encryption": "none"
                     },
                     "streamSettings": {
                         "network": "xhttp",
@@ -1520,11 +1517,10 @@ fn run_hub_overlay_access_interop() {
                     "tag": "to-hub-reality",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": hub_reality_port,
-                            "users": [{"id": user_id, "encryption": "none"}]
-                        }]
+                        "address": "127.0.0.1",
+                        "port": hub_reality_port,
+                        "id": user_id,
+                        "encryption": "none"
                     },
                     "streamSettings": {
                         "network": "tcp",
@@ -2978,11 +2974,10 @@ fn verify_reference_xray_udp_route_persistence(workspace: &Path, parent_dir: &Pa
                 "tag": "to-reference-xray",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": server_port,
-                        "users": [{"id": user_id, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "id": user_id,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -3801,11 +3796,10 @@ fn run_reverse_udp_interop(reattach_after_disconnect: bool) {
                     "tag": "to-chimera-vless-udp",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [{
-                            "address": "127.0.0.1",
-                            "port": xray_vless_port,
-                            "users": [{"id": TEST_UUID, "encryption": "none"}]
-                        }]
+                        "address": "127.0.0.1",
+                        "port": xray_vless_port,
+                        "id": TEST_UUID,
+                        "encryption": "none"
                     },
                     "streamSettings": {"network": "tcp", "security": "none"}
                 },
@@ -4014,11 +4008,10 @@ fn run_xray_socks_udp_without_worker_recovery() {
                 "tag": "to-chimera-vless-udp",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": vless_udp_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": vless_udp_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
@@ -4788,13 +4781,17 @@ fn run_chimera_bridge_interop(
         case_suffix
     ));
     let (echo_addr, echoed_bytes) = start_observed_echo_server();
-    let reverse_port = free_localhost_port();
+    let reverse_port = if security.is_xhttp_h3() {
+        free_localhost_udp_port()
+    } else {
+        free_localhost_port()
+    };
     let public_port = free_localhost_port();
     let chimera_config = work_dir.join("chimera.json");
     let chimera_bad_auth_config = work_dir.join("chimera-bad-auth.json");
     let xray_config = work_dir.join("xray.json");
 
-    let (xray_stream, chimera_stream) = match security {
+    let (mut xray_stream, chimera_stream) = match security {
         ReverseSecurity::Raw => (
             json!({"network": "tcp", "security": "none"}),
             json!({"network": "tcp", "security": "none"}),
@@ -4872,13 +4869,14 @@ fn run_chimera_bridge_interop(
         | ReverseSecurity::XhttpTlsH3Auto => {
             let (cert_path, key_path) = generate_test_certificate(&work_dir);
             let mode = security.xhttp_mode();
+            let alpn = if security.is_xhttp_h3() { "h3" } else { "h2" };
             (
                 json!({
                     "network": "xhttp",
                     "security": "tls",
                     "tlsSettings": {
                         "serverName": "localhost",
-                        "alpn": ["h2"],
+                        "alpn": [alpn],
                         "certificates": [{
                             "certificateFile": cert_path,
                             "keyFile": key_path
@@ -4903,7 +4901,7 @@ fn run_chimera_bridge_interop(
                     "security": "tls",
                     "tlsSettings": {
                         "serverName": "localhost",
-                        "alpn": ["h2"],
+                        "alpn": [alpn],
                         "disableSystemRoot": true,
                         "certificates": [{
                             "certificateFile": cert_path,
@@ -4989,6 +4987,11 @@ fn run_chimera_bridge_interop(
             )
         }
     };
+    if security.is_xhttp_h3() {
+        // Killing the Portal sends no QUIC close. Negotiate an idle timeout
+        // below the 12 s retry budget so this test observes a fresh worker.
+        xray_stream["finalmask"] = json!({"quicParams": {"maxIdleTimeout": 5}});
+    }
 
     let reverse_bridge_outbound = json!({
         "tag": "reverse-bridge",
@@ -5112,7 +5115,7 @@ fn run_chimera_bridge_interop(
     chimera.assert_running();
 
     // Xray waits two seconds before its first Reverse monitor tick. Start
-    // Chimera first and let that first TCP dial fail so the successful path
+    // Chimera first and let that first dial fail so the successful path
     // also proves periodic retry rather than startup ordering.
     std::thread::sleep(Duration::from_millis(2300));
     chimera.assert_running();
@@ -5149,7 +5152,7 @@ fn run_chimera_bridge_interop(
     );
 
     // Kill the Portal side and bring it back on the same ports. The physical
-    // Reverse worker must observe EOF and the monitor must create a new worker.
+    // Reverse worker must detect the loss and the monitor must replace it.
     drop(xray);
     let mut xray = start_xray(&workspace, &work_dir, &xray_config);
     if !security.is_xhttp_h3() {

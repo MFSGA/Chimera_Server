@@ -1,3 +1,5 @@
+mod tls_test_support;
+
 use std::{
     env,
     fs::{self, File},
@@ -21,14 +23,14 @@ use aws_lc_rs::digest::{SHA256, digest};
 use prost::Message;
 use rustls::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError,
-    ServerConfig as RustlsServerConfig, SignatureScheme,
+    SignatureScheme,
     client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use rustls_pemfile::{certs, private_key};
+use rustls_pemfile::certs;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -172,8 +174,8 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
     let work_dir = create_test_dir("reality-vision");
     let echo_addr = start_tcp_echo_server();
     let domain_echo_addr = start_tcp_echo_server_v6();
-    let tls_echo_addr = start_tls_echo_server(&workspace).await;
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let tls_echo_addr = start_tls_echo_server().await;
+    let reality_dest_addr = start_tls13_dest().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
 
@@ -254,15 +256,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -394,8 +392,7 @@ async fn unauthenticated_tls_payload_reaches_vless_vision_fallback() {
     let alpn_fallback_addr = start_tcp_marker_echo_server(b"alpn:");
     let path_fallback_addr = start_tcp_marker_echo_server(b"path:");
     let chimera_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let chimera_config_path =
         work_dir.join("chimera-vless-tls-vision-fallback.json");
 
@@ -504,8 +501,7 @@ async fn unauthenticated_tls_payload_reaches_trojan_fallback_rules() {
     let alpn_addr = start_proxy_protocol_marker_echo_server(1, b"alpn-v1:");
     let path_addr = start_proxy_protocol_marker_echo_server(2, b"path-v2:");
     let chimera_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let config_path = work_dir.join("chimera-trojan-tls-fallback.json");
 
     write_json(
@@ -609,11 +605,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("tls-vision");
     let echo_addr = start_tcp_echo_server();
-    let tls_echo_addr = start_tls_echo_server(&workspace).await;
+    let tls_echo_addr = start_tls_echo_server().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
 
     let chimera_config_path = work_dir.join("chimera-tls-vision.json");
@@ -647,10 +642,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port(), tls_echo_addr.port()])]
         }),
     );
     write_json(
@@ -668,15 +660,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -727,8 +715,7 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
             break port;
         }
     };
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera-tls-vision-wrong-uuid.json");
     let xray_config_path = work_dir.join("xray-tls-vision-wrong-uuid-client.json");
@@ -764,16 +751,7 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom",
-                "settings": {"finalRules": [{
-                    "action": "allow",
-                    "network": "tcp",
-                    "port": echo_addr.port(),
-                    "ip": "127.0.0.1/32"
-                }]}
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     let mut xray_config = json!({
@@ -789,15 +767,11 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
             "tag": "to-chimera",
             "protocol": "vless",
             "settings": {
-                "vnext": [{
-                    "address": "127.0.0.1",
-                    "port": chimera_port,
-                    "users": [{
-                        "id": WRONG_TEST_UUID,
-                        "encryption": "none",
-                        "flow": "xtls-rprx-vision"
-                    }]
-                }]
+                "address": "127.0.0.1",
+                "port": chimera_port,
+                "id": WRONG_TEST_UUID,
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
             },
             "streamSettings": {
                 "network": "tcp",
@@ -811,8 +785,7 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
     });
     write_json(&xray_config_path, xray_config.clone());
     xray_config["inbounds"][0]["port"] = json!(valid_socks_port);
-    xray_config["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] =
-        json!(TEST_UUID);
+    xray_config["outbounds"][0]["settings"]["id"] = json!(TEST_UUID);
     write_json(&valid_config_path, xray_config);
 
     let mut chimera = start_chimera_with_env(
@@ -867,8 +840,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
     let (echo_addr, target_accepts) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path =
         work_dir.join("chimera-tls-vision-truncated-request.json");
@@ -902,10 +874,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -923,15 +892,11 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -1040,7 +1005,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
 async fn plain_tls_client_falls_back_to_reality_dest_on_sni_mismatch() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-sni");
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let reality_dest_addr = start_tls13_dest().await;
     let chimera_port = free_localhost_port();
     let chimera_config_path = work_dir.join("chimera-reality-fallback-sni.json");
 
@@ -1094,8 +1059,7 @@ async fn plain_tls_client_falls_back_to_reality_dest_on_sni_mismatch() {
 async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-shortid");
-    let (reality_dest_addr, dest_accepts) =
-        start_tls13_dest_with_counter(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest_with_counter().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let chimera_config_path = work_dir.join("chimera-reality-fallback-shortid.json");
@@ -1149,14 +1113,10 @@ async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -1192,8 +1152,7 @@ async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
 async fn xray_client_with_wrong_reality_sni_falls_back_to_dest() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-sni-xray");
-    let (reality_dest_addr, dest_accepts) =
-        start_tls13_dest_with_counter(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest_with_counter().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let chimera_config_path =
@@ -1248,14 +1207,10 @@ async fn xray_client_with_wrong_reality_sni_falls_back_to_dest() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -2014,11 +1969,10 @@ async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": xray_stream
             }]
@@ -2099,11 +2053,10 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -2150,7 +2103,7 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {
                 "hosts": {
                     "allowed.example": echo_ip,
@@ -2182,11 +2135,10 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -2281,7 +2233,7 @@ async fn xray_client_xhttp_domain_access_policy_allows_and_rejects_target() {
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2309,11 +2261,10 @@ async fn xray_client_xhttp_domain_access_policy_allows_and_rejects_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2407,7 +2358,7 @@ async fn xray_client_xhttp_tls_domain_access_policy_allows_and_rejects_target() 
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2435,11 +2386,10 @@ async fn xray_client_xhttp_tls_domain_access_policy_allows_and_rejects_target() 
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2549,7 +2499,7 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2577,11 +2527,10 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2661,7 +2610,7 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
 async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_target() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("vless-xhttp-reality-domain-access-policy");
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let reality_dest_addr = start_tls13_dest().await;
     let (echo_addr, accepted) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
@@ -2706,7 +2655,7 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2734,11 +2683,10 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -3223,7 +3171,7 @@ async fn xray_client_route_only_sniffed_domain_reaches_user_policy() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "userDomainAccess": signed_vless_domain_access_policy(
                 TEST_UUID,
                 "blocked.example"
@@ -3243,11 +3191,10 @@ async fn xray_client_route_only_sniffed_domain_reaches_user_policy() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -3314,7 +3261,7 @@ async fn xray_client_native_routing_user_domain_rule_allows_and_rejects_target()
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
             "outbounds": [
-                {"tag": "direct", "protocol": "freedom"},
+                loopback_tcp_freedom_outbound(&[echo_addr.port()]),
                 {"tag": "blocked", "protocol": "blackhole"}
             ],
             "routing": {
@@ -3348,11 +3295,10 @@ async fn xray_client_native_routing_user_domain_rule_allows_and_rejects_target()
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -3412,7 +3358,7 @@ async fn xray_client_vmess_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3439,11 +3385,12 @@ async fn xray_client_vmess_domain_access_policy_allows_and_rejects_target() {
             }},
             "outbounds": [{
                 "protocol": "vmess",
-                "settings": {"vnext": [{
+                "settings": {
                     "address": "127.0.0.1",
                     "port": chimera_port,
-                    "users": [{"id": TEST_UUID, "security": "auto"}]
-                }]},
+                    "id": TEST_UUID,
+                    "security": "auto"
+                },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
         }),
@@ -3808,11 +3755,10 @@ async fn xray_client_xudp_domain_access_policy_allows_and_rejects_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"},
                 "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 1}
@@ -3907,11 +3853,10 @@ async fn xray_client_remote_policy_update_reaches_new_xudp_session() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"},
                 "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 1}
@@ -4033,11 +3978,10 @@ async fn xray_client_global_xudp_end_to_end_perf_probe() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"},
                 "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 4}
@@ -4320,11 +4264,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_mkcp() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }]
@@ -4373,7 +4316,7 @@ async fn xray_client_vless_mkcp_recovers_from_loss_and_reordering() {
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
 
@@ -4395,11 +4338,10 @@ async fn xray_client_vless_mkcp_recovers_from_loss_and_reordering() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": proxy.addr.port(),
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": proxy.addr.port(),
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }]
@@ -4429,8 +4371,7 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
     let echo_addr = start_tcp_echo_server();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera.json");
     let xray_config_path = work_dir.join("xray-client.json");
@@ -4494,7 +4435,7 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
                 },
                 "streamSettings": chimera_stream
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -4510,11 +4451,10 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
             "outbounds": [{
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "security": "auto"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "security": "auto"
                 },
                 "streamSettings": xray_stream
             }]
@@ -4577,8 +4517,7 @@ async fn run_xray_client_trojan_transport_case(case: TrojanTransportCase) {
     let echo_addr = start_tcp_echo_server();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera.json");
     let xray_config_path = work_dir.join("xray-client.json");
@@ -4778,14 +4717,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_grpc() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "grpc",
@@ -4873,14 +4808,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_httpupgrade() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "httpupgrade",
@@ -5102,7 +5033,7 @@ async fn xray_hysteria2_brutal_ack_batch_trace() {
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -5230,7 +5161,7 @@ async fn xray_hysteria2_brutal_pacing_publication_trace() {
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(echo_addr.port())]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -5672,17 +5603,16 @@ fn workspace_root() -> PathBuf {
 
 fn generate_test_certificate(work_dir: &Path) -> (PathBuf, PathBuf) {
     let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
-        .expect("generate Hysteria2 interoperability RSA key");
+        .expect("generate interop RSA key");
     let cert = rcgen::CertificateParams::new(["localhost".to_string()])
-        .expect("build Hysteria2 interoperability certificate params")
+        .expect("build interop certificate params")
         .self_signed(&signing_key)
-        .expect("generate Hysteria2 interoperability certificate");
+        .expect("generate interop certificate");
     let cert_path = work_dir.join("cert.pem");
     let key_path = work_dir.join("key.pem");
-    fs::write(&cert_path, cert.pem())
-        .expect("write Hysteria2 interoperability certificate");
+    fs::write(&cert_path, cert.pem()).expect("write interop certificate");
     fs::write(&key_path, signing_key.serialize_pem())
-        .expect("write Hysteria2 interoperability private key");
+        .expect("write interop private key");
     (cert_path, key_path)
 }
 
@@ -5704,16 +5634,22 @@ fn write_json(path: &Path, value: serde_json::Value) {
     fs::write(path, content).expect("write json config");
 }
 
-fn loopback_tcp_freedom_outbound(port: u16) -> Value {
+fn loopback_tcp_freedom_outbound(ports: &[u16]) -> Value {
+    let rules: Vec<_> = ports
+        .iter()
+        .map(|port| {
+            json!({
+                "action": "allow",
+                "network": "tcp",
+                "port": port,
+                "ip": "127.0.0.1/32"
+            })
+        })
+        .collect();
     json!({
         "tag": "direct",
         "protocol": "freedom",
-        "settings": {"finalRules": [{
-            "action": "allow",
-            "network": "tcp",
-            "port": port,
-            "ip": "127.0.0.1/32"
-        }]}
+        "settings": {"finalRules": rules}
     })
 }
 
@@ -6563,13 +6499,14 @@ async fn assert_tls_handshake_to_localhost(_workspace: &Path, addr: SocketAddr) 
     tls.shutdown().await.expect("shutdown fallback TLS stream");
 }
 
-async fn start_tls13_dest(workspace: &Path) -> SocketAddr {
-    start_tls13_dest_with_counter(workspace).await.0
+async fn start_tls13_dest() -> SocketAddr {
+    start_tls13_dest_with_counter().await.0
 }
 
-async fn start_tls_echo_server(workspace: &Path) -> SocketAddr {
+async fn start_tls_echo_server() -> SocketAddr {
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::tls_server_config()));
     let listener =
         TokioTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
@@ -6606,11 +6543,10 @@ async fn start_tls_echo_server(workspace: &Path) -> SocketAddr {
     addr
 }
 
-async fn start_tls13_dest_with_counter(
-    workspace: &Path,
-) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn start_tls13_dest_with_counter() -> (SocketAddr, Arc<AtomicUsize>) {
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::reality_destination_config()));
     let listener =
         TokioTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
@@ -6631,27 +6567,6 @@ async fn start_tls13_dest_with_counter(
         }
     });
     (addr, accepted)
-}
-
-fn tls_server_config(workspace: &Path) -> RustlsServerConfig {
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
-    let cert_file = File::open(&cert_path).expect("open tls cert");
-    let key_file = File::open(&key_path).expect("open tls key");
-    let cert_chain = certs(&mut BufReader::new(cert_file))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("parse tls certs");
-    let key = private_key(&mut BufReader::new(key_file))
-        .expect("parse tls private key")
-        .expect("tls private key present");
-    RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("default TLS versions")
-    .with_no_client_auth()
-    .with_single_cert(cert_chain, key)
-    .expect("build tls server config")
 }
 
 fn tls_test_client_config() -> RustlsClientConfig {

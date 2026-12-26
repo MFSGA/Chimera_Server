@@ -19,7 +19,8 @@ async fn run_fingerprint_case(name: &str, fingerprint: &str) {
         ..VisionClientOptions::default()
     };
     let mut harness =
-        start_vision_harness(name, VisionServerOptions::default(), client).await;
+        start_vision_harness(name, target, VisionServerOptions::default(), client)
+            .await;
     harness.assert_running();
     assert_socks5_echo(
         harness.socks_addr,
@@ -56,6 +57,7 @@ async fn reality_vision_payload_boundaries_and_large_transfer() {
     let target = start_tcp_echo_server();
     let mut harness = start_vision_harness(
         "payload-boundaries",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -95,6 +97,7 @@ async fn reality_vision_domain_address_type_resolves_to_ipv4() {
     let target = start_tcp_echo_server();
     let mut harness = start_vision_harness(
         "domain-ipv4",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -125,6 +128,7 @@ async fn reality_vision_domain_target_resolves_to_ipv6() {
     };
     let mut harness = start_vision_harness(
         "domain-ipv6",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -152,6 +156,7 @@ async fn reality_vision_tls13_application_data_transition() {
     let target = start_tls_echo_server().await;
     let mut harness = start_vision_harness(
         "tls13-application-data",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -179,6 +184,7 @@ async fn reality_vision_repeated_real_tls13_sessions() {
     let target = start_tls_echo_server().await;
     let mut harness = start_vision_harness(
         "repeated-real-tls13",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -203,6 +209,7 @@ async fn reality_vision_repeated_tls13_only_sessions() {
     let target = start_tls_echo_server().await;
     let mut harness = start_vision_harness(
         "repeated-tls13-only",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -230,6 +237,7 @@ async fn reality_vision_half_close_matches_xray_server_baseline() {
     let chimera_target = start_half_close_server();
     let mut chimera = start_vision_harness(
         "half-close-chimera",
+        chimera_target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -239,7 +247,8 @@ async fn reality_vision_half_close_matches_xray_server_baseline() {
         probe_half_close(chimera.socks_addr, chimera_target, &payload);
 
     let xray_target = start_half_close_server();
-    let mut reference = start_xray_reference_harness("half-close").await;
+    let mut reference =
+        start_xray_reference_harness("half-close", xray_target).await;
     reference.server.assert_running();
     reference.client.assert_running();
     let xray_result = probe_half_close(reference.socks_addr, xray_target, &payload);
@@ -263,6 +272,7 @@ async fn reality_vision_handles_many_sequential_connections() {
     let target = start_tcp_echo_server();
     let mut harness = start_vision_harness(
         "sequential-connections",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -283,6 +293,7 @@ async fn reality_vision_handles_concurrent_connections() {
     let target = start_tcp_echo_server();
     let mut harness = start_vision_harness(
         "concurrent-connections",
+        target,
         VisionServerOptions::default(),
         VisionClientOptions::default(),
     )
@@ -322,6 +333,7 @@ async fn reality_vision_accepts_second_configured_server_name() {
     };
     let mut harness = start_vision_harness(
         "second-server-name",
+        target,
         server,
         VisionClientOptions::default(),
     )
@@ -344,6 +356,7 @@ async fn reality_vision_accepts_second_configured_short_id() {
     };
     let mut harness = start_vision_harness(
         "second-short-id",
+        target,
         server,
         VisionClientOptions::default(),
     )
@@ -365,6 +378,7 @@ async fn reality_vision_accepts_exact_client_version_bounds() {
     };
     let mut harness = start_vision_harness(
         "exact-version-bounds",
+        target,
         server,
         VisionClientOptions::default(),
     )
