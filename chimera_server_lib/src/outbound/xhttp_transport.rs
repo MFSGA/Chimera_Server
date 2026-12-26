@@ -18,6 +18,7 @@ use hyper::{
     body::Frame,
     client::conn::http2 as client_http2,
     header::{self, HeaderName, HeaderValue},
+    rt::Executor,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rand::RngExt as _;
@@ -29,7 +30,7 @@ use tokio::{
     task::AbortHandle,
     time::{Duration, Instant, sleep},
 };
-use tokio_util::io::ReaderStream;
+use tokio_util::{io::ReaderStream, sync::CancellationToken};
 
 use super::{
     OutboundXhttpClientSettings, OutboundXhttpDataPlacement, OutboundXhttpMode,
@@ -47,22 +48,39 @@ const XHTTP_PACKET_READ_CAPACITY: usize = 64 * 1024;
 type XhttpBody = UnsyncBoxBody<Bytes, io::Error>;
 
 pub(super) struct XhttpOutboundStream {
+    _tasks: XhttpTasks,
     inner: tokio::io::DuplexStream,
     shared_error: Arc<Mutex<Option<(io::ErrorKind, String)>>>,
-    connection_abort: AbortHandle,
-    downlink_abort: AbortHandle,
-    uplink_abort: AbortHandle,
-    uplink_response_abort: Option<AbortHandle>,
 }
 
-impl Drop for XhttpOutboundStream {
+enum XhttpTasks {
+    StreamUpH2(CancellationToken),
+    Separate {
+        connection_abort: AbortHandle,
+        downlink_abort: AbortHandle,
+        uplink_abort: AbortHandle,
+        uplink_response_abort: Option<AbortHandle>,
+    },
+}
+
+impl Drop for XhttpTasks {
     fn drop(&mut self) {
-        self.uplink_abort.abort();
-        if let Some(abort) = &self.uplink_response_abort {
-            abort.abort();
+        match self {
+            Self::StreamUpH2(cancel) => cancel.cancel(),
+            Self::Separate {
+                connection_abort,
+                downlink_abort,
+                uplink_abort,
+                uplink_response_abort,
+            } => {
+                uplink_abort.abort();
+                if let Some(abort) = uplink_response_abort {
+                    abort.abort();
+                }
+                downlink_abort.abort();
+                connection_abort.abort();
+            }
         }
-        self.downlink_abort.abort();
-        self.connection_abort.abort();
     }
 }
 
@@ -437,10 +455,12 @@ async fn connect_xhttp_stream_up_h3(
     Ok(XhttpOutboundStream {
         inner: app_stream,
         shared_error,
-        connection_abort,
-        downlink_abort,
-        uplink_abort,
-        uplink_response_abort: Some(uplink_response_abort),
+        _tasks: XhttpTasks::Separate {
+            connection_abort,
+            downlink_abort,
+            uplink_abort,
+            uplink_response_abort: Some(uplink_response_abort),
+        },
     })
 }
 
@@ -567,10 +587,12 @@ async fn connect_xhttp_packet_up_h3(
     Ok(XhttpOutboundStream {
         inner: app_stream,
         shared_error,
-        connection_abort,
-        downlink_abort,
-        uplink_abort,
-        uplink_response_abort: None,
+        _tasks: XhttpTasks::Separate {
+            connection_abort,
+            downlink_abort,
+            uplink_abort,
+            uplink_response_abort: None,
+        },
     })
 }
 
@@ -721,7 +743,10 @@ async fn connect_xhttp_stream_up_h2(
     let downlink_uri =
         xhttp_request_uri(settings, &authority, &session_id, &downlink_padding)?;
 
-    let mut builder = client_http2::Builder::new(TokioExecutor::new());
+    let cancel = CancellationToken::new();
+    let tasks = XhttpTasks::StreamUpH2(cancel.clone());
+    let executor = StreamUpExecutor(cancel.clone());
+    let mut builder = client_http2::Builder::new(executor.clone());
     builder.initial_stream_window_size(1024 * 1024);
     builder.initial_connection_window_size(1024 * 1024);
     let (mut sender, connection) = builder
@@ -736,17 +761,17 @@ async fn connect_xhttp_stream_up_h2(
 
     let shared_error = Arc::new(Mutex::new(None));
     let connection_error = Arc::clone(&shared_error);
-    let connection_task = tokio::spawn(async move {
+    let connection_cancel = cancel.clone();
+    executor.execute(async move {
         if let Err(error) = connection.await {
             set_xhttp_error(
                 &connection_error,
                 io::ErrorKind::ConnectionAborted,
                 format!("XHTTP outbound HTTP/2 connection failed: {error}"),
             );
+            connection_cancel.cancel();
         }
     });
-    let connection_abort = connection_task.abort_handle();
-    drop(connection_task);
 
     let get_body = Empty::<Bytes>::new()
         .map_err(|never: Infallible| match never {})
@@ -778,7 +803,6 @@ async fn connect_xhttp_stream_up_h2(
                 )
             })?;
     if downlink_response.status() != hyper::StatusCode::OK {
-        connection_abort.abort();
         return Err(io::Error::new(
             io::ErrorKind::ConnectionRefused,
             format!(
@@ -821,26 +845,19 @@ async fn connect_xhttp_stream_up_h2(
             format!("failed to build XHTTP uplink request: {error}"),
         )
     })?;
-    let uplink_response =
-        sender.send_request(uplink_request).await.map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                format!("XHTTP uplink request failed: {error}"),
-            )
-        })?;
-    if uplink_response.status() != hyper::StatusCode::OK {
-        connection_abort.abort();
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!(
-                "XHTTP uplink returned HTTP status {}",
-                uplink_response.status()
-            ),
-        ));
-    }
+    // Xray's OpenStream starts the upload without waiting for POST headers.
+    // The Portal may not flush its 200 until the first periodic padding write.
+    sender.ready().await.map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("XHTTP uplink sender closed: {error}"),
+        )
+    })?;
+    let uplink_response = sender.send_request(uplink_request);
 
     let downlink_error = Arc::clone(&shared_error);
-    let downlink_task = tokio::spawn(async move {
+    let downlink_cancel = cancel.clone();
+    executor.execute(async move {
         let mut body = downlink_response.into_body();
         while let Some(frame) = body.frame().await {
             match frame {
@@ -857,43 +874,66 @@ async fn connect_xhttp_stream_up_h2(
                         io::ErrorKind::ConnectionAborted,
                         format!("XHTTP downlink response failed: {error}"),
                     );
+                    downlink_cancel.cancel();
                     break;
                 }
             }
         }
         let _ = download_write.shutdown().await;
     });
-    let downlink_abort = downlink_task.abort_handle();
-    drop(downlink_task);
 
     let uplink_error = Arc::clone(&shared_error);
-    let uplink_task = tokio::spawn(async move {
-        let mut body = uplink_response.into_body();
-        while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(_) => {}
-                Err(error) => {
-                    set_xhttp_error(
-                        &uplink_error,
-                        io::ErrorKind::ConnectionAborted,
-                        format!("XHTTP uplink response failed: {error}"),
-                    );
-                    break;
-                }
-            }
+    executor.execute(async move {
+        if let Err(error) = drain_h2_upload_response(uplink_response.await).await {
+            set_xhttp_error(&uplink_error, error.kind(), error.to_string());
+            cancel.cancel();
         }
     });
-    let uplink_abort = uplink_task.abort_handle();
-    drop(uplink_task);
 
     Ok(XhttpOutboundStream {
         inner: app_stream,
         shared_error,
-        connection_abort,
-        downlink_abort,
-        uplink_abort,
-        uplink_response_abort: None,
+        _tasks: tasks,
     })
+}
+
+// Hyper drives both the socket and the request body in executor tasks. On
+// rejection, stop both halves of the duplex pipe, even if GET is still open
+// and the peer has stopped granting POST send capacity.
+#[derive(Clone)]
+struct StreamUpExecutor(CancellationToken);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for StreamUpExecutor {
+    fn execute(&self, future: F) {
+        tokio::spawn(self.0.clone().run_until_cancelled_owned(future));
+    }
+}
+
+async fn drain_h2_upload_response(
+    response: hyper::Result<hyper::Response<hyper::body::Incoming>>,
+) -> io::Result<()> {
+    let response = response.map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            format!("XHTTP uplink request failed: {error}"),
+        )
+    })?;
+    if response.status() != hyper::StatusCode::OK {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("XHTTP uplink returned HTTP status {}", response.status()),
+        ));
+    }
+    let mut body = response.into_body();
+    while let Some(frame) = body.frame().await {
+        frame.map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                format!("XHTTP uplink response failed: {error}"),
+            )
+        })?;
+    }
+    Ok(())
 }
 
 async fn connect_xhttp_packet_up_h2(
@@ -1046,10 +1086,12 @@ async fn connect_xhttp_packet_up_h2(
     Ok(XhttpOutboundStream {
         inner: app_stream,
         shared_error,
-        connection_abort,
-        downlink_abort,
-        uplink_abort,
-        uplink_response_abort: None,
+        _tasks: XhttpTasks::Separate {
+            connection_abort,
+            downlink_abort,
+            uplink_abort,
+            uplink_response_abort: None,
+        },
     })
 }
 
@@ -1723,11 +1765,14 @@ fn take_xhttp_error(
 }
 
 #[cfg(test)]
+mod stream_up_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
-    fn settings() -> OutboundXhttpClientSettings {
+    pub(super) fn settings() -> OutboundXhttpClientSettings {
         OutboundXhttpClientSettings {
             mode: OutboundXhttpMode::StreamUp,
             host: "example.com".to_string(),
