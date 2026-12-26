@@ -29,6 +29,22 @@ does not require it. TCP REALITY by itself does not enable QUIC or HTTP/3.
   - `zeroRttHandshake`: bool (optional, default `false`)
 - `streamSettings.tlsSettings` is required and provides the certificate/key used for QUIC.
 
+## VLESS inbound users
+
+Static VLESS inbounds accept either `settings.users` or `settings.clients`.
+A non-null `clients` array takes precedence, including `[]`. Omit `clients`
+or set it to `null` to use `users`. The lists never merge. Both can be empty
+when users are provisioned dynamically. The selected entries follow the same
+flow, reverse, email and level rules. The authentication index uses Xray UUID
+and short-ID conversion while preserving configured IDs and labels for policy
+and accounting. An inbound user cannot specify nonempty `encryption`.
+
+Chimera requires `settings.decryption` to be explicitly set to `"none"`.
+Unsupported values are rejected with the inbound tag and field name. Neither
+startup nor `--check` prints the supplied value. VLESS Encryption remains
+unsupported. Avoid duplicate case variants of user or policy keys, such as
+`clients` and `Clients`. Chimera rejects these ambiguous inputs.
+
 ## VLESS Reverse over REALITY
 
 The app feature `vless-reverse-reality` enables VLESS Reverse plus REALITY for
@@ -334,12 +350,19 @@ and reads the status transitions from `ObservatoryService.GetOutboundStatus`;
 the two tests cover the site path and RPC projection independently. Both Xray's
 `probeURL` spelling and the serialized `probeUrl` spelling are accepted.
 
-## Freedom `finalRules` subset
+## Freedom `firewall` and `finalRules` subset
 
-Freedom outbound settings support ordered `finalRules` matching `action`,
-`network`, `port`, and literal IPv4/IPv6 `ip` CIDRs. The first matching rule
-decides whether the target is allowed. `network` accepts a string, a comma-
-separated string, or an array; when omitted it follows Xray's TCP default.
+Static Freedom outbounds use `settings.firewall` when present and non-null.
+An empty array disables the configured list and retains the protocol defaults.
+Only a missing or null `firewall` selects the legacy `settings.finalRules`.
+The first matching rule decides whether to allow or block the target.
+
+**Upgrade note.** An omitted, null or empty-array `network` matches both TCP
+and UDP, also for existing `finalRules`. Set `"network": "tcp"` explicitly
+to keep a rule TCP-only. Use a single name, an array or a comma-separated
+string without spaces, such as `"tcp,udp"`. As in Xray, whitespace is part
+of each network name. Check old allow rules before upgrading.
+
 `port` accepts a number or a comma-separated string of ports/ranges. `ip`
 accepts a string or array of literal IP/CIDR strings and positive Xray GeoIP
 references (`geoip:CODE`, `ext:geoip.dat:CODE`, or
@@ -359,8 +382,9 @@ Shadowsocks inbounds. An explicit matching `allow` rule overrides that default.
 The Edge `reverse.siteToSite` map/ACL remains a separate, narrower Chimera
 extension: it maps Overlay destinations and checks the mapped LAN endpoint.
 
-This is a partial compatibility slice. IP reverse-match,
-`blockDelay`, non-default `domainStrategy`/`targetStrategy`, redirect/destination
+For static rules, unsupported `delay`, `blockDelay`, `reply` and nonempty
+`logLevel` fail configuration validation. IP reverse-match,
+non-default `domainStrategy`/`targetStrategy`, redirect/destination
 override, nonzero `userLevel`, fragment/noise, and Freedom socket/dialer settings
 fail explicitly until implemented. A denied connection is closed or its UDP
 packet dropped immediately; Xray's configurable/default delayed blackhole is

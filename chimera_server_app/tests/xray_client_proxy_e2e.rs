@@ -2003,8 +2003,18 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_tcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera and a versioned Xray client to verify Freedom finalRules"]
 async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
+    check_vless_freedom_targets("clients", "finalRules");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts Chimera and a versioned Xray client to verify users and firewall"]
+async fn xray_client_vless_users_and_freedom_firewall_allow_and_block_tcp_targets() {
+    check_vless_freedom_targets("users", "firewall");
+}
+
+fn check_vless_freedom_targets(user_field: &str, rule_field: &str) {
     let workspace = workspace_root();
-    let work_dir = create_test_dir("vless-freedom-final-rules");
+    let work_dir = create_test_dir(&format!("vless-freedom-{rule_field}"));
     let (allowed_addr, allowed_connections) = start_tcp_echo_server_with_counter();
     let (blocked_addr, blocked_connections) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
@@ -2021,7 +2031,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
                 "protocol": "vless",
                 "tag": "vless-final-rules-in",
                 "settings": {
-                    "clients": [{"id": TEST_UUID, "email": "final-rules@example.test"}],
+                    (user_field): [{"id": TEST_UUID, "email": "final-rules@example.test"}],
                     "decryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
@@ -2030,7 +2040,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
                 "tag": "direct",
                 "protocol": "freedom",
                 "settings": {
-                    "finalRules": [{
+                    (rule_field): [{
                         "action": "allow",
                         "network": "tcp",
                         "port": allowed_addr.port(),
@@ -2071,7 +2081,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
     wait_for_tcp(socks_addr);
     xray.assert_running();
 
-    assert_socks5_echo(socks_addr, allowed_addr, b"finalRules allowed target");
+    assert_socks5_echo(socks_addr, allowed_addr, b"freedom allowed target");
     assert_eq!(allowed_connections.load(Ordering::SeqCst), 1);
     assert_socks5_echo_does_not_succeed(socks_addr, blocked_addr);
     assert_eq!(blocked_connections.load(Ordering::SeqCst), 0);
