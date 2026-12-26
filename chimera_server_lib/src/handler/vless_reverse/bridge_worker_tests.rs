@@ -705,6 +705,176 @@ async fn mux_server_keeps_physical_worker_alive_for_closed_logical_routes() {
 }
 
 #[tokio::test]
+async fn bridge_tcp_drains_responses_while_target_write_is_blocked() {
+    // Both peers must be able to send more than the target socket can hold
+    // before reading. Exercise both the initial NEW and subsequent KEEP.
+    for initial in [true, false] {
+        let (stream, mut target) = duplex(4);
+        let (tx, rx) = mpsc::channel(2);
+        let (outbound, mut frames) = mpsc::channel(1);
+        let sessions = super::SessionRoutes::default();
+        sessions.lock().unwrap().insert(1, tx.clone());
+        let request = Bytes::from_static(b"request");
+        let first = if initial {
+            request.clone()
+        } else {
+            tx.try_send(super::InboundEvent::Data {
+                payload: request.clone(),
+                target: None,
+            })
+            .unwrap();
+            Bytes::new()
+        };
+        tx.try_send(super::InboundEvent::HalfClose).unwrap();
+        let relay = super::run_tcp_session(
+            1,
+            Box::new(ReverseSessionStream::new(stream)),
+            first,
+            rx,
+            tx.downgrade(),
+            outbound,
+            sessions.clone(),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        );
+        let peer = async {
+            target.write_all(b"response").await.unwrap();
+            target.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            target.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, request);
+        };
+        let portal = async {
+            let mut reply = Vec::new();
+            while let Some(bytes) = frames.recv().await {
+                let frame = read_frame(&mut &bytes[..]).await.unwrap();
+                assert_eq!(frame.metadata.session_id, 1);
+                if frame.metadata.status == SessionStatus::End {
+                    assert!(frame.metadata.option.has_half_close());
+                    assert_eq!(reply, b"response");
+                    return;
+                }
+                assert_eq!(frame.metadata.status, SessionStatus::Keep);
+                reply.extend_from_slice(&frame.payload);
+            }
+            panic!("missing TCP half-close");
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(relay, peer, portal)
+        })
+        .await
+        .expect("one blocked direction prevented the other from draining");
+        assert!(sessions.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
+    let (stream, mut target) = duplex(4);
+    let (tx, rx) = mpsc::channel(2);
+    let (outbound, mut frames) = mpsc::channel(1);
+    let sessions = super::SessionRoutes::default();
+    sessions.lock().unwrap().insert(1, tx.clone());
+    let slots = Arc::new(Semaphore::new(1));
+    let relay = super::run_tcp_session(
+        1,
+        Box::new(ReverseSessionStream::new(stream)),
+        Bytes::new(),
+        rx,
+        tx.downgrade(),
+        outbound,
+        sessions.clone(),
+        tokio_util::sync::CancellationToken::new(),
+        Some(slots.clone().try_acquire_owned().unwrap()),
+    );
+    tokio::pin!(relay);
+    tx.try_send(super::InboundEvent::HalfClose).unwrap();
+    assert!(futures::poll!(&mut relay).is_pending());
+    assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(slots.available_permits(), 0);
+    tx.try_send(super::InboundEvent::HalfClose).unwrap();
+    assert!(futures::poll!(&mut relay).is_pending());
+    super::end_session(1, &sessions).await;
+    let (replacement, _rx) = mpsc::channel(1);
+    sessions.lock().unwrap().insert(1, replacement.clone());
+    timeout(Duration::from_secs(2), &mut relay).await.unwrap();
+    assert_eq!(slots.available_permits(), 1);
+    assert!(sessions.lock().unwrap()[&1].same_channel(&replacement));
+    assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bridge_tcp_cancellation_interrupts_blocked_target_and_mux_writes() {
+    let (stream, mut target) = duplex(1);
+    let (tx, rx) = mpsc::channel(1);
+    let (outbound, _frames) = mpsc::channel(1);
+    outbound.try_send(Bytes::new()).unwrap();
+    let sessions = super::SessionRoutes::default();
+    sessions.lock().unwrap().insert(1, tx.clone());
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    target.write_all(b"r").await.unwrap();
+    let relay = super::run_tcp_session(
+        1,
+        Box::new(ReverseSessionStream::new(stream)),
+        Bytes::from_static(b"ab"),
+        rx,
+        tx.downgrade(),
+        outbound,
+        sessions.clone(),
+        cancellation.clone(),
+        None,
+    );
+    tokio::pin!(relay);
+    assert!(futures::poll!(&mut relay).is_pending());
+    cancellation.cancel();
+    timeout(Duration::from_secs(2), &mut relay).await.unwrap();
+    assert!(sessions.lock().unwrap().is_empty());
+    let mut received = Vec::new();
+    target.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, b"a");
+}
+
+#[tokio::test]
+async fn bridge_tcp_failed_keep_reports_error_end() {
+    let (stream, target) = duplex(1);
+    let (tx, rx) = mpsc::channel(1);
+    let (outbound, mut frames) = mpsc::channel(2);
+    let sessions = super::SessionRoutes::default();
+    sessions.lock().unwrap().insert(1, tx.clone());
+    let relay = super::run_tcp_session(
+        1,
+        Box::new(ReverseSessionStream::new(stream)),
+        Bytes::new(),
+        rx,
+        tx.downgrade(),
+        outbound,
+        sessions.clone(),
+        tokio_util::sync::CancellationToken::new(),
+        None,
+    );
+    tokio::pin!(relay);
+    assert!(futures::poll!(&mut relay).is_pending());
+    tx.try_send(super::InboundEvent::Data {
+        payload: Bytes::from_static(b"ab"),
+        target: None,
+    })
+    .unwrap();
+    assert!(futures::poll!(&mut relay).is_pending());
+    drop(target);
+    timeout(Duration::from_secs(2), &mut relay).await.unwrap();
+    let mut errors = 0;
+    while let Ok(bytes) = frames.try_recv() {
+        let frame = read_frame(&mut &bytes[..]).await.unwrap();
+        assert_eq!(frame.metadata.status, SessionStatus::End);
+        if frame.metadata.option == FrameOption::default().with_error() {
+            errors += 1;
+        }
+    }
+    assert_eq!(errors, 1);
+    assert!(sessions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn mux_tcp_relay_repeatedly_returns_final_data_after_client_half_close() {
     const ITERATIONS: usize = 16;
 
