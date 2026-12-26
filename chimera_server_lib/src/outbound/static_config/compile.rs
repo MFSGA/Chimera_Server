@@ -117,12 +117,22 @@ pub(crate) fn compile_static_outbound(
     let (proxy_settings_type, proxy_settings_value) = match protocol.as_str() {
         "freedom" => {
             let config = match item.settings.as_ref() {
-                Some(settings) => settings.deserialize().map_err(|error| {
-                    format!(
-                        "invalid freedom outbound {} settings: {error}",
-                        item.tag
+                Some(settings) => {
+                    let mut value = settings.0.clone();
+                    crate::config::normalize_xray_fields(
+                        &mut value,
+                        &["firewall", "finalRules"],
                     )
-                })?,
+                    .map_err(|field| {
+                        format!(
+                            "freedom outbound {} has duplicate {field}",
+                            item.tag
+                        )
+                    })?;
+                    serde_json::from_value(value).map_err(|_| {
+                        format!("invalid freedom outbound {} settings", item.tag)
+                    })?
+                }
                 None => StaticFreedomConfig::default(),
             };
             for (field, value) in &config.other_settings {
@@ -156,6 +166,11 @@ pub(crate) fn compile_static_outbound(
                     item.tag
                 ));
             }
+            // Xray falls back to finalRules only for a nil firewall, never for [].
+            let (field, rules) = match config.firewall {
+                Some(rules) => ("firewall", rules),
+                None => ("finalRules", config.final_rules.unwrap_or_default()),
+            };
             let payload = FreedomConfigPayload {
                 domain_strategy: 0,
                 destination_override: None,
@@ -165,8 +180,7 @@ pub(crate) fn compile_static_outbound(
                 noises: Vec::new(),
                 final_rules:
                     super::super::freedom_rules::compile_static_final_rules(
-                        config.final_rules.as_deref().unwrap_or_default(),
-                        &item.tag,
+                        rules, &item.tag, field,
                     )?,
             };
             (

@@ -958,6 +958,107 @@ fn static_freedom_outbound_compiles_literal_final_rules_and_rejects_ignored_fiel
 }
 
 #[test]
+fn freedom_firewall_takes_precedence_even_when_empty() {
+    let allow = serde_json::json!({"action": "allow"});
+    let block = serde_json::json!({"action": "block"});
+    for (settings, expected) in [
+        (serde_json::json!({"firewall": [block]}), Some(false)),
+        (
+            serde_json::json!({"Firewall": [{"action":"block","IP":"192.0.2.1/32"},allow]}),
+            Some(true),
+        ),
+        (
+            serde_json::json!({"firewall": [{"action":"allow","network":" tcp"},block]}),
+            Some(false),
+        ),
+        (
+            serde_json::json!({"firewall": [block, allow], "finalRules": [allow]}),
+            Some(false),
+        ),
+        (
+            serde_json::json!({"firewall": [allow], "finalRules": [block]}),
+            Some(true),
+        ),
+        (
+            serde_json::json!({"firewall": [], "finalRules": [block]}),
+            None,
+        ),
+        (
+            serde_json::json!({"firewall": null, "finalRules": [block]}),
+            Some(false),
+        ),
+        (serde_json::json!({"finalRules": [allow]}), Some(true)),
+        (
+            serde_json::json!({"firewall": null, "finalRules": null}),
+            None,
+        ),
+    ] {
+        let item: OutboundItem = serde_json::from_value(serde_json::json!({
+            "protocol": "freedom", "tag": "direct", "settings": settings
+        }))
+        .unwrap();
+        let outbound = compile_static_outbound(&item).unwrap();
+        let (_, rules) = super::decode::decode_freedom_settings(&outbound).unwrap();
+        assert_eq!(rules.is_empty(), expected.is_none(), "{settings}");
+        for network in [2, 3] {
+            // The same loopback destination is allowed by default for
+            // Dokodemo and blocked by default for VLESS Reverse.
+            for (protocol, default) in
+                [("dokodemo-door", true), ("vless-reverse", false)]
+            {
+                assert_eq!(
+                    super::freedom_rules::allows(
+                        &rules,
+                        Some(protocol),
+                        network,
+                        "127.0.0.1".parse().unwrap(),
+                        443
+                    ),
+                    expected.unwrap_or(default),
+                    "{settings} network={network} protocol={protocol}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_firewall_never_falls_back_to_legacy_rules() {
+    for (rule, field) in [
+        (serde_json::json!({"action":"deny"}), "action"),
+        (
+            serde_json::json!({"action":"block","ip":"127.0.0.1","IP":"::1"}),
+            "ip",
+        ),
+        (serde_json::json!({"action":"block","port":65536}), "port"),
+        (serde_json::json!({"action":"block","delay":"1-5"}), "delay"),
+        (
+            serde_json::json!({"action":"block","blockDelay":"1-5"}),
+            "blockDelay",
+        ),
+        (
+            serde_json::json!({"action":"block","reply":{"type":"http"}}),
+            "reply",
+        ),
+        (
+            serde_json::json!({"action":"block","logLevel":"debug"}),
+            "logLevel",
+        ),
+    ] {
+        let item: OutboundItem = serde_json::from_value(serde_json::json!({
+            "protocol":"freedom", "tag":"edge", "settings": {
+                "firewall":[{"action":"allow"},rule], "finalRules":[{"action":"allow"}]
+            }
+        })).unwrap();
+        let error = compile_static_outbound(&item).expect_err("invalid firewall");
+        assert!(
+            error.contains(&format!("edge firewall[1].{field}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn published_freedom_settings_share_compiled_final_rules() {
     let outbound = freedom_outbound_with_final_rules(
         "direct",

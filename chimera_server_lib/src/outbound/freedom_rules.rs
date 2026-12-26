@@ -78,26 +78,42 @@ impl FreedomFinalRule {
 }
 
 pub(super) fn compile_static_final_rules(
-    raw_rules: &[Value],
+    raw_rules: impl IntoIterator<Item = Value>,
     outbound_tag: &str,
+    field: &str,
 ) -> Result<Vec<FreedomFinalRulePayload>, String> {
     raw_rules
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(index, raw)| {
-            let path =
-                format!("freedom outbound {outbound_tag} finalRules[{index}]");
+        .map(|(index, mut raw)| {
+            let path = format!("freedom outbound {outbound_tag} {field}[{index}]");
+            crate::config::normalize_xray_fields(
+                &mut raw,
+                &[
+                    "action",
+                    "network",
+                    "port",
+                    "ip",
+                    "delay",
+                    "blockDelay",
+                    "reply",
+                    "logLevel",
+                ],
+            )
+            .map_err(|field| format!("{path}.{field} is duplicated"))?;
             let object = raw
                 .as_object()
                 .ok_or_else(|| format!("{path} must be an object"))?;
 
-            if object
-                .get("blockDelay")
-                .is_some_and(|value| !value.is_null())
-            {
-                return Err(format!(
-                    "{path}.blockDelay is recognized but not implemented"
-                ));
+            for option in ["delay", "blockDelay", "reply", "logLevel"] {
+                if let Some(value) = object.get(option).filter(|v| !v.is_null()) {
+                    if option == "logLevel" && value.as_str() == Some("") {
+                        continue;
+                    }
+                    return Err(format!(
+                        "{path}.{option} is recognized but not implemented"
+                    ));
+                }
             }
 
             let action = match object
@@ -331,13 +347,13 @@ fn is_xray_private_ip(address: IpAddr) -> bool {
 
 fn parse_networks(value: Option<&Value>, path: &str) -> Result<Vec<i32>, String> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
-        // Xray's NetworkList.Build defaults an omitted network field to TCP.
-        return Ok(vec![2]);
+        // Freedom only builds a NetworkList when provided. No filter matches all networks.
+        return Ok(Vec::new());
     };
     let names = parse_string_list(value, &format!("{path}.network"))?;
     Ok(names
         .into_iter()
-        .map(|name| match name.trim().to_ascii_lowercase().as_str() {
+        .map(|name| match name.to_ascii_lowercase().as_str() {
             "tcp" => 2,
             "udp" => 3,
             "unix" => 4,
@@ -529,10 +545,7 @@ fn parse_ip_rule_values(
 
 fn parse_string_list(value: &Value, field: &str) -> Result<Vec<String>, String> {
     match value {
-        Value::String(value) => Ok(value
-            .split(',')
-            .map(|item| item.trim().to_string())
-            .collect()),
+        Value::String(value) => Ok(value.split(',').map(str::to_owned).collect()),
         Value::Array(values) => values
             .iter()
             .map(|value| {
@@ -556,13 +569,14 @@ mod tests {
 
     fn rule(action: i32, network: i32, port: u32, ip: &str) -> FreedomFinalRule {
         let compiled = compile_static_final_rules(
-            &[serde_json::json!({
+            [serde_json::json!({
                 "action": if action == 0 { "allow" } else { "block" },
                 "network": if network == 2 { "tcp" } else { "udp" },
                 "port": port,
                 "ip": ip,
             })],
             "test",
+            "finalRules",
         )
         .unwrap();
         decode_final_rules(&compiled, "test").unwrap().remove(0)
@@ -613,9 +627,10 @@ mod tests {
     }
 
     #[test]
-    fn omitted_network_defaults_to_tcp_but_explicit_empty_network_is_all() {
+    fn omitted_and_empty_network_match_both_tcp_and_udp() {
         let compile = |rule| {
-            let payload = compile_static_final_rules(&[rule], "direct").unwrap();
+            let payload =
+                compile_static_final_rules([rule], "direct", "finalRules").unwrap();
             decode_final_rules(&payload, "direct").unwrap()
         };
         let omitted = compile(serde_json::json!({
@@ -629,8 +644,20 @@ mod tests {
             "203.0.113.7".parse().unwrap(),
             80,
         ));
-        assert!(!allows(
+        assert!(allows(
             &omitted,
+            Some("vless-reverse"),
+            3,
+            "203.0.113.7".parse().unwrap(),
+            80,
+        ));
+
+        let tcp_only = compile(serde_json::json!({
+            "action": "allow",
+            "network": "tcp",
+        }));
+        assert!(!allows(
+            &tcp_only,
             Some("vless-reverse"),
             3,
             "203.0.113.7".parse().unwrap(),
@@ -667,7 +694,8 @@ mod tests {
                 "reverse-match",
             ),
         ] {
-            let error = compile_static_final_rules(&[rule], "direct").unwrap_err();
+            let error = compile_static_final_rules([rule], "direct", "finalRules")
+                .unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
     }
