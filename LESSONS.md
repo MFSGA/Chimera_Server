@@ -390,6 +390,7 @@
 - 回归验证：GitHub workflow 中 VLESS TCP、gRPC、HTTPUpgrade 三条精确 ignored 测试全部通过；本地使用同一固定版本 Xray 的这三项及额外 VLESS WebSocket TLS 用例也分别通过。Xray client：26.7.28；`ref/xray-core`：`701af60772cda123492f86e383e1fdba066614a9`。workflow：[39078597338](https://github.com/MFSGA/Chimera_Server/actions/runs/39078597338)。
 - 重复事件：2026-12-02 本地执行 Trojan TCP/UDP 域名策略 ignored 测试时，在 TCP echo 阶段遇到 EOF，尚未到 UDP；测试原配置没有为两个回环 fixture 指定 Freedom allow。参照既有默认规则后，仅添加该测试 TCP/UDP 随机端口与 `127.0.0.1/32` 的 allow，同一命令在 Xray 26.9.9 下通过允许与拒绝场景。此次未在原提交单独重建基线或抓取拒绝日志；测试配置缺口与修正前后结果支持上述判断。命令：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_trojan_domain_access_policy_allows_and_rejects_target -- --ignored --exact`。
 - 重复事件（2026-12-04 UTC）：在 `217fd55` 使用 Xray 26.9.9 运行 HY2 Brutal trace、VLESS 和 XHTTP 域名策略 ignored 测试时，多个 TCP 回显先后遇到 EOF 或 reset；这些 fixture 同样没有为本地目标配置 Freedom allow。仅在临时配置允许回环 TCP 后，两个 Brutal trace 均通过；XHTTP/3 转发也恢复，但继承的 `RUST_LOG=warn` 屏蔽了测试要断言的 info 审计事件。修复将许可限定为 `127.0.0.1/32` 和各自的 echo 端口，并在需要断言审计日志的三个用例中显式设置 `RUST_LOG=info`；生产默认规则未改。复验以外部 `RUST_LOG=warn`、Xray 26.9.9 和基于同一代码的 release 服务端运行 VLESS、四种 XHTTP 用例（5/5 通过），并以诊断 feature 构建运行两个 HY2 Brutal trace（2/2 通过，包括用户态 UDP 丢包）。完整命令和基线见 `examples/xray-compatible/README.md` 的 2026-12-05 复验记录。
+- 2026-12-25 UTC 在 `2b5f07f` 复现同类问题。TLS Vision 的正确 UUID 用例漏放行两个本地回显端口。对照实验中只允许正确的 TCP 目标端口即可回显，改错端口后再次失败。改用逐例生成并固定指纹的证书，限定测试出站的回环地址与实际端口。设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e tls_vision -- --ignored --test-threads=1`，Xray 26.12.22 与 26.7.28 均通过正向、错误 UUID 和截断恢复用例。
 - 是否提议升级为强制规则：否；通过显式测试配置即可避免。
 
 ### LESSON-20261016-001: 自动合并策略范围误设为所有同仓 PR
@@ -491,3 +492,17 @@
 - 回归验证：`cargo +1.101.0 fmt --all -- --check` 和 `cargo +1.101.0 clippy --workspace --all-targets --all-features --locked -- -D warnings`。
 - 重复事件：无已知关联事件。
 - 是否提议升级为强制规则：否。
+
+### LESSON-20261225-002 互通测试需核实客户端配置与实际传输
+
+- 发现日期为 2026-12-25 UTC，基线为 `2b5f07f`。测试配置修复已在 Linux 回环环境验证。
+- Xray 26.12.22 拒绝 VLESS 和 VMess 的嵌套 `settings.vnext`。4 项反向代理用例因客户端没有启动而等待监听超时。相同目标和用户使用扁平 `settings` 后全部通过。两种协议的扁平配置也通过了 26.7.28 的 `xray run -test`。
+- Chimera Bridge 到 Xray Portal 的 H3 用例原先探测 TCP 端口，双方 ALPN 都写成了 `h2`。改为 UDP 和 `h3` 后从 Portal 日志确认 QUIC 监听。强杀 Portal 后要等 QUIC 检测空闲，测试端协商 5 秒超时，保留 12 秒就绪断言。默认配置的单独探针恢复时间约 32 秒。
+- 复测时显式设置 `XRAY_BIN`，核对进程启动和传输日志，避免把缺少客户端时提前返回视为互通成功。执行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- h3 --test-threads=1` 可复现 H3 组，7 项通过。当次 H2 方向有 3 项就绪超时，后续修复详见[兼容性记录](examples/xray-compatible/README.md#reverse-xhttp-retest-on-2026-12-25)。
+
+### LESSON-20261226-001 反向代理的上传启动与双向背压
+
+- 在 `2b5f07f` 上使用 Xray 26.12.22 作为 Portal，HTTP/2 `stream-up` 的普通、混淆和来源转发三项都超过了 12 秒就绪时限。固定 `scStreamUpServerSecs` 为 20 秒时，旧实现发出 POST 请求头约 20 秒后才发第一帧 DATA。
+- Xray 的 `transport/internet/splithttp/hub.go` 可以在首次写入填充时才把响应头发到网络。旧 Bridge 等待上传响应后才把流交给 VLESS，首包因此依赖填充定时器。参考同目录 `client.go` 的 `OpenStream`，提交 POST 后立即允许写入，后台校验响应并持续读取填充。拒绝、复位或丢弃流时，连接和请求体任务一起退出。
+- 单独检查持续回显时还发现，Bridge 在目标写入阻塞时停止读取回包。四字节双工缓冲可以脱离网络复现旧实现的超时。参照 Xray 的 `proxy/freedom/freedom.go`，两个方向在同一个会话任务内并发推进，保留有界队列和半关闭语义。终止任务时只回收属于本会话的路由。
+- 运行 `cargo test --locked -p chimera_server_lib --lib -- bridge_worker::tests:: outbound::xhttp_transport::` 可检查调度、错误和清理，31 项通过。让 `XRAY_BIN` 指向对应版本的官方程序后，运行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- --test-threads=1` 可复测完整矩阵。本次先分四组执行全部 37 项，再直接用 Cargo 配合 `--test-threads=3` 运行整个目标，两次均通过 37 项。验证启动时应同时核对请求头、首帧 DATA 和响应头的先后顺序，持续传输另测双向背压。
