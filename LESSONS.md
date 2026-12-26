@@ -532,3 +532,9 @@
 - 用官方 Xray 26.12.22 检查 VLESS/mKCP，旧标准版和仅协议版 Release 都是 0/24 次回显成功，调试构建通过 24/24。原有分段单测在 Release 下实际生成 0 段，预期 3 段。
 - `debug_assert!` 包含了有副作用的 `push_payload`。移除调试断言时也移除了入队操作。修复后先执行操作，只对返回值做调试断言。
 - 运行 `cargo test --locked --release -p chimera_mkcp --features runtime --lib`，17 项通过。再用真实客户端验证两个修复版本各 24/24 次回显成功。
+
+### LESSON-20261226-006 Shadowsocks 2022 响应头需要一起提交
+
+- 本机 SS2022 AES-128-GCM 的 24 项时序用例中，旧标准版和仅协议版均只通过 11 项，Go Xray 26.12.22 服务端通过 24 项。目标已收到数据，客户端却看到 EOF。
+- Xray 的 `proxy/shadowsocks_2022/stream.go` 中 `ReadTCPResponse` 一次读取盐和固定头。原实现将盐、头和标签拆成多次写入。首响应改为预留头部后原位组帧，再一次提交，保持认证与后续流处理不变。TCP 仍可能发生短读。
+- 运行 `cargo test --locked -p chimera_server_lib --lib first_response_is_submitted_as_one_frame` 验证空、最小、普通和最大载荷；两个修复版 Release 对同一客户端各通过 24/24 次时序测试。
