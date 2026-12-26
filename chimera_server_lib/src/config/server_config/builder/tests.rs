@@ -1742,6 +1742,101 @@ fn vless_reverse_current_slice_rejects_nonempty_flow() {
 
 #[cfg(feature = "vless")]
 #[test]
+fn vless_users_alias_preserves_identity_and_explicit_clients_priority() {
+    let user = serde_json::json!({
+        "id": "3ac9b383-75a1-431c-8184-106c80eb2273", "email": "first", "level": 7
+    });
+    let client = serde_json::json!({
+        "id": "e041e73e-a0a0-49f5-9754-6401aa621fb7", "email": "second", "level": 9
+    });
+    for (mut settings, expected) in [
+        (serde_json::json!({"users":[user]}), Some(&user)),
+        (
+            serde_json::json!({"users":[user], "clients":null}),
+            Some(&user),
+        ),
+        (
+            serde_json::json!({"users":[user], "clients":[client]}),
+            Some(&client),
+        ),
+        (
+            serde_json::json!({"users":[{}], "clients":[client]}),
+            Some(&client),
+        ),
+        (serde_json::json!({"users":[user], "clients":[]}), None),
+        (serde_json::json!({"users":[user], "Clients":[]}), None),
+        (serde_json::json!({"Users":[user]}), Some(&user)),
+        (serde_json::json!({"users":null, "clients":null}), None),
+    ] {
+        settings["decryption"] = serde_json::json!("none");
+        let config =
+            ServerConfig::try_from(vless_settings_inbound(settings)).unwrap();
+        let ServerProxyConfig::Vless { users, .. } = config.protocol else {
+            panic!("expected VLESS");
+        };
+        if let Some(expected) = expected {
+            assert_eq!(users.len(), 1);
+            assert_eq!(users[0].user_id, expected["id"]);
+            assert_eq!(users[0].user_label, expected["email"]);
+            assert_eq!(users[0].user_level, expected["level"]);
+        } else {
+            assert!(users.is_empty());
+        }
+    }
+}
+
+#[cfg(feature = "vless")]
+fn vless_settings_inbound(settings: serde_json::Value) -> InboudItem {
+    serde_json::from_value(serde_json::json!({
+        "listen":"127.0.0.1", "port":443, "tag":"vless-config-test",
+        "protocol":"vless", "settings":settings
+    }))
+    .unwrap()
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_invalid_user_list_fails_instead_of_falling_back() {
+    let id = "3ac9b383-75a1-431c-8184-106c80eb2273";
+    for mut settings in [
+        serde_json::json!({"users":[[id]]}),
+        serde_json::json!({"users":[{"id":""}]}),
+        serde_json::json!({"users":[{"id":format!("z{id}")}]}),
+        serde_json::json!({"users":[{"id":"+ac9b383-75a1-431c-8184-106c80eb2273"}]}),
+        serde_json::json!({"users":[{"id":id, "encryption":"none"}]}),
+        serde_json::json!({"clients":[{"id":id, "Encryption":"none"}]}),
+        serde_json::json!({"users":[{"id":id}], "clients":[], "Clients":null}),
+        serde_json::json!({"users":[{}]}),
+        serde_json::json!({"users":"invalid"}),
+        serde_json::json!({"clients":[{}], "users":[]}),
+        serde_json::json!({"clients":{}, "users":[]}),
+    ] {
+        settings["decryption"] = serde_json::json!("none");
+        assert!(ServerConfig::try_from(vless_settings_inbound(settings)).is_err());
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_invalid_decryption_errors_never_include_the_value() {
+    for value in [
+        serde_json::json!("Private-Value"),
+        serde_json::json!(987654321),
+        serde_json::json!(["Private-Value"]),
+        serde_json::json!({"secret":"Private-Value"}),
+    ] {
+        let inbound =
+            vless_settings_inbound(serde_json::json!({"decryption":value}));
+        let message = ServerConfig::try_from(inbound).unwrap_err().to_string();
+        assert!(!message.to_ascii_lowercase().contains("private-value"));
+        assert!(!message.contains("987654321"));
+        assert!(message.contains("vless-config-test"));
+        assert!(message.contains("settings.decryption"));
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
 fn vless_builder_accepts_empty_clients() {
     let inbound: InboudItem = serde_json::from_value(serde_json::json!({
         "listen": "127.0.0.1",
@@ -2077,7 +2172,7 @@ fn vless_builder_rejects_unknown_settings_flow() {
         .expect_err("unsupported vless settings flow should fail validation");
     assert!(
         err.to_string()
-            .contains("vless clients.flow doesn't support xtls-rprx-vision-udp443")
+            .contains("vless settings.flow doesn't support xtls-rprx-vision-udp443")
     );
 }
 

@@ -1522,7 +1522,10 @@ pub(crate) fn parse_xray_uuid(value: &str) -> Result<[u8; 16], String> {
         if source.first() == Some(&b'-') {
             source = &source[1..];
         }
-        if source.len() < group_len {
+        // from_str_radix also accepts a leading '+', unlike Go's hex.Decode.
+        if source.len() < group_len
+            || !source[..group_len].iter().all(u8::is_ascii_hexdigit)
+        {
             return Err("invalid VLESS UUID".to_string());
         }
         for pair in source[..group_len].as_chunks::<2>().0 {
