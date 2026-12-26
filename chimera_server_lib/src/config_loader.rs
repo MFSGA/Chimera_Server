@@ -1,7 +1,10 @@
 use std::{
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
+
+#[cfg(all(feature = "remote-config", unix))]
+use std::io::Write;
 
 use crate::{Error, config::def::LiteralConfig};
 
@@ -57,12 +60,19 @@ fn load_external_config_source(source: &str) -> Result<String, Error> {
             std::io::stdin().read_to_string(&mut content)?;
             Ok(content)
         }
+        #[cfg(feature = "remote-config")]
         _ if source.starts_with("http+unix://") => {
             fetch_unix_socket_http_content(source)
         }
+        #[cfg(feature = "remote-config")]
         _ if source.starts_with("http://") || source.starts_with("https://") => {
             fetch_http_content(source)
         }
+        #[cfg(not(feature = "remote-config"))]
+        _ => Err(Error::InvalidConfig(
+            "remote configuration requires the \"remote-config\" feature".into(),
+        )),
+        #[cfg(feature = "remote-config")]
         _ => Err(Error::InvalidConfig(format!(
             "unsupported external config source: {}",
             safe_config_source_label(source)
@@ -70,6 +80,7 @@ fn load_external_config_source(source: &str) -> Result<String, Error> {
     }
 }
 
+#[cfg(feature = "remote-config")]
 fn safe_config_source_label(source: &str) -> String {
     if source == "stdin:" {
         return source.to_string();
@@ -91,6 +102,7 @@ fn safe_config_source_label(source: &str) -> String {
     "<redacted config source>".to_string()
 }
 
+#[cfg(feature = "remote-config")]
 fn fetch_http_content(target: &str) -> Result<String, Error> {
     // Preserve the historical config-loader behavior when reqwest's gzip
     // support is enabled for Xray Hysteria reverse-proxy compatibility.
@@ -139,7 +151,7 @@ pub(crate) fn parse_config_content(
     chimera_server_config::parse_config_content(content, format)
 }
 
-#[cfg(unix)]
+#[cfg(all(feature = "remote-config", unix))]
 fn fetch_unix_socket_http_content(target: &str) -> Result<String, Error> {
     use std::os::unix::net::UnixStream;
 
@@ -175,13 +187,14 @@ fn fetch_unix_socket_http_content(target: &str) -> Result<String, Error> {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(all(feature = "remote-config", not(unix)))]
 fn fetch_unix_socket_http_content(target: &str) -> Result<String, Error> {
     Err(Error::InvalidConfig(format!(
         "http+unix config source is not supported on this platform: {target}"
     )))
 }
 
+#[cfg(feature = "remote-config")]
 fn parse_unix_socket_target(target: &str) -> Result<(PathBuf, String), Error> {
     let path = target.strip_prefix("http+unix://").ok_or_else(|| {
         Error::InvalidConfig(format!("invalid config source: {target}"))
@@ -209,6 +222,7 @@ fn parse_unix_socket_target(target: &str) -> Result<(PathBuf, String), Error> {
     Ok((socket_path, http_path))
 }
 
+#[cfg(feature = "remote-config")]
 fn split_http_response(response: &[u8]) -> Result<(&str, &[u8]), Error> {
     let header_end = response
         .windows(4)
@@ -227,6 +241,7 @@ fn split_http_response(response: &[u8]) -> Result<(&str, &[u8]), Error> {
     Ok((headers, &response[header_end + 4..]))
 }
 
+#[cfg(feature = "remote-config")]
 fn parse_http_status(headers: &str) -> Result<u16, Error> {
     let status = headers
         .lines()
@@ -245,6 +260,7 @@ fn parse_http_status(headers: &str) -> Result<u16, Error> {
     })
 }
 
+#[cfg(feature = "remote-config")]
 fn is_chunked_response(headers: &str) -> bool {
     headers.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -252,6 +268,7 @@ fn is_chunked_response(headers: &str) -> bool {
     })
 }
 
+#[cfg(feature = "remote-config")]
 fn decode_chunked_body(mut body: &[u8]) -> Result<Vec<u8>, Error> {
     let mut decoded = Vec::new();
 
@@ -323,10 +340,31 @@ fn expand_env_placeholders(input: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFormat, decode_chunked_body, expand_env_placeholders,
-        is_external_config_source, parse_config_content, parse_unix_socket_target,
-        safe_config_source_label,
+        ConfigFormat, expand_env_placeholders, is_external_config_source,
+        parse_config_content,
     };
+    #[cfg(feature = "remote-config")]
+    use super::{
+        decode_chunked_body, parse_unix_socket_target, safe_config_source_label,
+    };
+
+    #[cfg(not(feature = "remote-config"))]
+    #[test]
+    fn rejects_remote_urls_without_echoing_them_or_opening_a_socket() {
+        for source in [
+            "https://user:secret@localhost/",
+            "http://localhost/?secret",
+            "http+unix:///secret.sock/",
+        ] {
+            let error = super::parse_config_source(source, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("remote-config") && !error.contains("secret"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn literal_config_parse_errors_keep_public_error_type() {
@@ -516,6 +554,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "remote-config")]
     #[test]
     fn parses_unix_socket_target() {
         let (socket, path) = parse_unix_socket_target(
@@ -527,6 +566,7 @@ mod tests {
         assert_eq!(path, "/internal/get-config?token=abc");
     }
 
+    #[cfg(feature = "remote-config")]
     #[test]
     fn decodes_chunked_response_body() {
         let body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
@@ -546,6 +586,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "remote-config")]
     #[test]
     fn safe_config_source_label_redacts_credentials_and_paths() {
         assert_eq!(
@@ -568,5 +609,6 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "remote-config")]
     use std::path::PathBuf;
 }

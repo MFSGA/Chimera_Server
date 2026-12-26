@@ -91,6 +91,7 @@ fn normalize_xhttp_uplink_chunk_size(
     Ok((from.min(to), from.max(to)))
 }
 
+#[cfg(any(test, feature = "monitoring"))]
 pub(super) fn decode_freedom_proxy_protocol(
     outbound: &OutboundSummary,
 ) -> std::io::Result<u32> {

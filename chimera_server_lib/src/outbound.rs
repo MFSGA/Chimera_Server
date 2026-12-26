@@ -19,6 +19,8 @@ mod wire;
 #[cfg(feature = "tls")]
 mod xhttp_transport;
 
+#[cfg(any(test, feature = "monitoring"))]
+use decode::decode_freedom_proxy_protocol;
 #[cfg(all(test, feature = "vless-reverse"))]
 use decode::decode_vless_reverse_bridge;
 #[cfg(feature = "vless-reverse")]
@@ -26,8 +28,8 @@ use decode::maybe_decode_vless_reverse_bridge;
 #[cfg(feature = "api")]
 pub(crate) use decode::validate_outbound_sender_settings;
 use decode::{
-    decode_freedom_proxy_protocol, decode_outbound_transport, decode_socks_outbound,
-    decode_trojan_outbound, decode_vless_outbound,
+    decode_outbound_transport, decode_socks_outbound, decode_trojan_outbound,
+    decode_vless_outbound,
 };
 use wire::*;
 
@@ -1267,6 +1269,7 @@ async fn connect_planned_tcp_outbound(
     })
 }
 
+#[cfg(feature = "monitoring")]
 pub(crate) async fn connect_tcp_via_outbound(
     resolver: &Arc<dyn Resolver>,
     target: &NetLocation,
@@ -1391,6 +1394,7 @@ pub(crate) async fn connect_trojan_udp_via_outbound(
     Ok(TrojanUdpStream::new(connection.stream))
 }
 
+#[cfg(feature = "monitoring")]
 pub(crate) fn reqwest_proxy_for_outbound(
     outbound: &OutboundSummary,
 ) -> std::io::Result<Option<reqwest::Proxy>> {

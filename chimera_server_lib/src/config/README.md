@@ -2,6 +2,30 @@
 
 This folder defines literal config structs and the conversion into runtime `ServerConfig`.
 
+## Proxy-only builds
+
+Build the app with `--no-default-features --features full-performance`.
+The profile forwards `protocols`, including gRPC **transport**, but omits
+management and monitoring. It keeps local files, `stdin:`, multi-inbound
+configuration, user authentication, normal DNS, routing and timeout policy.
+TUN and the site gateway remain separate opt-ins. This profile does not
+enforce the default Freedom private-address filter. See the
+[Freedom defaults](#freedom-firewall-and-finalrules-subset) before deployment.
+
+| Add this feature | Capability and missing-feature behavior |
+| --- | --- |
+| `api` | Management gRPC. Without it, even a tag-only `api` object is rejected before a listener can be reserved. |
+| `traffic` | Byte counters and online registry. Needed for `stats`, enabled statistics flags and `StatsService`. |
+| `monitoring` | Required for `mcp`, `metrics`, `observatory`, `burstObservatory` and rule `webhook` objects. MCP listeners also require `traffic`. |
+| `remote-config` | Required for HTTP, HTTPS and HTTP over Unix socket configuration sources. Platform restrictions still apply. |
+| `freedom-default-policy` | Default private-address restrictions on applicable inbounds. |
+| `freedom-firewall` | Explicit Freedom rules including private-destination allow exceptions. |
+
+To reproduce the earlier performance profile, add
+`traffic,api,monitoring,remote-config`. The raw app `protocols` and
+`minimal-*-core` profiles also omit monitoring and remote configuration.
+Only opt into these capabilities when required by the service configuration.
+
 ## mKCP transport feature
 
 The main `chimera_server_app` enables the `mkcp` library feature in all of its
@@ -382,7 +406,7 @@ The app's existing named presets retain both protections.
   denies every unmatched target, including when both features are absent.
 - Without `traffic`, the server plan rejects `stats` (including `{}`), enabled
   system or user statistics, `StatsService`, and `mcp.listen`. Timeout policies
-  remain valid. Without `api`, the server rejects nonempty API service lists.
+  remain valid. Without `api`, the server rejects any non-null `api` object.
   These options preserve authentication, user-domain policy and routing.
 
 The following behavior describes default builds.

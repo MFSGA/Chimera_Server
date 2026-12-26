@@ -22,7 +22,7 @@ chimera_vless_wire = { workspace = true, optional = true }
 chimera_grpc_wire = { workspace = true, optional = true }
 chimera_trojan_udp_wire = { workspace = true, optional = true }
 chimera_socket = { workspace = true }
-chimera_mcp = { workspace = true }
+chimera_mcp = { workspace = true, optional = true }
 chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -52,7 +52,7 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-native-certs = { workspace = true }
 
-axum = { workspace = true }
+axum = { workspace = true, optional = true }
 http-body-util = { workspace = true }
 h2 = { workspace = true }
 hyper = { workspace = true }
@@ -79,7 +79,7 @@ rand = { workspace = true }
 sha2 = { workspace = true }
 boringtun = { workspace = true, optional = true }
 tun = { workspace = true, optional = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
@@ -110,7 +110,7 @@ quinn = { workspace = true }
 [features]
 brutal-ack-batch-trace = []
 brutal-pacing-trace = []
-hysteria = ["uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "chimera_server_config/hysteria"]
+hysteria = ["dep:reqwest", "uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "chimera_server_config/hysteria"]
 # The main app and `full` enable mKCP; dedicated inbound builds can omit it.
 # Configurations requesting it are rejected explicitly when it is uncompiled.
 mkcp = ["dep:chimera_mkcp"]
@@ -132,6 +132,10 @@ tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:chimera_tun_linux"]
 tun-gateway = ["tun-runtime"]
 xray-tun = ["tun-runtime", "chimera_server_config/xray-tun"]
 tuic = ["dashmap", "lru", "uuid", "dep:quinn", "dep:quinn-proto", "chimera_server_config/tuic"]
+# HY2 proxy masquerade keeps async HTTP and SOCKS proxy support. Standalone
+# monitoring services and remote configuration have separate owners.
+monitoring = ["dep:axum", "dep:chimera_mcp", "reqwest/blocking"]
+remote-config = ["reqwest/blocking"]
 traffic = ["chimera_traffic/traffic"]
 api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 
@@ -158,6 +162,6 @@ protocols = [
     "wireguard",
     "tuic",
 ]
-full = ["protocols", "api", "traffic", "freedom-protection"]
+full = ["protocols", "api", "traffic", "monitoring", "remote-config", "freedom-protection"]
 
 default = ["full"]

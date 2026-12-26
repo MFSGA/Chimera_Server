@@ -422,9 +422,11 @@ WireGuard 和 TUN 可能复用包处理接口、网络栈适配代码或地址�
 | --- | --- |
 | app 默认 feature | `full` 包含协议、管理 API、统计、自定义 Freedom 规则与默认私网保护 |
 | app `full-core` | 保留默认私网保护、协议、管理 API 和统计，不能配置自定义规则 |
-| app `full-performance` | 协议、管理 API 和统计，移除两项 Freedom 保护。名称不保证性能提升 |
-| app / library `protocols` | 与 `full` 相同的协议集合。按需加回 `api`、`traffic`、`freedom-firewall`、`freedom-default-policy`。后两项可合写为 `freedom-protection` |
-| app `minimal-vless-core` / `minimal-hysteria-core` | 仅选择相应协议，保留 app 共用的 mKCP。需要保护与统计时请明确添加 |
+| app `full-performance` | 等同 `protocols`，保留全套常规代理协议和传输，仅使用本地或标准输入配置。默认不带统计、管理、监控和两项 Freedom 保护 |
+| app / library `protocols` | 与 `full` 相同的协议集合。还可单独加回 `api`、`traffic`、`monitoring`、`remote-config`、`freedom-firewall`、`freedom-default-policy`。后两项可合写为 `freedom-protection` |
+| `monitoring` | MCP、进程指标、主动探测与路由 Webhook。配置 MCP 监听或用户计数还需要 `traffic`。不改变路由所需的被动出站观测 |
+| `remote-config` | 支持 HTTP(S) 和平台支持的 HTTP over Unix socket 配置源。未启用时仅允许本地文件与 `stdin:` |
+| app `minimal-vless-core` / `minimal-hysteria-core` | 仅选择相应协议，保留 app 共用的 mKCP。保护、统计、监控和远程配置需显式添加 |
 | app `minimal-hysteria` | 编译 Hysteria2、两项 Freedom 保护与生产流量计量，不启用其他可选协议或 library gRPC `api` feature；MCP 是否运行仍由配置决定。本机结果见[精简 HY2 基线](bench/chimera_perf/MINIMAL_HYSTERIA_LOCAL_BASELINE_2026-11-28.md) |
 | `chimera_hysteria2_server` | 独立 HY2 性能测试入口，默认启用 library `hysteria`、`traffic` 及两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产实现；不启动控制面，不替代 `chimera_perf` 负载发生器 |
 | `chimera_tcp_reality_server` | 专用 TCP REALITY / Vision 入口，默认启用统计和两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产配置和生命周期；不启动控制面 |
@@ -433,6 +435,8 @@ WireGuard 和 TUN 可能复用包处理接口、网络栈适配代码或地址�
 | library `grpc_transport` | gRPC 入站传输能力 |
 | library `api` | 管理 API 相关能力，与 `grpc_transport` 分开 |
 | `brutal-ack-batch-trace`、`brutal-pacing-trace` | 现有诊断 feature；不等同于默认 full 功能集合 |
+
+升级前核对 `full-performance` 的调用方。旧档位可用 `full-performance,traffic,api,monitoring,remote-config` 复现。只选择 `protocols` 或任一 `minimal-*-core` 的构建也不再默认带监控与远程配置。两个专用服务保留远程配置和路由 Webhook，仍拒绝额外的控制面监听。
 
 不能据此推断所有依赖都被彻底裁掉。可选依赖、默认依赖 feature、workspace feature unification、构建目标和 dev-dependencies 均须实际检查。
 

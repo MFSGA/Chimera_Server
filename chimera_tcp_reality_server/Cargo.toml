@@ -13,8 +13,10 @@ clap = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = ["tcp-reality", "traffic", "freedom-firewall", "freedom-default-policy"]
+default = ["tcp-reality", "traffic", "freedom-firewall", "freedom-default-policy", "monitoring", "remote-config"]
 tcp-reality = []
 traffic = ["chimera_server_lib/traffic"]
 freedom-firewall = ["chimera_server_lib/freedom-firewall"]
 freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]
+monitoring = ["chimera_server_lib/monitoring"]
+remote-config = ["chimera_server_lib/remote-config"]

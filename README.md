@@ -64,17 +64,24 @@ cargo run -p chimera_server_app -- --help
 
 ### 选择构建档位
 
-普通部署建议保留默认构建。以下三档的协议集、流量统计和管理 API 相同。表中参数追加到 `cargo build --release --locked -p chimera_server_app`，一次只构建一个包。
+性能版 `full-performance` 只保留普通代理运行所需的能力。它与标准版编译相同的代理协议及传输，支持同一进程多入站、多用户、TCP/UDP、TLS、REALITY、DNS 和路由。gRPC 传输仍可用。Linux TUN 和站点网关与标准版一样需要单独选用。
 
-| 档位 | 追加参数 | Freedom 自定义规则 | 适用协议的默认私网保护 |
-| --- | --- | --- | --- |
-| 标准 | 无 | 开 | 开 |
-| 精简 | `--no-default-features --features full-core` | 关 | 开 |
-| 双关 | `--no-default-features --features full-performance` | 关 | 关 |
+```sh
+cargo build --release --locked -p chimera_server_app --no-default-features --features full-performance
+```
 
-**关闭默认私网保护会改变访问权限。** 普通 VLESS、HY2 等入站可能访问本机、内网和链路本地地址。双关档只适用于已在其他层限制目标地址的环境。VLESS Reverse 仍默认拒绝，没有自定义放行规则时无法通过 Freedom 访问目标。精简档也无法添加私网放行例外。未编译自定义规则时，配置 `firewall` 或 `finalRules` 会报错，包含空数组。
+一次只构建一个包。可在下表中选择不同的 `--features` 参数。
 
-如需单独裁剪统计和管理服务，可用 `--no-default-features --features protocols,freedom-protection` 保留两项保护，按需加回 `traffic`、`api`。只选 `protocols` 会同时去掉这四项。无统计版本不提供流量计费或在线人数，配置统计或 MCP 监听会被拒绝。先用目标二进制运行 `--config <文件> --check`。详见[构建入口](ITERATION_GUIDE.md#132-当前可用的构建入口)和[出站行为](chimera_server_lib/src/config/README.md#freedom-firewall-and-finalrules-subset)。
+| 档位 | Feature | 自定义规则 | 默认私网保护 | 统计、管理 API、监控和远程配置 |
+| --- | --- | --- | --- | --- |
+| 标准 | `full`（默认） | 开 | 开 | 开 |
+| 精简 | `full-core` | 关 | 开 | 开 |
+| 纯代理 | `full-performance`（等同 `protocols`） | 关 | 关 | 关 |
+| 纯代理加私网保护 | `full-performance,freedom-default-policy` | 关 | 开 | 关 |
+
+**注意访问权限。** 关闭默认私网保护后，普通 VLESS、HY2 等入站可能访问本机、内网和链路本地地址。公网部署建议保留私网保护。加上 `freedom-protection` 可恢复两项保护。VLESS Reverse 仍默认拒绝，没有自定义放行规则时无法通过 Freedom 访问目标。
+
+**从旧性能版升级。** 新版读取本地文件或 `stdin:`，没有流量计费、在线统计或管理面。需要原性能版的全部能力时，使用 `--no-default-features --features full-performance,traffic,api,monitoring,remote-config`。可按需添加其中的选项。未编译的能力会在配置阶段报错。升级前请用目标二进制执行 `--config <文件> --check`。详见[构建入口](ITERATION_GUIDE.md#132-当前可用的构建入口)和[配置说明](chimera_server_lib/src/config/README.md#proxy-only-builds)。
 
 ## 安装
 

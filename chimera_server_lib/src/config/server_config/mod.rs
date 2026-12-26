@@ -7,7 +7,7 @@ pub(crate) mod vless_inbound;
 
 #[cfg(feature = "api")]
 pub(crate) use builder::collect_xhttp_settings_from_json;
-#[cfg(feature = "wireguard")]
+#[cfg(all(feature = "wireguard", feature = "api"))]
 pub(crate) use builder::decode_wireguard_key;
 #[cfg(feature = "ws")]
 pub mod ws;

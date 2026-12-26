@@ -108,7 +108,7 @@ async fn exercise_mcp_traffic_state() {
         "mcp":{"listen":format!("127.0.0.1:{mcp_port}"), "path":"/mcp", "updateIntervalMs":20}
     });
     std::fs::write(&config_path, config.to_string()).expect("write MCP test config");
-    if !cfg!(feature = "traffic") {
+    if !cfg!(all(feature = "traffic", feature = "monitoring")) {
         let output = Command::new(env!("CARGO_BIN_EXE_chimera_server_app"))
             .arg("--config")
             .arg(&config_path)
@@ -118,7 +118,12 @@ async fn exercise_mcp_traffic_state() {
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
-            message.contains("mcp.listen") && message.contains("traffic"),
+            message.contains("mcp")
+                && message.contains(if cfg!(feature = "traffic") {
+                    "monitoring"
+                } else {
+                    "traffic"
+                }),
             "{message}"
         );
         echo_task.abort();

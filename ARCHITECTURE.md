@@ -529,6 +529,14 @@ Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --fe
 
 本地 Linux x86_64 验证了 17 组依赖图、五种构建的 55 次 CLI 配置检查，以及官方 Xray 26.12.22（`cb0b20e`）经 VLESS TCP 和 HY2 UDP 的 54 次目标端观察。默认与精简构建拒绝回环地址，缺少私网保护的构建按预期放行。未编译自定义规则时，HandlerService 添加规则失败后原出站列表不变，普通出站可复用标签。此验证不覆盖全部协议或平台。
 
+#### 多协议纯代理构建
+
+`full-performance` 直接复用 `protocols`，与 `full` 共享协议、传输、认证、路由、访问策略校验和会话生命周期。不会启动另一套简化转发实现。管理 `api`、计量 `traffic` 和两项 Freedom 策略可单独添加。默认与 `full-core` 的服务能力保持不变。全协议指标准版的代理集合，设备型 TUN 仍单独编译。
+
+`monitoring` 同时控制 MCP、metrics、主动探测和路由 Webhook。`MonitoringPlan` 由完整配置编译器创建并交给服务启动边界，未编译时没有这些字段和任务。静态及动态路由共用 webhook 校验。路由选择仍保留负载均衡使用的被动出站观测。无管理 API 时在解析入站占用关系前拒绝整个 `api` 配置，避免仅给出 tag 时跳过代理监听。`remote-config` 控制 HTTP(S) 与 HTTP over Unix socket 配置源。异步 HTTP 和 SOCKS 代理支持仍供 HY2 反向代理伪装使用。
+
+Linux x86_64 的 normal 依赖图中，两档均启用同一组 16 个协议与传输 feature；纯代理档不再带入 `chimera_server_proto`、`tonic`、`chimera_mcp` 或 `axum`。三轮本机多入站收发及拒绝后恢复测试通过，范围见[兼容性矩阵](examples/xray-compatible/README.md)。自定义构建按包验证，不能同时构建默认服务包后假定未发生 feature 合并。
+
 ### 11.2 依赖与能力记录
 
 - Feature 以增加能力为原则，避免表示“关闭某行为”的负向 feature，以及隐含优先级的互斥组合。确需选择不同实现时，优先在合法构建中通过明确配置选择。

@@ -6,20 +6,22 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
+#[cfg(feature = "monitoring")]
+use crate::{config::def::MetricsConfig, mcp, routing_observer};
+
 use crate::{
     ApiListen, Error, OutboundSummary,
     config::{
         self,
         def::{
             ApiConfig, DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS, LiteralConfig,
-            MetricsConfig, PolicyConfig,
+            PolicyConfig,
         },
         rule::RoutingConfig,
         server_config::{InboundPlan, ServerConfig, ServerProxyConfig},
     },
-    mcp, outbound,
+    outbound,
     resolver::{self, HostRuleValue, NativeResolver, Resolver},
-    routing_observer,
     routing_state::RoutingState,
     user_domain::{UserDomainAccessPublication, parse_publication},
 };
@@ -192,6 +194,79 @@ fn api_inbound_uses_tls(_protocol: &ServerProxyConfig) -> bool {
     }
 }
 
+#[cfg(feature = "monitoring")]
+#[derive(Default)]
+pub(crate) struct MonitoringPlan {
+    pub(crate) mcp: Option<mcp::McpServerConfig>,
+    pub(crate) mcp_configured_without_listen: bool,
+    pub(crate) metrics: Option<MetricsConfig>,
+    pub(crate) observatory: Option<config::def::ObservatoryConfig>,
+    pub(crate) burst_observatory: Option<config::def::BurstObservatoryConfig>,
+}
+
+#[cfg(feature = "monitoring")]
+impl MonitoringPlan {
+    fn compile(
+        mcp: Option<config::def::McpConfig>,
+        metrics: Option<MetricsConfig>,
+        observatory: Option<config::def::ObservatoryConfig>,
+        burst_observatory: Option<config::def::BurstObservatoryConfig>,
+    ) -> Result<Self, Error> {
+        routing_observer::validate_observatory_config(
+            observatory.as_ref(),
+            burst_observatory.as_ref(),
+        )
+        .map_err(Error::InvalidConfig)?;
+
+        let metrics = metrics
+            .map(|config| {
+                let Some(listen) = config.listen.as_deref() else {
+                    return Err(Error::InvalidConfig(
+                        "metrics.listen is required; tagged metrics outbound routing is not supported".into(),
+                    ));
+                };
+                let listen_addr = listen.parse::<SocketAddr>().map_err(|error| {
+                    Error::InvalidConfig(format!("invalid metrics.listen {listen}: {error}"))
+                })?;
+                Ok(MetricsConfig {
+                    listen: Some(listen_addr.to_string()),
+                    tag: config.tag,
+                })
+            })
+            .transpose()?;
+        let mcp_configured_without_listen =
+            mcp.as_ref().is_some_and(|config| config.listen.is_none());
+        let mcp = match mcp {
+            Some(config::def::McpConfig {
+                listen: Some(listen),
+                path,
+                update_interval_ms,
+            }) => {
+                let listen = listen.parse::<SocketAddr>().map_err(|err| {
+                    Error::InvalidConfig(format!(
+                        "invalid mcp.listen {listen}: {err}"
+                    ))
+                })?;
+                Some(mcp::McpServerConfig {
+                    listen,
+                    path,
+                    update_interval: Duration::from_millis(
+                        update_interval_ms.max(100),
+                    ),
+                })
+            }
+            _ => None,
+        };
+        Ok(Self {
+            mcp,
+            mcp_configured_without_listen,
+            metrics,
+            observatory,
+            burst_observatory,
+        })
+    }
+}
+
 pub(crate) struct ValidatedServerPlan {
     pub(crate) inbounds: Vec<ServerConfig>,
     pub(crate) outbounds: Vec<OutboundSummary>,
@@ -200,11 +275,8 @@ pub(crate) struct ValidatedServerPlan {
     pub(crate) policy: Option<PolicyConfig>,
     pub(crate) user_domain_access: Option<UserDomainAccessPublication>,
     pub(crate) api: Option<ApiConfig>,
-    pub(crate) mcp: Option<mcp::McpServerConfig>,
-    pub(crate) mcp_configured_without_listen: bool,
-    pub(crate) metrics: Option<MetricsConfig>,
-    pub(crate) observatory: Option<config::def::ObservatoryConfig>,
-    pub(crate) burst_observatory: Option<config::def::BurstObservatoryConfig>,
+    #[cfg(feature = "monitoring")]
+    pub(crate) monitoring: MonitoringPlan,
     pub(crate) resolved_api: ResolvedApiConfig,
     pub(crate) shutdown_grace_period: Duration,
     // This plan type belongs to the Linux TUN backend; other targets reject
@@ -286,6 +358,20 @@ impl ValidatedServerPlan {
             ..
         } = config;
 
+        #[cfg(not(feature = "monitoring"))]
+        for (field, configured) in [
+            ("mcp", mcp.is_some()),
+            ("metrics", metrics.is_some()),
+            ("observatory", observatory.is_some()),
+            ("burstObservatory", burst_observatory.is_some()),
+        ] {
+            if configured {
+                return Err(Error::InvalidConfig(format!(
+                    "{field} requires the \"monitoring\" feature"
+                )));
+            }
+        }
+
         if legacy_reverse_configured {
             return Err(Error::InvalidConfig(
                 "root reverse configuration was removed by current Xray and is not supported"
@@ -329,12 +415,10 @@ impl ValidatedServerPlan {
             .map_err(Error::InvalidConfig)?;
 
         #[cfg(not(feature = "api"))]
-        if api
-            .as_ref()
-            .is_some_and(|config| !config.services.is_empty())
-        {
+        if api.is_some() {
+            // A tag can consume a data-plane listener even without services.
             return Err(Error::InvalidConfig(
-                "api services configured but the \"api\" feature is disabled".into(),
+                "api configuration requires the \"api\" feature".into(),
             ));
         }
 
@@ -398,11 +482,9 @@ impl ValidatedServerPlan {
         let resolver = compile_configured_resolver(dns.as_ref())?;
         let routing_state = RoutingState::from_config(routing.as_ref())
             .map_err(Error::InvalidConfig)?;
-        routing_observer::validate_observatory_config(
-            observatory.as_ref(),
-            burst_observatory.as_ref(),
-        )
-        .map_err(Error::InvalidConfig)?;
+        #[cfg(feature = "monitoring")]
+        let monitoring =
+            MonitoringPlan::compile(mcp, metrics, observatory, burst_observatory)?;
 
         let user_domain_access = user_domain_access
             .map(|policy| {
@@ -424,50 +506,6 @@ impl ValidatedServerPlan {
             resolve_api_config(api.as_ref(), routing.as_ref(), &inbounds)?;
         ensure_api_tunnels_are_control_only(&inbounds, &resolved_api)?;
 
-        let mcp_configured_without_listen =
-            mcp.as_ref().is_some_and(|config| config.listen.is_none());
-
-        let metrics = metrics
-            .map(|config| {
-                let Some(listen) = config.listen.as_deref() else {
-                    return Err(Error::InvalidConfig(
-                        "metrics.listen is required; tagged metrics outbound routing is not supported".into(),
-                    ));
-                };
-                let listen_addr = listen.parse::<SocketAddr>().map_err(|error| {
-                    Error::InvalidConfig(format!(
-                        "invalid metrics.listen {}: {}",
-                        listen, error
-                    ))
-                })?;
-                Ok(MetricsConfig {
-                    listen: Some(listen_addr.to_string()),
-                    tag: config.tag,
-                })
-            })
-            .transpose()?;
-        let mcp = match mcp {
-            Some(config) => match config.listen {
-                Some(listen) => {
-                    let listen = listen.parse::<SocketAddr>().map_err(|err| {
-                        Error::InvalidConfig(format!(
-                            "invalid mcp.listen {}: {}",
-                            listen, err
-                        ))
-                    })?;
-                    Some(mcp::McpServerConfig {
-                        listen,
-                        path: config.path,
-                        update_interval: Duration::from_millis(
-                            config.update_interval_ms.max(100),
-                        ),
-                    })
-                }
-                None => None,
-            },
-            None => None,
-        };
-
         let shutdown_grace_period = Duration::from_secs(
             shutdown
                 .as_ref()
@@ -483,11 +521,8 @@ impl ValidatedServerPlan {
             policy,
             user_domain_access,
             api,
-            mcp,
-            mcp_configured_without_listen,
-            metrics,
-            observatory,
-            burst_observatory,
+            #[cfg(feature = "monitoring")]
+            monitoring,
             resolved_api,
             shutdown_grace_period,
             // Keep the compiled runtime plan paired with its Linux-only owner.
@@ -522,10 +557,15 @@ impl ValidatedServerPlan {
         #[cfg(not(all(feature = "xray-tun", target_os = "linux")))]
         let xray_tun_started = false;
 
+        #[cfg(feature = "monitoring")]
+        let monitoring_started =
+            self.monitoring.mcp.is_some() || self.monitoring.metrics.is_some();
+        #[cfg(not(feature = "monitoring"))]
+        let monitoring_started = false;
+
         if self.inbounds.is_empty()
             && !api_started
-            && self.mcp.is_none()
-            && self.metrics.is_none()
+            && !monitoring_started
             && !reverse_bridge_started
             && !tun_gateway_started
             && !xray_tun_started
@@ -728,20 +768,58 @@ mod unmetered_tests {
     }
 
     #[test]
-    fn unmetered_build_keeps_timeout_policy_and_process_metrics() {
+    fn unmetered_build_keeps_timeout_policy() {
         let plan = compile(json!({
-            "metrics": {"listen":"127.0.0.1:9000"},
-            "mcp": {},
             "policy": {
                 "levels":{"0":{"handshake":4, "connIdle":30, "statsUserOnline":false}},
                 "system":{"statsOutboundDownlink":false}
             }
         })).unwrap();
-        assert!(plan.metrics.is_some());
-        assert!(plan.mcp.is_none());
+
         let policy = plan.policy.unwrap();
         let level = policy.levels[&0].as_ref().unwrap();
         assert_eq!(level.handshake, Some(4));
         assert_eq!(level.connection_idle, Some(30));
     }
+}
+
+#[cfg(all(test, not(feature = "monitoring")))]
+mod without_monitoring {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refuses_each_unavailable_service_before_startup() {
+        for field in ["metrics", "mcp", "observatory", "burstObservatory"] {
+            let cfg = serde_json::from_value(json!({
+                "inbounds": [], "outbounds": [], (field): {}
+            }))
+            .unwrap();
+            let Err(Error::InvalidConfig(error)) = ValidatedServerPlan::compile(cfg)
+            else {
+                panic!("accepted unavailable {field}");
+            };
+            assert!(
+                error.contains(field) && error.contains("monitoring"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "api")))]
+#[test]
+fn unavailable_api_cannot_reserve_a_listener_with_a_tag_only() {
+    let config = serde_json::from_value(serde_json::json!({
+        "inbounds":[], "outbounds":[], "api":{"tag":"management","services":[]}
+    }))
+    .unwrap();
+    let Err(Error::InvalidConfig(message)) = ValidatedServerPlan::compile(config)
+    else {
+        panic!("accepted uncompiled api");
+    };
+    assert!(
+        message.contains("api") && message.contains("feature"),
+        "{message}"
+    );
 }

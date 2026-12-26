@@ -22,15 +22,10 @@ use crate::tun_gateway::TunGatewayPlan;
 #[cfg(all(feature = "xray-tun", target_os = "linux"))]
 use crate::tun_gateway::XrayTunPlan;
 use crate::{
-    Error,
-    config::def::{
-        ApiConfig, BurstObservatoryConfig, MetricsConfig, ObservatoryConfig,
-    },
-    inbound::InboundFailure,
-    mcp::{self, McpServerConfig},
-    routing_observer,
-    runtime::RuntimeState,
+    Error, config::def::ApiConfig, inbound::InboundFailure, runtime::RuntimeState,
 };
+#[cfg(feature = "monitoring")]
+use crate::{mcp, routing_observer};
 
 const ZERO_CONNECTION_GRACE_CLEANUP_ALLOWANCE: Duration = Duration::from_secs(1);
 
@@ -176,12 +171,9 @@ impl Drop for ServerServiceTask {
 }
 
 pub(crate) struct ServerStartupConfig {
-    pub(crate) mcp: Option<McpServerConfig>,
-    pub(crate) mcp_configured_without_listen: bool,
-    pub(crate) metrics: Option<MetricsConfig>,
+    #[cfg(feature = "monitoring")]
+    pub(crate) monitoring: plan::MonitoringPlan,
     pub(crate) skip_inbound_tag: Option<String>,
-    pub(crate) observatory: Option<ObservatoryConfig>,
-    pub(crate) burst_observatory: Option<BurstObservatoryConfig>,
     pub(crate) api: Option<ApiConfig>,
     #[cfg(feature = "api")]
     pub(crate) api_listen: Option<ApiListen>,
@@ -202,15 +194,17 @@ pub(crate) async fn start_server_resources(
     let mut join_handles = Vec::with_capacity(4);
     let startup_result: Result<(), Error> = async {
         let mut has_started_server = false;
-        if let Some(mcp) = config.mcp {
+        #[cfg(feature = "monitoring")]
+        if let Some(mcp) = config.monitoring.mcp {
             let mcp_handle = mcp::start_mcp_server(mcp).await?;
             join_handles.push(ServerServiceTask::abort_on_shutdown(mcp_handle, "mcp"));
             has_started_server = true;
-        } else if config.mcp_configured_without_listen {
+        } else if config.monitoring.mcp_configured_without_listen {
             tracing::warn!("mcp is configured but no listen address was resolved");
         }
 
-        if let Some(metrics) = config.metrics {
+        #[cfg(feature = "monitoring")]
+        if let Some(metrics) = config.monitoring.metrics {
             #[cfg(not(feature = "traffic"))]
             tracing::warn!(
                 "metrics stats counters are unavailable because the \"traffic\" feature is disabled"
@@ -318,10 +312,11 @@ pub(crate) async fn start_server_resources(
             );
         }
 
+        #[cfg(feature = "monitoring")]
         if let Some(observer) = routing_observer::start_observer(
             runtime_state.data_plane(),
-            config.observatory,
-            config.burst_observatory,
+            config.monitoring.observatory,
+            config.monitoring.burst_observatory,
         )
         .map_err(Error::InvalidConfig)?
         {
@@ -868,10 +863,13 @@ mod tests {
         target_os = "linux"
     ))]
     use super::shutdown_server_runtime;
-    use super::{
-        ServerServiceTask, ServerStartupConfig, start_server_resources,
-        wait_for_service_task,
-    };
+    use super::{ServerServiceTask, wait_for_service_task};
+    #[cfg(any(
+        feature = "monitoring",
+        all(feature = "tun-gateway", target_os = "linux")
+    ))]
+    use super::{ServerStartupConfig, start_server_resources};
+    use crate::runtime::RuntimeState;
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
     use crate::tun_gateway::TunGatewayPlan;
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
@@ -883,9 +881,8 @@ mod tests {
             server_config::{ServerConfig, ServerProxyConfig, SocksUserStore},
         },
     };
-    use crate::{
-        config::def::MetricsConfig, mcp::McpServerConfig, runtime::RuntimeState,
-    };
+    #[cfg(feature = "monitoring")]
+    use crate::{config::def::MetricsConfig, mcp::McpServerConfig};
     #[cfg(all(feature = "tun-gateway", target_os = "linux"))]
     use std::net::IpAddr;
     use std::{
@@ -1004,6 +1001,7 @@ mod tests {
             .expect("listener must be released when lifecycle publication fails");
     }
 
+    #[cfg(feature = "monitoring")]
     #[tokio::test]
     async fn startup_failure_rolls_back_mcp_listener() {
         let reserved_mcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1018,19 +1016,20 @@ mod tests {
         let result = start_server_resources(
             &runtime_state,
             ServerStartupConfig {
-                mcp: Some(McpServerConfig {
-                    listen: mcp_addr,
-                    path: "/mcp".into(),
-                    update_interval: Duration::from_millis(20),
-                }),
-                mcp_configured_without_listen: false,
-                metrics: Some(MetricsConfig {
-                    listen: Some(metrics_addr.to_string()),
-                    tag: None,
-                }),
+                monitoring: super::plan::MonitoringPlan {
+                    mcp: Some(McpServerConfig {
+                        listen: mcp_addr,
+                        path: "/mcp".into(),
+                        update_interval: Duration::from_millis(20),
+                    }),
+                    mcp_configured_without_listen: false,
+                    metrics: Some(MetricsConfig {
+                        listen: Some(metrics_addr.to_string()),
+                        tag: None,
+                    }),
+                    ..Default::default()
+                },
                 skip_inbound_tag: None,
-                observatory: None,
-                burst_observatory: None,
                 api: None,
                 #[cfg(feature = "api")]
                 api_listen: None,
@@ -1625,12 +1624,9 @@ mod tests {
         let startup = start_server_resources(
             &runtime_state,
             ServerStartupConfig {
-                mcp: None,
-                mcp_configured_without_listen: false,
-                metrics: None,
+                #[cfg(feature = "monitoring")]
+                monitoring: Default::default(),
                 skip_inbound_tag: None,
-                observatory: None,
-                burst_observatory: None,
                 api: None,
                 #[cfg(feature = "api")]
                 api_listen: None,
