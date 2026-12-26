@@ -526,3 +526,9 @@
 - 同一份无计量库测试二进制，单线程运行 `tests::prepare_server_runtime_` 12 次均通过，四线程运行 12 次有 10 次报告已设置全局 trace dispatcher。全库偶尔通过会漏掉这个问题。
 - 两个初始化调用都可能在 reload 句柄发布前进入首次安装。用同一把状态锁串行执行安装和重启，安装成功后才记录配置。正常写日志和转发不获取这把锁。
 - 用 `cargo test --locked -p chimera_server_lib --lib --no-default-features --features protocols -- tests::prepare_server_runtime_ --test-threads=4` 重复启动新进程。再单独运行 `cargo test --locked -p chimera_server_lib --lib log::tests::concurrent_logger_installation_and_restart -- --exact`，避免已安装的全局订阅器掩盖首次注册竞争。
+
+### LESSON-20261226-005 Release 必须执行 mKCP 数据入队
+
+- 用官方 Xray 26.12.22 检查 VLESS/mKCP，旧标准版和仅协议版 Release 都是 0/24 次回显成功，调试构建通过 24/24。原有分段单测在 Release 下实际生成 0 段，预期 3 段。
+- `debug_assert!` 包含了有副作用的 `push_payload`。移除调试断言时也移除了入队操作。修复后先执行操作，只对返回值做调试断言。
+- 运行 `cargo test --locked --release -p chimera_mkcp --features runtime --lib`，17 项通过。再用真实客户端验证两个修复版本各 24/24 次回显成功。

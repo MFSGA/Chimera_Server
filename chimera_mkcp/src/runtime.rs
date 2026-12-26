@@ -287,7 +287,10 @@ impl MkcpConnectionRuntime {
         while self.state.can_push_payload() {
             match self.stream_write_receiver.try_recv() {
                 Ok(payload) => {
-                    debug_assert!(self.state.push_payload(payload));
+                    // Enqueue in release builds too. Only the invariant check
+                    // may disappear when debug assertions are disabled.
+                    let queued = self.state.push_payload(payload);
+                    debug_assert!(queued, "send window changed during enqueue");
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
