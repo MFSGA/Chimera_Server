@@ -45,6 +45,21 @@ startup nor `--check` prints the supplied value. VLESS Encryption remains
 unsupported. Avoid duplicate case variants of user or policy keys, such as
 `clients` and `Clients`. Chimera rejects these ambiguous inputs.
 
+The file loader requires the exact lowercase value `none`. HandlerService
+also accepts an omitted or empty protobuf string for existing panels. It
+cannot distinguish those two inputs. Unsupported decryption modes, nonzero
+XOR or time parameters, nonempty padding and nonempty inbound account
+encryption are errors. A four-element or longer Vision `testseed` is
+unsupported. HandlerService rejects inbound fallbacks it cannot install.
+The file loader retains its existing TCP fallback support.
+
+File users, `AddInbound` and `AlterInbound` validate UUIDs or Xray short IDs,
+flow and reverse settings before publication. Supply IDs exactly as intended.
+Whitespace is significant in nonempty IDs and all-whitespace IDs are invalid.
+Use `xtls-rprx-vision` only on direct TCP VLESS under TLS or REALITY.
+An incompatible dynamic update returns `InvalidArgument` without changing
+the active users. This is stricter than accepting a user that cannot connect.
+
 ## VLESS Reverse over REALITY
 
 The app feature `vless-reverse-reality` enables VLESS Reverse plus REALITY for
@@ -356,6 +371,16 @@ Static Freedom outbounds use `settings.firewall` when present and non-null.
 An empty array disables the configured list and retains the protocol defaults.
 Only a missing or null `firewall` selects the legacy `settings.finalRules`.
 The first matching rule decides whether to allow or block the target.
+
+**QUIC UDP upgrade.** Hysteria2 and TUIC apply the selected Freedom rules
+to every complete datagram, including an existing association that changes
+destinations. Hysteria2 blocks private and loopback targets by default.
+Add a narrow UDP allow rule for each intended private destination and port.
+TUIC retains its permissive default in the absence of a matching rule.
+A cached DNS answer is reused for the current destination. Every candidate
+must be allowed. IPv4-mapped IPv6 destinations use the IPv4 policy. An
+explicit block drops that datagram and leaves the association usable for
+other allowed targets. Authorization is rechecked on the next datagram.
 
 **Upgrade note.** An omitted, null or empty-array `network` matches both TCP
 and UDP, also for existing `finalRules`. Set `"network": "tcp"` explicitly

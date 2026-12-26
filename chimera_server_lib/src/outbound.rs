@@ -52,17 +52,13 @@ use protocol::{
 #[cfg(feature = "tls")]
 use xhttp_transport::{connect_xhttp_h2, connect_xhttp_h3};
 
-#[cfg(any(feature = "hysteria", feature = "tuic"))]
-pub(crate) use routing::connection_routing_input;
-#[cfg(feature = "tuic")]
-pub(crate) use routing::select_direct_outbound;
-#[cfg(feature = "hysteria")]
-pub(crate) use routing::select_direct_outbound_with_policy_identities;
 pub(crate) use routing::{
     DirectOutboundAction, FREEDOM_FINAL_RULES_BLACKHOLE_TAG, InboundRoutingMetadata,
     OutboundRoutingContext, USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
     select_direct_outbound_for_location,
 };
+#[cfg(any(feature = "hysteria", feature = "tuic"))]
+pub(crate) use routing::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
 use routing::{TcpRoutePlan, plan_tcp_route};
 
 #[cfg(all(test, feature = "grpc_transport"))]
@@ -121,16 +117,12 @@ pub(crate) fn freedom_allows_targets(
         .transpose()?
         .map(|settings| Arc::clone(&settings.final_rules))
         .unwrap_or_else(|| Arc::from([]));
-    let allowed = targets.iter().all(|target| {
-        freedom_rules::allows(
-            &final_rules,
-            inbound_protocol,
-            network,
-            target.ip(),
-            target.port(),
-        )
-    });
-    Ok(allowed)
+    Ok(freedom_rules::allows_targets(
+        &final_rules,
+        inbound_protocol,
+        network,
+        targets,
+    ))
 }
 
 use crate::{

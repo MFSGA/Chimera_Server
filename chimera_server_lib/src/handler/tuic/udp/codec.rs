@@ -24,7 +24,7 @@ pub(super) enum ParsedDatagram<'a> {
 }
 
 pub(super) struct FragmentAssembler {
-    fragments: LruCache<u16, FragmentedPacket>,
+    fragments: LruCache<(u16, u16), FragmentedPacket>,
 }
 
 impl FragmentAssembler {
@@ -208,7 +208,7 @@ pub(super) fn validate_fragment_header(
 }
 
 fn assemble_fragment(
-    fragments: &mut LruCache<u16, FragmentedPacket>,
+    fragments: &mut LruCache<(u16, u16), FragmentedPacket>,
     assoc_id: u16,
     packet_id: u16,
     frag_total: u8,
@@ -230,27 +230,28 @@ fn assemble_fragment(
         )));
     }
 
-    let is_new = !fragments.contains(&packet_id);
+    let key = (assoc_id, packet_id);
+    let is_new = !fragments.contains(&key);
     if is_new {
         fragments.put(
-            packet_id,
+            key,
             FragmentedPacket {
                 fragment_count: frag_total,
                 fragment_received: 0,
                 packet_len: 0,
                 received: vec![None; frag_total as usize],
-                remote_location: remote_location.clone(),
+                remote_location: None,
             },
         );
     }
 
     let packet = fragments
-        .get_mut(&packet_id)
+        .get_mut(&key)
         .ok_or_else(|| std::io::Error::other("fragment cache error"))?;
 
-    if is_new && frag_id == 0 && packet.remote_location.is_none() {
+    if frag_id == 0 {
         if remote_location.is_none() {
-            fragments.pop(&packet_id);
+            fragments.pop(&key);
             return Err(std::io::Error::other(format!(
                 "ignoring packet with empty first fragment address for session {assoc_id}"
             )));
@@ -259,13 +260,13 @@ fn assemble_fragment(
     }
 
     if packet.fragment_count != frag_total {
-        fragments.pop(&packet_id);
+        fragments.pop(&key);
         return Err(std::io::Error::other(format!(
             "mismatched fragment count for session {assoc_id} packet {packet_id}"
         )));
     }
     if packet.received[frag_id as usize].is_some() {
-        fragments.pop(&packet_id);
+        fragments.pop(&key);
         return Err(std::io::Error::other(format!(
             "duplicate fragment for session {assoc_id} packet {packet_id}"
         )));
@@ -285,7 +286,7 @@ fn assemble_fragment(
         packet_len,
         ..
     } = fragments
-        .pop(&packet_id)
+        .pop(&key)
         .ok_or_else(|| std::io::Error::other("fragment cache missing"))?;
     let remote_location = remote_location
         .ok_or_else(|| std::io::Error::other("missing fragment address"))?;
@@ -311,4 +312,39 @@ struct FragmentedPacket {
     packet_len: usize,
     received: Vec<Option<Bytes>>,
     remote_location: Option<NetLocation>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_ids_are_scoped_to_associations_and_only_fragment_zero_sets_destination()
+     {
+        let mut fragments = FragmentAssembler::new();
+        let first = NetLocation::from_str("first.example:53", None).unwrap();
+        let second = NetLocation::from_str("second.example:53", None).unwrap();
+        assert!(
+            fragments
+                .assemble(1, 7, 2, 1, None, b"b")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fragments
+                .assemble(2, 7, 2, 0, Some(second.clone()), b"c")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fragments
+                .assemble(1, 7, 2, 0, Some(first.clone()), b"a")
+                .unwrap(),
+            Some((first, Bytes::from_static(b"ab")))
+        );
+        assert_eq!(
+            fragments.assemble(2, 7, 2, 1, None, b"d").unwrap(),
+            Some((second, Bytes::from_static(b"cd")))
+        );
+    }
 }

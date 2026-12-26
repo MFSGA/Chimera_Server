@@ -13,6 +13,11 @@ use crate::{
     user_domain::UserDomainAccessAuditContext,
 };
 
+#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+pub(crate) mod udp;
+#[cfg(any(feature = "hysteria", feature = "tuic"))]
+pub(crate) use udp::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
+
 pub(crate) const USER_DOMAIN_ACCESS_BLACKHOLE_TAG: &str = "user-domain-access";
 pub(crate) const FREEDOM_FINAL_RULES_BLACKHOLE_TAG: &str = "freedom-final-rules";
 
@@ -326,16 +331,12 @@ pub(crate) async fn select_direct_outbound_for_location(
                             .await?
                     }
                 };
-                let denied = candidates.iter().any(|candidate| {
-                    !super::freedom_rules::allows(
-                        final_rules,
-                        inbound_protocol.as_deref(),
-                        network,
-                        candidate.ip(),
-                        remote_location.port(),
-                    )
-                });
-                if denied {
+                if !super::freedom_rules::allows_targets(
+                    final_rules,
+                    inbound_protocol.as_deref(),
+                    network,
+                    &candidates,
+                ) {
                     return Ok((
                         DirectOutboundAction::Blackhole {
                             tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.to_string(),
@@ -453,12 +454,12 @@ async fn enrich_route_input_if_needed(
 }
 
 #[cfg(any(test, feature = "hysteria", feature = "tuic"))]
-pub(crate) fn connection_routing_input(
+pub(super) fn connection_routing_input(
     inbound_tag: &str,
     user: &str,
     network: i32,
     source_addr: SocketAddr,
-    target_addr: SocketAddr,
+    target_addresses: &[SocketAddr],
     target_location: &NetLocation,
 ) -> RoutingInput {
     let mut input = unresolved_connection_routing_input(
@@ -468,7 +469,12 @@ pub(crate) fn connection_routing_input(
         source_addr,
         target_location,
     );
-    input.target_ips = vec![encode_ip(target_addr.ip())];
+    // The initial pass for AsIs / IPIfNonMatch must not treat a cached
+    // DNS answer as an address supplied by the client.
+    if !input.target_domain.is_empty() {
+        input.target_ips = encode_target_ips(target_addresses);
+        input.target_ips_are_resolved = true;
+    }
     input
 }
 
@@ -498,8 +504,8 @@ fn unresolved_connection_routing_input(
     }
 }
 
-#[cfg(any(test, feature = "tuic"))]
-pub(crate) fn select_direct_outbound(
+#[cfg(test)]
+pub(super) fn select_direct_outbound(
     runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
     network_name: &str,
@@ -508,7 +514,7 @@ pub(crate) fn select_direct_outbound(
 }
 
 #[cfg(any(test, feature = "hysteria", feature = "tuic"))]
-pub(crate) fn select_direct_outbound_with_policy_identities(
+fn select_direct_outbound_with_policy_identities(
     runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
     network_name: &str,

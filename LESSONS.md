@@ -14,6 +14,7 @@
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | LESSON-20261226-002 | 2026-12-26 | Freedom / VLESS | 别名被忽略导致策略和认证偏差，错误回显配置值 | 本地回环验证通过 | `ebb0086` 与 Go Xray 26.12.22 对照 |
+| LESSON-20261226-003 | 2026-12-26 | QUIC UDP / VLESS | 出站规则与入站用户校验须覆盖所有适配器 | 本地回环回归 | `34de33f` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261225-001 | 2026-12-25 | CI / Rust | 本地旧工具链漏检了格式和 Clippy 问题 | Rust 1.101.0 本地检查通过 | [CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) |
 | LESSON-20261211-003 | 2026-12-11 | Test / Performance | 探针将已测得的 API 超时当成测试执行失败，跳过完整汇总 | 十格数据已恢复并验证；临时 runner 需修正完成状态语义 | Q4/Q8 的 10 格、精确吞吐字节和全部 API 结果已持久化；Q8 有 1 次 timeout；runner 在结束后因零错误断言退出 1，独立分析器据保留数据生成并验证汇总 |
 | LESSON-20261211-002 | 2026-12-11 | Test / Performance | 1,000 流吞吐汇总把可变批次数和上中位数当作可比速率 | 固定工作量复测完成；初始筛查已排除 | 初筛 cell 的方向批次数为 1 或 2；双批 cell 的 `upload_median_mbps` 选中 6.496 Gbit/s，而总字节数/完整方向时长为 4.395 Gbit/s；固定两批/方向、共同窗口除总字节的五对复测见性能报告 |
@@ -513,3 +514,9 @@
 - 在 `ebb0086` 上用 Go Xray 26.12.22（`cb0b20e`）对照，同一条 Freedom `firewall` 拒绝规则下，Chimera 仍向回环目标转发了 TCP 和 UDP 数据。只写 `users` 的 VLESS 配置通过检查，实际登录却失败。无效 `decryption` 字符串在启动和检查错误中可见。
 - 原编译器只读取 `finalRules` 和 `clients`，还把省略的网络限制成 TCP。字段验证直接拼接了配置值。修复时保留缺失、空值与空列表的区别，按 Go 的优先级选取单个列表。检查已知字段的大小写变体和冲突，用户索引与配置校验共用 UUID 解析，错误只报告位置和约束。
 - 本地验证通过。运行 `cargo test --locked -p chimera_server_lib --lib -- freedom vless_users_alias vless_invalid_ compiled_user_index`。将 `XRAY_BIN` 指向已核验的官方二进制后，运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 xray_client_vless_freedom xray_client_vless_users`。用合成错误值分别检查启动和 `--check` 的两个输出流，确认字段名和入站标签可见、错误值不可见。策略测试应同时核对目标端是否收包，避免把启动失败当成拒绝成功。
+
+### LESSON-20261226-003 校验必须覆盖实际发包和运行中的用户发布
+
+- 在 `34de33f` 上，明确拒绝的 HY2 与 TUIC UDP 数据仍到达回环目标。两条路径只读取 Freedom 的标签。复用会话只能缓存解析结果，必须对每个完整数据报检查当前出口和全部候选地址，再把批准的地址交给发送端。IPv4 映射地址按 IPv4 判定，分片按关联及包号分组。
+- 同一版本的 HandlerService 接受不支持的 VLESS 解密参数和无效长 ID。原适配器的 protobuf 字段及独立用户转换遗漏了静态配置的约束。共享编译步骤，区分文件和旧面板的缺省值，在初始注册和在线更新时都检查 Vision 所需的传输能力。失败后核对用户快照、监听任务和错误中是否含原始输入。
+- 复现检查可运行 `cargo test --locked -p chimera_server_lib --lib -- quic_udp packet_ids_are_scoped handler_vless vless_unsupported_security`。设置已校验的 `XRAY_BIN`，运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 hysteria2_with_xray_defaults`。先放行再拒绝，验证目标端未收包，最后再验证放行。

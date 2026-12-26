@@ -4854,6 +4854,10 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
     let work_dir = create_test_dir("hysteria2");
     let echo_addr = start_tcp_echo_server();
     let udp_echo_addr = start_udp_echo_server().await;
+    let denied = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let denied_port = denied.local_addr().unwrap().port();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let (cert_path, key_path) = generate_test_certificate(&work_dir);
@@ -4895,10 +4899,13 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
                     }
                 }
             }],
+            "dns": {"hosts": {"udp-check.example": "127.0.0.1"}},
             "outbounds": [{
                 "tag": "direct",
                 "protocol": "freedom",
                 "settings": {"finalRules": [
+                    {"action": "block", "network": "udp", "port": denied_port},
+                    {"action": "allow", "network": "udp", "port": denied_port, "ip": "127.0.0.1/32"},
                     {
                         "action": "allow",
                         "network": "tcp",
@@ -4987,11 +4994,25 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
     .await;
     assert_socks5_udp_domain_echo(
         socks_addr,
-        "localhost",
+        "udp-check.example",
         udp_echo_addr.port(),
         b"hysteria2 UDP domain through xray client",
     )
     .await;
+    // Assert non-delivery at the target, even if the client sees no reply.
+    assert_socks5_udp_domain_echo_does_not_succeed(
+        socks_addr,
+        "udp-check.example",
+        denied_port,
+    )
+    .await;
+    let mut buf = [0; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), denied.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    assert_socks5_udp_echo(socks_addr, udp_echo_addr, b"allowed after block").await;
 }
 
 #[cfg(feature = "brutal-ack-batch-trace")]

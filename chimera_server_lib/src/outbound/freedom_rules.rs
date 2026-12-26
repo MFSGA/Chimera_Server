@@ -1,6 +1,6 @@
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
 };
 
@@ -240,10 +240,15 @@ pub(super) fn decode_final_rules(
                         "{path}.ip contains an invalid CIDR prefix"
                     )));
                 }
-                cidrs.push(Cidr {
-                    address,
-                    prefix: cidr.prefix as u8,
-                });
+                // A mapped prefix wholly inside ::ffff:0:0/96 describes IPv4.
+                // Broader IPv6 prefixes must not match canonical IPv4 targets.
+                let prefix = cidr.prefix as u8;
+                let (address, prefix) = if prefix >= 96 && address.to_canonical().is_ipv4() {
+                    (address.to_canonical(), prefix - 96)
+                } else {
+                    (address, prefix)
+                };
+                cidrs.push(Cidr { address, prefix });
             }
 
             let ip = (!cidrs.is_empty()).then_some(IpMatcher { cidrs });
@@ -257,6 +262,56 @@ pub(super) fn decode_final_rules(
         .collect()
 }
 
+pub(super) fn allows_targets(
+    final_rules: &[FreedomFinalRule],
+    inbound_protocol: Option<&str>,
+    network: i32,
+    targets: &[SocketAddr],
+) -> bool {
+    !targets.is_empty()
+        && targets.iter().all(|addr| {
+            allows(
+                final_rules,
+                inbound_protocol,
+                network,
+                addr.ip(),
+                addr.port(),
+            )
+        })
+}
+
+enum DefaultPolicy {
+    Allow,
+    BlockPrivate,
+    Block,
+}
+
+fn default_policy(protocol: Option<&str>) -> DefaultPolicy {
+    let Some(protocol) = protocol else {
+        return DefaultPolicy::Allow;
+    };
+    if protocol.eq_ignore_ascii_case("vless-reverse") {
+        DefaultPolicy::Block
+    } else if [
+        "vless",
+        "vmess",
+        "trojan",
+        "hysteria",
+        "hysteria2",
+        "wireguard",
+    ]
+    .iter()
+    .any(|name| protocol.eq_ignore_ascii_case(name))
+        || protocol
+            .get(.."shadowsocks".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("shadowsocks"))
+    {
+        DefaultPolicy::BlockPrivate
+    } else {
+        DefaultPolicy::Allow
+    }
+}
+
 pub(super) fn allows(
     final_rules: &[FreedomFinalRule],
     inbound_protocol: Option<&str>,
@@ -264,21 +319,18 @@ pub(super) fn allows(
     address: IpAddr,
     port: u16,
 ) -> bool {
+    // Xray common/net.IPAddress treats IPv4-mapped IPv6 as IPv4.
+    let address = address.to_canonical();
     for rule in final_rules {
         if rule.matches(network, address, port) {
             return rule.action == FreedomRuleAction::Allow;
         }
     }
 
-    match inbound_protocol.map(str::to_ascii_lowercase).as_deref() {
-        Some("vless-reverse") => false,
-        Some(
-            "vless" | "vmess" | "trojan" | "hysteria" | "hysteria2" | "wireguard",
-        ) => !is_xray_private_ip(address),
-        Some(protocol) if protocol.starts_with("shadowsocks") => {
-            !is_xray_private_ip(address)
-        }
-        _ => true,
+    match default_policy(inbound_protocol) {
+        DefaultPolicy::Block => false,
+        DefaultPolicy::BlockPrivate => !is_xray_private_ip(address),
+        DefaultPolicy::Allow => true,
     }
 }
 
@@ -287,20 +339,7 @@ pub(super) fn requires_target_ip_check(
     inbound_protocol: Option<&str>,
 ) -> bool {
     !final_rules.is_empty()
-        || inbound_protocol.is_some_and(|protocol| {
-            let protocol = protocol.to_ascii_lowercase();
-            protocol == "vless-reverse"
-                || matches!(
-                    protocol.as_str(),
-                    "vless"
-                        | "vmess"
-                        | "trojan"
-                        | "hysteria"
-                        | "hysteria2"
-                        | "wireguard"
-                )
-                || protocol.starts_with("shadowsocks")
-        })
+        || !matches!(default_policy(inbound_protocol), DefaultPolicy::Allow)
 }
 
 fn is_xray_private_ip(address: IpAddr) -> bool {

@@ -834,7 +834,7 @@ fn routing_metadata_is_applied_as_value_transformation() {
         "alice",
         2,
         source_addr,
-        target_addr,
+        &[target_addr],
         &target,
     );
     let transformed = apply_routing_metadata(
@@ -4958,7 +4958,7 @@ fn direct_outbound_routes_by_authenticated_user() {
         "alice",
         2,
         "127.0.0.1:12345".parse().unwrap(),
-        "127.0.0.1:443".parse().unwrap(),
+        &["127.0.0.1:443".parse().unwrap()],
         &NetLocation::from_str("example.com:443", None).unwrap(),
     );
 
@@ -5515,4 +5515,213 @@ async fn tcp_outbound_routes_by_local_process() {
         connection.is_none(),
         "process route should select blackhole"
     );
+}
+
+fn direct_udp_context(
+    protocol: &'static str,
+) -> super::routing::udp::UdpRoutingContext<'static> {
+    super::routing::udp::UdpRoutingContext {
+        inbound_tag: "quic-in",
+        user: "test",
+        source_addr: "192.0.2.1:12345".parse().unwrap(),
+        protocol,
+        vless_route: 0,
+        policy_identities: &[],
+    }
+}
+
+fn udp_firewall_outbound(settings: serde_json::Value) -> OutboundSummary {
+    let item: OutboundItem = serde_json::from_value(serde_json::json!({
+        "protocol": "freedom", "tag": "direct", "settings": settings,
+    }))
+    .unwrap();
+    compile_static_outbound(&item).unwrap()
+}
+
+#[tokio::test]
+async fn quic_udp_cached_dns_checks_all_candidates_and_current_rules_per_datagram() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let original = "8.8.8.8:53".parse().unwrap();
+    let counting =
+        CountingResolver::new(vec![original, "127.0.0.1:53".parse().unwrap()]);
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let routing = runtime.data_plane().outbound_routing();
+    let location = NetLocation::from_str("answer.test:53", None).unwrap();
+    let target = ResolvedUdpTarget::resolve(&resolver, location.clone(), &routing)
+        .await
+        .unwrap();
+    assert_eq!(target.location(), &location);
+    let rejected = UdpRoute::Blackhole {
+        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.into(),
+    };
+    let allowed = UdpRoute::Forward {
+        address: original,
+        tag: Some("direct".into()),
+    };
+    assert_eq!(
+        target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap(),
+        rejected
+    );
+    assert_eq!(
+        target.route(&routing, direct_udp_context("tuic")).unwrap(),
+        UdpRoute::Forward {
+            address: original,
+            tag: None
+        }
+    );
+
+    let allow = serde_json::json!({"network":"udp","port":53,"action":"allow"});
+    let deny = serde_json::json!({"ip":"127.0.0.0/8","action":"block"});
+    runtime
+        .add_outbound(udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"network":"tcp","action":"block"},allow,deny]
+        })))
+        .unwrap();
+    for protocol in ["hysteria2", "tuic"] {
+        assert_eq!(
+            target
+                .route(&routing, direct_udp_context(protocol))
+                .unwrap(),
+            allowed
+        );
+    }
+    runtime.remove_outbound("direct").unwrap();
+    runtime
+        .add_outbound(udp_firewall_outbound(serde_json::json!({
+            "finalRules":[deny,allow]
+        })))
+        .unwrap();
+    for protocol in ["hysteria2", "tuic"] {
+        assert_eq!(
+            target
+                .route(&routing, direct_udp_context(protocol))
+                .unwrap(),
+            rejected
+        );
+    }
+    assert_eq!(counting.calls(), 1);
+}
+
+#[tokio::test]
+async fn quic_udp_private_defaults_and_mapped_ipv4_rules_apply_before_send() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let counting = CountingResolver::new(Vec::new());
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let default = RuntimeState::new(Vec::new(), Vec::new())
+        .data_plane()
+        .outbound_routing();
+    let restricted = RuntimeState::new(
+        Vec::new(),
+        vec![udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"ip":"127.0.0.0/8","action":"block"},{"action":"allow"}]
+        }))],
+    )
+    .data_plane()
+    .outbound_routing();
+    let rejected = UdpRoute::Blackhole {
+        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.into(),
+    };
+    for ip in ["127.0.0.1", "::ffff:127.0.0.1", "::1", "10.0.0.1"] {
+        let location = NetLocation::from_ip_addr(ip.parse().unwrap(), 8443);
+        let target = ResolvedUdpTarget::resolve(&resolver, location, &default)
+            .await
+            .unwrap();
+        assert_eq!(
+            target
+                .route(&default, direct_udp_context("hysteria2"))
+                .unwrap(),
+            rejected
+        );
+        let result = target
+            .route(&restricted, direct_udp_context("tuic"))
+            .unwrap();
+        assert_eq!(result == rejected, ip.contains("127.0.0.1"), "{ip}");
+    }
+    let mapped =
+        NetLocation::from_ip_addr("::ffff:127.0.0.1".parse().unwrap(), 8443);
+    let target = ResolvedUdpTarget::resolve(&resolver, mapped, &default)
+        .await
+        .unwrap();
+    for (cidr, blocked) in [("::/0", true), ("::ffff:127.0.0.0/104", false)] {
+        let outbound = udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"ip":cidr,"action":"allow"}]
+        }));
+        let routing = RuntimeState::new(Vec::new(), vec![outbound])
+            .data_plane()
+            .outbound_routing();
+        let result = target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap();
+        assert_eq!(result == rejected, blocked, "{cidr}");
+    }
+    assert_eq!(counting.calls(), 0);
+    for invalid in [Vec::new(), vec!["8.8.8.8:80".parse().unwrap()]] {
+        let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(invalid));
+        let location = NetLocation::from_str("answer.test:53", None).unwrap();
+        assert!(
+            ResolvedUdpTarget::resolve(&resolver, location, &default)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn quic_udp_domain_strategy_selects_rules_before_applying_freedom() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let counting = CountingResolver::new(vec![
+        "8.8.8.8:53".parse().unwrap(),
+        "1.1.1.1:53".parse().unwrap(),
+    ]);
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let runtime = RuntimeState::new(
+        Vec::new(),
+        vec![
+            outbound("direct", "freedom"),
+            outbound("blocked", "blackhole"),
+        ],
+    );
+    let routing = runtime.data_plane().outbound_routing();
+    let location = NetLocation::from_str("route.example:53", None).unwrap();
+    let target = ResolvedUdpTarget::resolve(&resolver, location, &routing)
+        .await
+        .unwrap();
+    for (strategy, domain, blocked) in [
+        ("AsIs", "other.example", false),
+        ("IPIfNonMatch", "route.example", false),
+        ("IPIfNonMatch", "other.example", true),
+        ("IPOnDemand", "route.example", true),
+    ] {
+        runtime.replace_routing(
+            RoutingState::from_config(Some(&RoutingConfig {
+                domain_strategy: Some(strategy.into()),
+                rules: vec![
+                    RuleConfig {
+                        ip: vec!["1.1.1.1/32".into()],
+                        outbound_tag: Some("blocked".into()),
+                        ..RuleConfig::default()
+                    },
+                    RuleConfig {
+                        domain: vec![format!("full:{domain}")],
+                        outbound_tag: Some("direct".into()),
+                        ..RuleConfig::default()
+                    },
+                ],
+                ..RoutingConfig::default()
+            }))
+            .unwrap(),
+        );
+        let route = target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap();
+        assert_eq!(
+            matches!(route, UdpRoute::Blackhole { .. }),
+            blocked,
+            "{strategy} {domain}"
+        );
+    }
+    assert_eq!(counting.calls(), 1);
 }
