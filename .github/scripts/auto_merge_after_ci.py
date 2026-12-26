@@ -424,28 +424,29 @@ def should_update_dependabot_branch(
     )
 
 
-def merged_pr_number_from_event(event_name: str, event: dict[str, Any]) -> int:
-    if event_name == "pull_request_target":
-        event_pr = event.get("pull_request") or {}
-        if event.get("action") != "closed" or event_pr.get("merged") is not True:
-            raise SkipAutomation("the Dependabot pull request was not merged")
-        number = event_pr.get("number")
-    elif event_name == "workflow_run":
-        workflow_run = event.get("workflow_run") or {}
-        if (
-            workflow_run.get("name") != "CI"
-            or workflow_run.get("path") != ".github/workflows/ci.yml"
-            or workflow_run.get("event") != "pull_request"
-            or workflow_run.get("conclusion") != "success"
-        ):
-            raise SkipAutomation("the completed workflow is not a successful PR CI run")
-        pull_requests = workflow_run.get("pull_requests") or []
-        if len(pull_requests) != 1:
-            raise SkipAutomation("the CI run has no unique associated pull request")
-        number = pull_requests[0].get("number")
-    else:
-        raise SkipAutomation("this workflow event cannot refresh Dependabot branches")
+def ci_evidence(run: dict[str, Any]) -> dict[str, Any] | None:
+    source = (run.get("name"), run.get("path"), run.get("event"))
+    if run.get("conclusion") != "success":
+        raise SkipAutomation("unsuccessful workflow")
+    if source == ("CI", ".github/workflows/ci.yml", "pull_request"):
+        return run
+    if source[:2] == ("Dependabot PR state", ".github/workflows/dependabot-state.yml") and source[2] in (
+        "pull_request", "pull_request_review"
+    ):
+        # A notification can only trigger a fresh lookup of the actual PR CI.
+        return None
+    raise SkipAutomation("unrecognized workflow source")
 
+
+def merged_pr_number_from_event(event_name: str, event: dict[str, Any]) -> int:
+    if event_name != "workflow_run":
+        raise SkipAutomation("this workflow event cannot refresh Dependabot branches")
+    run = event.get("workflow_run") or {}
+    ci_evidence(run)
+    prs = run.get("pull_requests") or []
+    if len(prs) != 1:
+        raise SkipAutomation("no unique associated pull request")
+    number = prs[0].get("number")
     if not isinstance(number, int) or isinstance(number, bool) or number < 1:
         raise SkipAutomation("the merged pull request has no valid number")
     return number
@@ -527,18 +528,8 @@ def event_targets_auto_merge_branch(
     event: dict[str, Any],
     pull_request: dict[str, Any],
 ) -> bool:
-    # workflow_run's associated PR payload omits the author; the live PR is
-    # checked by process_pull_request before any merge state can be changed.
-    if event_name != "workflow_run" and not is_dependabot_pull_request(pull_request):
-        return False
-    if pull_request.get("base", {}).get("ref") == "master":
-        return True
-    if event_name == "pull_request_target" and event.get("action") == "edited":
-        changes = event.get("changes") or {}
-        base_change = changes.get("base") or {}
-        ref_change = base_change.get("ref") or {}
-        return ref_change.get("from") == "master"
-    return False
+    # Author and head are verified against the live PR before merging.
+    return event_name == "workflow_run" and pull_request.get("base", {}).get("ref") == "master"
 
 
 def latest_ci_run_for_pull_request(
@@ -947,10 +938,16 @@ def self_test() -> None:
     assert not should_update_dependabot_branch(
         {**ordinary_pr, "mergeable_state": "behind"}, "MFSGA/Chimera_Server"
     )
-    assert merged_pr_number_from_event(
-        "pull_request_target",
-        {"action": "closed", "pull_request": {"number": 42, "merged": True}},
-    ) == 42
+    state_run = {
+        "name": "Dependabot PR state",
+        "path": ".github/workflows/dependabot-state.yml",
+        "event": "pull_request",
+        "conclusion": "success",
+        "pull_requests": [{"number": 42}],
+    }
+    assert ci_evidence(state_run) is None
+    assert ci_evidence({**state_run, "event": "pull_request_review"}) is None
+    assert merged_pr_number_from_event("workflow_run", {"workflow_run": state_run}) == 42
     assert merged_pr_number_from_event(
         "workflow_run",
         {
@@ -964,7 +961,8 @@ def self_test() -> None:
         },
     ) == 43
     for invalid_refresh_event in (
-        ("pull_request_target", {"action": "closed", "pull_request": {"merged": False}}),
+        ("workflow_run", {"workflow_run": {**state_run, "path": ".github/workflows/ci.yml"}}),
+        ("workflow_run", {"workflow_run": {**state_run, "conclusion": "failure"}}),
         ("workflow_run", {"workflow_run": {"event": "push", "pull_requests": []}}),
         ("workflow_dispatch", {"inputs": {"merged_pr_number": "42"}}),
     ):
@@ -1089,29 +1087,8 @@ def self_test() -> None:
         assert not auto_merge_scope_allowed([{"filename": protected_path}], 1)
     assert not auto_merge_scope_allowed([], 1)
     assert not auto_merge_scope_allowed([{}], 1)
-    assert event_targets_auto_merge_branch(
-        "pull_request_target", {"action": "opened"}, eligible_pr
-    )
-    assert not event_targets_auto_merge_branch(
-        "pull_request_target", {"action": "opened"}, ordinary_pr
-    )
-    # The workflow_run PR summary omits `user`; the live API fetch performs the
-    # authoritative Dependabot check before any merge request is made.
-    assert event_targets_auto_merge_branch(
-        "workflow_run", {}, {"number": 42, "base": {"ref": "master"}}
-    )
-    non_master_pr = {**eligible_pr, "base": {"ref": "develop"}}
-    assert not event_targets_auto_merge_branch(
-        "pull_request_target", {"action": "opened"}, non_master_pr
-    )
-    assert event_targets_auto_merge_branch(
-        "pull_request_target",
-        {
-            "action": "edited",
-            "changes": {"base": {"ref": {"from": "master"}}},
-        },
-        non_master_pr,
-    )
+    assert event_targets_auto_merge_branch("workflow_run", {}, {"base": {"ref": "master"}})
+    assert not event_targets_auto_merge_branch("workflow_run", {}, {"base": {"ref": "dev"}})
 
     class OrdinaryPullRequestApiStub(MergeFlowApiStub):
         def get(self, path: str) -> dict[str, Any]:
@@ -1167,15 +1144,6 @@ def self_test() -> None:
     else:
         raise AssertionError("Dependabot workflow change was accepted for auto-merge")
     assert not protected_path_api.put_calls
-
-    assert not event_targets_auto_merge_branch(
-        "pull_request_target",
-        {
-            "action": "edited",
-            "changes": {"base": {"ref": {"from": "develop"}}},
-        },
-        non_master_pr,
-    )
 
     class EligiblePullRequestApiStub(MergeFlowApiStub):
         def __init__(self) -> None:
@@ -1286,8 +1254,8 @@ def self_test() -> None:
     refresh_open_dependabot_branches(
         refresh_api,
         "MFSGA/Chimera_Server",
-        "pull_request_target",
-        {"action": "closed", "pull_request": {"number": 42, "merged": True}},
+        "workflow_run",
+        {"workflow_run": state_run},
     )
     assert refresh_api.put_calls == [
         (
@@ -1439,51 +1407,22 @@ def main() -> int:
         if os.environ.get("AUTOMERGE_MODE") == "refresh":
             refresh_open_dependabot_branches(api, repository, event_name, event)
             return 0
-        if event_name == "pull_request_target" and event.get("action") == "closed":
-            refresh_open_dependabot_branches(api, repository, event_name, event)
-            return 0
-        if event_name == "workflow_run":
-            workflow_run = event.get("workflow_run", {})
-            if (
-                workflow_run.get("name") != "CI"
-                or workflow_run.get("path") != ".github/workflows/ci.yml"
-                or workflow_run.get("event") != "pull_request"
-                or workflow_run.get("conclusion") != "success"
-            ):
-                raise SkipAutomation("the completed workflow is not a successful PR CI run")
-            run_id = str(workflow_run.get("id", ""))
-            if not run_id or run_id != os.environ.get("WORKFLOW_RUN_ID"):
-                raise SkipAutomation("workflow-run ID does not match the event")
-            pull_requests = workflow_run.get("pull_requests") or []
-            if not pull_requests:
-                raise SkipAutomation("the CI run has no associated pull request")
-            if len(pull_requests) != 1:
-                raise SkipAutomation("the CI run is associated with multiple PRs; refusing ambiguous serialization")
-        elif event_name in {"pull_request_target", "pull_request_review"}:
-            event_pr = event.get("pull_request") or {}
-            action = event.get("action")
-            if event_name == "pull_request_target":
-                if action not in {
-                    "opened",
-                    "reopened",
-                    "synchronize",
-                    "edited",
-                    "ready_for_review",
-                    "converted_to_draft",
-                }:
-                    raise SkipAutomation("the pull request event does not affect merge authorization")
-            elif action not in {"submitted", "edited", "dismissed"}:
-                raise SkipAutomation("the pull request review event is not actionable")
-            pull_requests = [event_pr]
-            workflow_run = None
-        else:
+        if event_name != "workflow_run":
             raise SkipAutomation("this workflow event does not authorize auto-merge checks")
+        run = event.get("workflow_run") or {}
+        run_id = str(run.get("id", ""))
+        if not run_id or run_id != os.environ.get("WORKFLOW_RUN_ID"):
+            raise SkipAutomation("workflow-run ID does not match the event")
+        workflow_run = ci_evidence(run)
+        pull_requests = run.get("pull_requests") or []
+        if len(pull_requests) != 1:
+            raise SkipAutomation("no unique associated pull request")
 
         for event_pr in pull_requests:
             if not event_targets_auto_merge_branch(event_name, event, event_pr):
                 print(
                     f"Skipping PR #{event_pr.get('number', '?')}: "
-                    "it does not target master or change away from master"
+                    "it does not target master"
                 )
                 continue
             try:

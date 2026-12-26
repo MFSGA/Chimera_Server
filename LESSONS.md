@@ -15,6 +15,7 @@
 | --- | --- | --- | --- | --- | --- |
 | LESSON-20261226-002 | 2026-12-26 | Freedom / VLESS | 别名被忽略导致策略和认证偏差，错误回显配置值 | 本地回环验证通过 | `ebb0086` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261225-001 | 2026-12-25 | CI / Rust | 本地旧工具链漏检了格式和 Clippy 问题 | Rust 1.101.0 本地检查通过 | [CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) |
+| LESSON-20261223-001 | 2026-12-23 | CI | GitHub 阻止公开仓库的 pull_request_target 触发，任务数为零 | 已改用无权限通知和默认分支复核，待线上事件验证 | [运行 51273544246](https://github.com/MFSGA/Chimera_Server/actions/runs/51273544246)，执行 `python3 .github/scripts/auto_merge_after_ci.py --self-test`，再检查 Dependabot PR 的通知与同 SHA CI |
 | LESSON-20261211-003 | 2026-12-11 | Test / Performance | 探针将已测得的 API 超时当成测试执行失败，跳过完整汇总 | 十格数据已恢复并验证；临时 runner 需修正完成状态语义 | Q4/Q8 的 10 格、精确吞吐字节和全部 API 结果已持久化；Q8 有 1 次 timeout；runner 在结束后因零错误断言退出 1，独立分析器据保留数据生成并验证汇总 |
 | LESSON-20261211-002 | 2026-12-11 | Test / Performance | 1,000 流吞吐汇总把可变批次数和上中位数当作可比速率 | 固定工作量复测完成；初始筛查已排除 | 初筛 cell 的方向批次数为 1 或 2；双批 cell 的 `upload_median_mbps` 选中 6.496 Gbit/s，而总字节数/完整方向时长为 4.395 Gbit/s；固定两批/方向、共同窗口除总字节的五对复测见性能报告 |
 | LESSON-20261211-001 | 2026-12-11 | Test / Performance | Q4 五轮配对 runner 只运行了一格/变体 | 已修复并复验；少采样结果已排除 | 旧 summary 实有 2 格而非 10 格；新的配对摘要验证器拒绝该结果，三批修正后的 10 格结果通过 |
