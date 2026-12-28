@@ -20,11 +20,8 @@ use super::{
 };
 use crate::{
     address::NetLocation,
-    outbound::{
-        DirectOutboundAction, connection_routing_input,
-        select_direct_outbound_with_policy_identities,
-    },
-    resolver::{Resolver, resolve_single_address},
+    outbound::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext},
+    resolver::Resolver,
     runtime::{DataPlaneRuntime, OutboundRoutingRuntime},
     traffic::{
         ConnectionGuard, TrafficContext, record_transfer, register_connection,
@@ -262,7 +259,9 @@ pub(super) async fn drive_udp_datagrams(
         // Both shoes and Xray hand a destination to the forwarding path only
         // after defragmentation completes. Incomplete fragments must not resolve
         // or mutate the session destination on their own.
-        if session.last_location.as_ref() != Some(&completed_location) {
+        if session.target.as_ref().map(ResolvedUdpTarget::location)
+            != Some(&completed_location)
+        {
             let remove_pending_session = session.is_pending();
             if !allows_hysteria2_domain(
                 &outbound_routing,
@@ -271,17 +270,20 @@ pub(super) async fn drive_udp_datagrams(
                 &inbound_tag,
                 &completed_location,
             ) {
+                if session.is_pending() {
+                    sessions.remove(&session_id);
+                }
                 continue;
             }
-            let updated_addr = match resolve_single_address(
+            let target = match ResolvedUdpTarget::resolve(
                 &resolver,
-                &completed_location,
+                completed_location.clone(),
+                &outbound_routing,
             )
             .await
             {
                 Ok(addr) => addr,
                 Err(err) => {
-                    runtime.record_user_domain_dns_failure();
                     warn!(
                         "Failed to resolve updated hysteria2 UDP destination {}: {}",
                         completed_location, err
@@ -292,34 +294,23 @@ pub(super) async fn drive_udp_datagrams(
                     continue;
                 }
             };
-            session.last_location = Some(completed_location);
-            session.last_socket_addr = Some(updated_addr);
+            session.target = Some(target);
         }
 
-        let last_location = session
-            .last_location
+        let target = session
+            .target
             .as_ref()
-            .expect("completed UDP packet must have a destination")
-            .clone();
-        let last_socket_addr = session
-            .last_socket_addr
-            .expect("resolved UDP destination must have a socket address");
-
-        let mut route_input = connection_routing_input(
-            inbound_tag.as_str(),
-            &identity,
-            3,
-            peer_addr,
-            last_socket_addr,
-            &last_location,
-        );
-        route_input.protocol = "hysteria2".to_string();
-        route_input.vless_route = auth_ctx.vless_route;
-        let action = match select_direct_outbound_with_policy_identities(
+            .expect("completed UDP packet must have a destination");
+        let action = match target.route(
             &outbound_routing,
-            &route_input,
-            "udp",
-            &policy_identities,
+            UdpRoutingContext {
+                inbound_tag: inbound_tag.as_str(),
+                user: &identity,
+                source_addr: peer_addr,
+                protocol: "hysteria2",
+                vless_route: auth_ctx.vless_route,
+                policy_identities: &policy_identities,
+            },
         ) {
             Ok(action) => action,
             Err(err) => {
@@ -327,13 +318,16 @@ pub(super) async fn drive_udp_datagrams(
                     "Failed to route hysteria2 UDP payload for session {}: {}",
                     session_id, err
                 );
+                if session.is_pending() {
+                    sessions.remove(&session_id);
+                }
                 continue;
             }
         };
         let mut traffic_context = session.base_context.clone();
 
-        match action {
-            DirectOutboundAction::Blackhole { tag } => {
+        let last_socket_addr = match action {
+            UdpRoute::Blackhole { tag } => {
                 traffic_context = traffic_context.with_outbound_tag(tag.clone());
                 record_transfer(
                     Some(traffic_context),
@@ -344,26 +338,18 @@ pub(super) async fn drive_udp_datagrams(
                     "hysteria2 UDP payload for session {} dropped by blackhole outbound {}",
                     session_id, tag
                 );
+                if session.is_pending() {
+                    sessions.remove(&session_id);
+                }
                 continue;
             }
-            DirectOutboundAction::Freedom { tag: Some(tag), .. } => {
-                traffic_context = traffic_context.with_outbound_tag(tag);
+            UdpRoute::Forward { address, tag } => {
+                if let Some(tag) = tag {
+                    traffic_context = traffic_context.with_outbound_tag(tag);
+                }
+                address
             }
-            DirectOutboundAction::Freedom { tag: None, .. } => {}
-            DirectOutboundAction::Socks { outbound }
-            | DirectOutboundAction::Vless { outbound }
-            | DirectOutboundAction::Trojan { outbound } => {
-                warn!("hysteria2 UDP outbound {} is not implemented", outbound.tag);
-                continue;
-            }
-            #[cfg(feature = "vless-reverse")]
-            DirectOutboundAction::VlessReverse { tag } => {
-                warn!(
-                    "VLESS Reverse outbound {tag} is not supported for Hysteria2 UDP sessions"
-                );
-                continue;
-            }
-        }
+        };
 
         session.activate_udp_path(
             session_id,
@@ -381,7 +367,7 @@ pub(super) async fn drive_udp_datagrams(
                 last_socket_addr,
                 UdpResponseContext {
                     traffic_context: traffic_context.clone(),
-                    client_location: last_location,
+                    client_location: completed_location,
                 },
             );
 
@@ -476,8 +462,7 @@ pub(super) fn udp_session_is_idle(
 pub(super) struct UdpSession {
     socket: Option<Arc<UdpSocket>>,
     fragments: LruCache<u16, FragmentedPacket>,
-    last_location: Option<NetLocation>,
-    last_socket_addr: Option<SocketAddr>,
+    target: Option<ResolvedUdpTarget>,
     last_active: Arc<RwLock<Instant>>,
     base_context: TrafficContext,
     response_contexts: Option<Arc<RwLock<HashMap<SocketAddr, UdpResponseContext>>>>,
@@ -490,8 +475,7 @@ impl UdpSession {
         Self {
             socket: None,
             fragments: hysteria2_fragment_cache(),
-            last_location: None,
-            last_socket_addr: None,
+            target: None,
             last_active: Arc::new(RwLock::new(Instant::now())),
             base_context,
             response_contexts: None,
@@ -501,7 +485,7 @@ impl UdpSession {
     }
 
     fn is_pending(&self) -> bool {
-        self.last_location.is_none() && self.socket.is_none()
+        self.socket.is_none() && self.fragments.is_empty()
     }
 
     fn activate_udp_path(

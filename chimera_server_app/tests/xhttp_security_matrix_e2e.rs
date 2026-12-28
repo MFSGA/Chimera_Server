@@ -192,11 +192,10 @@ async fn run_security_case(case: SecurityCase, payload_len: usize, ack_trace: bo
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": xray_stream_settings(
                     case,

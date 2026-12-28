@@ -1,8 +1,8 @@
 use std::{
     io,
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use tokio::{
@@ -11,10 +11,11 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-use crate::{
-    async_stream::AsyncStream,
-    traffic::{TrafficContext, record_transfer},
-};
+#[cfg(feature = "traffic")]
+use crate::traffic::record_transfer;
+use crate::{async_stream::AsyncStream, traffic::TrafficContext};
+#[cfg(feature = "traffic")]
+use std::sync::{Arc, atomic::AtomicU64};
 
 #[cfg(target_os = "linux")]
 mod linux_splice;
@@ -183,28 +184,49 @@ pub(crate) struct TcpRelayResult {
     fallback_reason: Option<RelayFallbackReason>,
 }
 
+// The timeout progress channel is independent of traffic accounting. Keep
+// the handle zero-sized in profiles without metering, including splice.
+#[derive(Clone)]
 pub(crate) struct RelayTrafficAccounting {
+    #[cfg(feature = "traffic")]
+    counters: Arc<RelayCounters>,
+}
+
+#[cfg(feature = "traffic")]
+struct RelayCounters {
     context: Option<TrafficContext>,
     left_to_right_bypassed: AtomicU64,
     right_to_left_bypassed: AtomicU64,
 }
 
 impl RelayTrafficAccounting {
-    pub(crate) fn new(context: Option<TrafficContext>) -> Arc<Self> {
-        Arc::new(Self {
-            context,
-            left_to_right_bypassed: AtomicU64::new(0),
-            right_to_left_bypassed: AtomicU64::new(0),
-        })
+    #[cfg(not(feature = "traffic"))]
+    pub(crate) fn new(_: Option<TrafficContext>) -> Self {
+        Self {}
     }
 
+    #[cfg(feature = "traffic")]
+    pub(crate) fn new(context: Option<TrafficContext>) -> Self {
+        Self {
+            counters: Arc::new(RelayCounters {
+                context,
+                left_to_right_bypassed: AtomicU64::new(0),
+                right_to_left_bypassed: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    #[cfg(not(feature = "traffic"))]
+    fn record_bypassed(&self, _: RelayDirection, _: usize) {}
+
+    #[cfg(feature = "traffic")]
     fn record_bypassed(&self, direction: RelayDirection, bytes: usize) {
         if bytes == 0 {
             return;
         }
         let counter = match direction {
-            RelayDirection::LeftToRight => &self.left_to_right_bypassed,
-            RelayDirection::RightToLeft => &self.right_to_left_bypassed,
+            RelayDirection::LeftToRight => &self.counters.left_to_right_bypassed,
+            RelayDirection::RightToLeft => &self.counters.right_to_left_bypassed,
         };
         let increment = bytes as u64;
         let _ =
@@ -214,7 +236,8 @@ impl RelayTrafficAccounting {
     }
 }
 
-impl Drop for RelayTrafficAccounting {
+#[cfg(feature = "traffic")]
+impl Drop for RelayCounters {
     fn drop(&mut self) {
         let upload = self.left_to_right_bypassed.load(Ordering::Relaxed);
         let download = self.right_to_left_bypassed.load(Ordering::Relaxed);
@@ -260,13 +283,13 @@ impl Default for RelayProgress {
 #[derive(Clone)]
 pub(super) struct RelayProgressReporter {
     sender: Option<watch::Sender<RelayProgress>>,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
 }
 
 impl RelayProgressReporter {
     pub(super) fn new(
         sender: watch::Sender<RelayProgress>,
-        accounting: Arc<RelayTrafficAccounting>,
+        accounting: RelayTrafficAccounting,
     ) -> Self {
         Self {
             sender: Some(sender),
@@ -274,7 +297,8 @@ impl RelayProgressReporter {
         }
     }
 
-    fn without_activity_watch(accounting: Arc<RelayTrafficAccounting>) -> Self {
+    #[cfg(feature = "traffic")]
+    fn without_activity_watch(accounting: RelayTrafficAccounting) -> Self {
         Self {
             sender: None,
             accounting,
@@ -497,20 +521,21 @@ where
 pub(crate) async fn copy_bidirectional_with_accounting<A, B>(
     left: &mut A,
     right: &mut B,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
-    copy_bidirectional_inner(
-        left,
-        right,
-        Some(RelayProgressReporter::without_activity_watch(accounting)),
-        None,
-        configured_relay_backend(),
-    )
-    .await
+    #[cfg(feature = "traffic")]
+    let progress = Some(RelayProgressReporter::without_activity_watch(accounting));
+    #[cfg(not(feature = "traffic"))]
+    let progress = {
+        let _ = accounting;
+        None
+    };
+    copy_bidirectional_inner(left, right, progress, None, configured_relay_backend())
+        .await
 }
 
 pub(super) async fn copy_bidirectional_with_progress<A, B>(

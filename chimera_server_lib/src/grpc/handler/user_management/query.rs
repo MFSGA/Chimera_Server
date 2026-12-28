@@ -184,6 +184,7 @@ impl HandlerServiceImpl {
                                         sniffing: None,
                                     }
                                 }),
+                                ..Default::default()
                             }
                             .encode_to_vec(),
                         }),

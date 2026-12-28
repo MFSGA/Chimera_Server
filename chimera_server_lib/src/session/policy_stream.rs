@@ -2,7 +2,6 @@ use std::{
     future::pending,
     io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -178,7 +177,7 @@ pub(crate) async fn copy_bidirectional_with_timeouts_and_accounting<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
@@ -192,7 +191,7 @@ async fn copy_bidirectional_with_timeouts_inner<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
     force_splice_downlink: bool,
 ) -> io::Result<TcpRelayResult>
 where

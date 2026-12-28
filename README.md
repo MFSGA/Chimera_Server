@@ -62,6 +62,27 @@ cargo run -p chimera_server_app -- --help
 
 部分示例需要证书、地理数据文件、Linux TUN 或特定编译 feature。每个组合的状态和前置条件见对应示例说明，不要将示例通过配置检查视为互通验证。
 
+### 选择构建档位
+
+性能版 `full-performance` 只保留普通代理运行所需的能力。它与标准版编译相同的代理协议及传输，支持同一进程多入站、多用户、TCP/UDP、TLS、REALITY、DNS 和路由。gRPC 传输仍可用。Linux TUN 和站点网关与标准版一样需要单独选用。
+
+```sh
+cargo build --release --locked -p chimera_server_app --no-default-features --features full-performance
+```
+
+一次只构建一个包。可在下表中选择不同的 `--features` 参数。
+
+| 档位 | Feature | 自定义规则 | 默认私网保护 | 统计、管理 API、监控和远程配置 |
+| --- | --- | --- | --- | --- |
+| 标准 | `full`（默认） | 开 | 开 | 开 |
+| 精简 | `full-core` | 关 | 开 | 开 |
+| 纯代理 | `full-performance`（等同 `protocols`） | 关 | 关 | 关 |
+| 纯代理加私网保护 | `full-performance,freedom-default-policy` | 关 | 开 | 关 |
+
+**注意访问权限。** 关闭默认私网保护后，普通 VLESS、HY2 等入站可能访问本机、内网和链路本地地址。公网部署建议保留私网保护。加上 `freedom-protection` 可恢复两项保护。VLESS Reverse 仍默认拒绝，没有自定义放行规则时无法通过 Freedom 访问目标。
+
+**从旧性能版升级。** 新版读取本地文件或 `stdin:`，没有流量计费、在线统计或管理面。需要原性能版的全部能力时，使用 `--no-default-features --features full-performance,traffic,api,monitoring,remote-config`。可按需添加其中的选项。未编译的能力会在配置阶段报错。升级前请用目标二进制执行 `--config <文件> --check`。详见[构建入口](ITERATION_GUIDE.md#132-当前可用的构建入口)和[配置说明](chimera_server_lib/src/config/README.md#proxy-only-builds)。
+
 ## 安装
 
 Linux 发布版安装、从源码安装、服务注册、升级与回滚流程见[安装指南](AGENT_INSTALL.md)。安装脚本默认保留目标机器上已有的配置文件。发布资产和支持平台以 Releases 与安装指南为准。

@@ -2099,6 +2099,10 @@ async fn session_udp_write_error_waits_for_local_worker_cleanup() {
 
 #[cfg(feature = "trojan")]
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn multi_directional_udp_relays_trojan_packets() {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2451,6 +2455,10 @@ async fn session_udp_routes_through_trojan_outbound() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn bidirectional_udp_relay_preserves_message_boundaries() {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2610,6 +2618,10 @@ async fn dokodemo_udp_follow_redirect_routes_by_original_destination() {
 
 #[cfg(feature = "shadowsocks")]
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn shadowsocks_udp_packet_stays_owned_after_listener_stop() {
     let target_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -3086,6 +3098,7 @@ async fn udp_routing_selects_blackhole_outbound() {
     );
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[tokio::test]
 async fn dokodemo_udp_applies_freedom_final_rules_to_resolved_target() {
     let runtime = runtime_with_outbounds(vec![

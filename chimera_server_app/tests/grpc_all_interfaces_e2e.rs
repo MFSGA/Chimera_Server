@@ -1,3 +1,6 @@
+// Each harness starts a management listener with StatsService enabled.
+#![cfg(all(feature = "api", feature = "traffic"))]
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -1991,6 +1994,10 @@ fn observatory_get_outbound_status_executes() {
     assert!(tags.contains(BACKUP_TAG));
 }
 
+#[cfg_attr(
+    not(feature = "monitoring"),
+    ignore = "fixture requires active monitoring"
+)]
 #[test]
 fn observatory_grpc_reports_probe_health_transitions() {
     trace_step("==== test observatory probe health transitions start ====");

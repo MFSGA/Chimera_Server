@@ -30,7 +30,9 @@ mod geodata;
 #[cfg(feature = "api")]
 mod grpc;
 
+#[cfg(feature = "monitoring")]
 mod mcp;
+#[cfg(feature = "monitoring")]
 mod metrics;
 
 mod outbound;
@@ -51,9 +53,11 @@ mod resolver;
 #[cfg(feature = "hysteria")]
 pub mod hysteria2_server;
 mod routing_matcher;
+#[cfg(feature = "monitoring")]
 mod routing_observer;
 mod routing_process;
 mod routing_state;
+#[cfg(feature = "monitoring")]
 mod routing_webhook;
 mod server;
 mod session;
@@ -335,11 +339,6 @@ async fn start_async(
         .map_err(|error| Error::InvalidConfig(error.to_string()))?;
     let connection_drain_timeout = plan.shutdown_grace_period;
     let api_config = plan.api;
-    let mcp_configured_without_listen = plan.mcp_configured_without_listen;
-    let mcp_config = plan.mcp;
-    let metrics_config = plan.metrics;
-    let observatory_config = plan.observatory;
-    let burst_observatory_config = plan.burst_observatory;
     let resolved_api = plan.resolved_api;
     let api_listen = resolved_api.listen.clone();
     let skip_inbound_tag = resolved_api.inbound_tag.clone();
@@ -377,12 +376,9 @@ async fn start_async(
     let service_tasks = start_server_resources(
         &runtime_state,
         ServerStartupConfig {
-            mcp: mcp_config,
-            mcp_configured_without_listen,
-            metrics: metrics_config,
+            #[cfg(feature = "monitoring")]
+            monitoring: plan.monitoring,
             skip_inbound_tag,
-            observatory: observatory_config,
-            burst_observatory: burst_observatory_config,
             api: api_config,
             #[cfg(feature = "api")]
             api_listen,
@@ -506,6 +502,7 @@ mod tests {
             .expect("Xray treats a null root reverse pointer as unconfigured");
     }
 
+    #[cfg(feature = "monitoring")]
     #[test]
     fn metrics_listener_config_is_validated_and_counts_as_a_service() {
         let config: crate::config::def::LiteralConfig =
@@ -523,11 +520,15 @@ mod tests {
             .expect("metrics listener should compile");
         plan.ensure_server_component()
             .expect("metrics listener is a server component");
-        let metrics = plan.metrics.expect("metrics plan should be retained");
+        let metrics = plan
+            .monitoring
+            .metrics
+            .expect("metrics plan should be retained");
         assert_eq!(metrics.listen.as_deref(), Some("127.0.0.1:11111"));
         assert_eq!(metrics.tag.as_deref(), Some("metrics_out"));
     }
 
+    #[cfg(feature = "monitoring")]
     #[test]
     fn metrics_without_listen_is_rejected_until_tagged_routing_exists() {
         let config: crate::config::def::LiteralConfig =

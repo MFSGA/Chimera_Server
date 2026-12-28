@@ -39,13 +39,19 @@ async fn udp_stream_and_datagram_roundtrips_record_stats() {
     assert_datagram_roundtrip(&connection, echo_addr, payloads[0]).await;
     assert_stream_roundtrip(&connection, echo_addr, payloads[1]).await;
 
-    assert!(active_connections().iter().any(|entry| {
-        entry.inbound_tag.as_deref() == Some(TEST_INBOUND)
-            && entry.identity.as_deref() == Some(TEST_UUID)
-    }));
-    let expected_bytes = payloads.iter().map(|payload| payload.len() as u64).sum();
-    let after = wait_for_stats(&before, expected_bytes).await;
-    assert_all_stat_deltas(&before, &after, expected_bytes);
+    if cfg!(feature = "traffic") {
+        assert!(active_connections().iter().any(|entry| {
+            entry.inbound_tag.as_deref() == Some(TEST_INBOUND)
+                && entry.identity.as_deref() == Some(TEST_UUID)
+        }));
+        let expected_bytes =
+            payloads.iter().map(|payload| payload.len() as u64).sum();
+        let after = wait_for_stats(&before, expected_bytes).await;
+        assert_all_stat_deltas(&before, &after, expected_bytes);
+    } else {
+        assert!(active_connections().is_empty());
+        assert!(snapshot().per_outbound.is_empty());
+    }
 
     connection.close(0u32.into(), b"done");
     endpoint.wait_idle().await;

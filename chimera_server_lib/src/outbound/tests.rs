@@ -90,6 +90,11 @@ fn freedom_outbound(tag: &str, proxy_protocol: u32) -> OutboundSummary {
 }
 
 pub(crate) fn freedom_outbound_allow_loopback(tag: &str) -> OutboundSummary {
+    #[cfg(not(feature = "freedom-firewall"))]
+    {
+        freedom_outbound(tag, 0)
+    }
+    #[cfg(feature = "freedom-firewall")]
     freedom_outbound_with_final_rules(
         tag,
         serde_json::json!([{
@@ -100,6 +105,7 @@ pub(crate) fn freedom_outbound_allow_loopback(tag: &str) -> OutboundSummary {
     )
 }
 
+#[cfg(feature = "freedom-firewall")]
 pub(crate) fn freedom_outbound_with_final_rules(
     tag: &str,
     final_rules: serde_json::Value,
@@ -834,7 +840,7 @@ fn routing_metadata_is_applied_as_value_transformation() {
         "alice",
         2,
         source_addr,
-        target_addr,
+        &[target_addr],
         &target,
     );
     let transformed = apply_routing_metadata(
@@ -891,6 +897,7 @@ fn static_freedom_outbound_preserves_xray_proxy_protocol() {
     );
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[test]
 fn static_freedom_outbound_compiles_literal_final_rules_and_rejects_ignored_fields()
 {
@@ -957,6 +964,110 @@ fn static_freedom_outbound_compiles_literal_final_rules_and_rejects_ignored_fiel
     }
 }
 
+#[cfg(feature = "freedom-firewall")]
+#[test]
+fn freedom_firewall_takes_precedence_even_when_empty() {
+    let allow = serde_json::json!({"action": "allow"});
+    let block = serde_json::json!({"action": "block"});
+    for (settings, expected) in [
+        (serde_json::json!({"firewall": [block]}), Some(false)),
+        (
+            serde_json::json!({"Firewall": [{"action":"block","IP":"192.0.2.1/32"},allow]}),
+            Some(true),
+        ),
+        (
+            serde_json::json!({"firewall": [{"action":"allow","network":" tcp"},block]}),
+            Some(false),
+        ),
+        (
+            serde_json::json!({"firewall": [block, allow], "finalRules": [allow]}),
+            Some(false),
+        ),
+        (
+            serde_json::json!({"firewall": [allow], "finalRules": [block]}),
+            Some(true),
+        ),
+        (
+            serde_json::json!({"firewall": [], "finalRules": [block]}),
+            None,
+        ),
+        (
+            serde_json::json!({"firewall": null, "finalRules": [block]}),
+            Some(false),
+        ),
+        (serde_json::json!({"finalRules": [allow]}), Some(true)),
+        (
+            serde_json::json!({"firewall": null, "finalRules": null}),
+            None,
+        ),
+    ] {
+        let item: OutboundItem = serde_json::from_value(serde_json::json!({
+            "protocol": "freedom", "tag": "direct", "settings": settings
+        }))
+        .unwrap();
+        let outbound = compile_static_outbound(&item).unwrap();
+        let (_, rules) = super::decode::decode_freedom_settings(&outbound).unwrap();
+        assert_eq!(rules.is_empty(), expected.is_none(), "{settings}");
+        for network in [2, 3] {
+            // The same loopback destination is allowed by default for
+            // Dokodemo and blocked by default for VLESS Reverse.
+            for (protocol, default) in
+                [("dokodemo-door", true), ("vless-reverse", false)]
+            {
+                assert_eq!(
+                    super::freedom_rules::allows(
+                        &rules,
+                        Some(protocol),
+                        network,
+                        "127.0.0.1".parse().unwrap(),
+                        443
+                    ),
+                    expected.unwrap_or(default),
+                    "{settings} network={network} protocol={protocol}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "freedom-firewall")]
+#[test]
+fn invalid_firewall_never_falls_back_to_legacy_rules() {
+    for (rule, field) in [
+        (serde_json::json!({"action":"deny"}), "action"),
+        (
+            serde_json::json!({"action":"block","ip":"127.0.0.1","IP":"::1"}),
+            "ip",
+        ),
+        (serde_json::json!({"action":"block","port":65536}), "port"),
+        (serde_json::json!({"action":"block","delay":"1-5"}), "delay"),
+        (
+            serde_json::json!({"action":"block","blockDelay":"1-5"}),
+            "blockDelay",
+        ),
+        (
+            serde_json::json!({"action":"block","reply":{"type":"http"}}),
+            "reply",
+        ),
+        (
+            serde_json::json!({"action":"block","logLevel":"debug"}),
+            "logLevel",
+        ),
+    ] {
+        let item: OutboundItem = serde_json::from_value(serde_json::json!({
+            "protocol":"freedom", "tag":"edge", "settings": {
+                "firewall":[{"action":"allow"},rule], "finalRules":[{"action":"allow"}]
+            }
+        })).unwrap();
+        let error = compile_static_outbound(&item).expect_err("invalid firewall");
+        assert!(
+            error.contains(&format!("edge firewall[1].{field}")),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(feature = "freedom-firewall")]
 #[test]
 fn published_freedom_settings_share_compiled_final_rules() {
     let outbound = freedom_outbound_with_final_rules(
@@ -981,6 +1092,7 @@ fn published_freedom_settings_share_compiled_final_rules() {
     assert!(Arc::ptr_eq(&first, &second));
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[tokio::test]
 async fn freedom_final_rules_gate_vless_reverse_tcp_and_udp_targets() {
     let item: OutboundItem = serde_json::from_value(serde_json::json!({
@@ -1081,6 +1193,7 @@ async fn reverse_freedom_default_block_all_stops_tcp_before_connect() {
     );
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[tokio::test]
 async fn freedom_final_rules_check_all_dns_candidates_before_dial() {
     let item: OutboundItem = serde_json::from_value(serde_json::json!({
@@ -4742,7 +4855,7 @@ fn direct_outbound_defaults_to_implicit_freedom() {
         DirectOutboundAction::Freedom {
             tag: None,
             proxy_protocol: 0,
-            final_rules: Arc::from([]),
+            final_rules: Default::default(),
         }
     );
 }
@@ -4857,7 +4970,7 @@ fn direct_outbound_routes_by_authenticated_user() {
         "alice",
         2,
         "127.0.0.1:12345".parse().unwrap(),
-        "127.0.0.1:443".parse().unwrap(),
+        &["127.0.0.1:443".parse().unwrap()],
         &NetLocation::from_str("example.com:443", None).unwrap(),
     );
 
@@ -5414,4 +5527,320 @@ async fn tcp_outbound_routes_by_local_process() {
         connection.is_none(),
         "process route should select blackhole"
     );
+}
+
+fn direct_udp_context(
+    protocol: &'static str,
+) -> super::routing::udp::UdpRoutingContext<'static> {
+    super::routing::udp::UdpRoutingContext {
+        inbound_tag: "quic-in",
+        user: "test",
+        source_addr: "192.0.2.1:12345".parse().unwrap(),
+        protocol,
+        vless_route: 0,
+        policy_identities: &[],
+    }
+}
+
+#[cfg(feature = "freedom-firewall")]
+fn udp_firewall_outbound(settings: serde_json::Value) -> OutboundSummary {
+    let item: OutboundItem = serde_json::from_value(serde_json::json!({
+        "protocol": "freedom", "tag": "direct", "settings": settings,
+    }))
+    .unwrap();
+    compile_static_outbound(&item).unwrap()
+}
+
+#[cfg(all(feature = "freedom-firewall", feature = "freedom-default-policy"))]
+#[tokio::test]
+async fn quic_udp_cached_dns_checks_all_candidates_and_current_rules_per_datagram() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let original = "8.8.8.8:53".parse().unwrap();
+    let counting =
+        CountingResolver::new(vec![original, "127.0.0.1:53".parse().unwrap()]);
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let routing = runtime.data_plane().outbound_routing();
+    let location = NetLocation::from_str("answer.test:53", None).unwrap();
+    let target = ResolvedUdpTarget::resolve(&resolver, location.clone(), &routing)
+        .await
+        .unwrap();
+    assert_eq!(target.location(), &location);
+    let rejected = UdpRoute::Blackhole {
+        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.into(),
+    };
+    let allowed = UdpRoute::Forward {
+        address: original,
+        tag: Some("direct".into()),
+    };
+    assert_eq!(
+        target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap(),
+        rejected
+    );
+    assert_eq!(
+        target.route(&routing, direct_udp_context("tuic")).unwrap(),
+        UdpRoute::Forward {
+            address: original,
+            tag: None
+        }
+    );
+
+    let allow = serde_json::json!({"network":"udp","port":53,"action":"allow"});
+    let deny = serde_json::json!({"ip":"127.0.0.0/8","action":"block"});
+    runtime
+        .add_outbound(udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"network":"tcp","action":"block"},allow,deny]
+        })))
+        .unwrap();
+    for protocol in ["hysteria2", "tuic"] {
+        assert_eq!(
+            target
+                .route(&routing, direct_udp_context(protocol))
+                .unwrap(),
+            allowed
+        );
+    }
+    runtime.remove_outbound("direct").unwrap();
+    runtime
+        .add_outbound(udp_firewall_outbound(serde_json::json!({
+            "finalRules":[deny,allow]
+        })))
+        .unwrap();
+    for protocol in ["hysteria2", "tuic"] {
+        assert_eq!(
+            target
+                .route(&routing, direct_udp_context(protocol))
+                .unwrap(),
+            rejected
+        );
+    }
+    assert_eq!(counting.calls(), 1);
+}
+
+#[cfg(all(feature = "freedom-firewall", feature = "freedom-default-policy"))]
+#[tokio::test]
+async fn quic_udp_private_defaults_and_mapped_ipv4_rules_apply_before_send() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let counting = CountingResolver::new(Vec::new());
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let default = RuntimeState::new(Vec::new(), Vec::new())
+        .data_plane()
+        .outbound_routing();
+    let restricted = RuntimeState::new(
+        Vec::new(),
+        vec![udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"ip":"127.0.0.0/8","action":"block"},{"action":"allow"}]
+        }))],
+    )
+    .data_plane()
+    .outbound_routing();
+    let rejected = UdpRoute::Blackhole {
+        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.into(),
+    };
+    for ip in ["127.0.0.1", "::ffff:127.0.0.1", "::1", "10.0.0.1"] {
+        let location = NetLocation::from_ip_addr(ip.parse().unwrap(), 8443);
+        let target = ResolvedUdpTarget::resolve(&resolver, location, &default)
+            .await
+            .unwrap();
+        assert_eq!(
+            target
+                .route(&default, direct_udp_context("hysteria2"))
+                .unwrap(),
+            rejected
+        );
+        let result = target
+            .route(&restricted, direct_udp_context("tuic"))
+            .unwrap();
+        assert_eq!(result == rejected, ip.contains("127.0.0.1"), "{ip}");
+    }
+    let mapped =
+        NetLocation::from_ip_addr("::ffff:127.0.0.1".parse().unwrap(), 8443);
+    let target = ResolvedUdpTarget::resolve(&resolver, mapped, &default)
+        .await
+        .unwrap();
+    for (cidr, blocked) in [("::/0", true), ("::ffff:127.0.0.0/104", false)] {
+        let outbound = udp_firewall_outbound(serde_json::json!({
+            "firewall":[{"ip":cidr,"action":"allow"}]
+        }));
+        let routing = RuntimeState::new(Vec::new(), vec![outbound])
+            .data_plane()
+            .outbound_routing();
+        let result = target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap();
+        assert_eq!(result == rejected, blocked, "{cidr}");
+    }
+    assert_eq!(counting.calls(), 0);
+    for invalid in [Vec::new(), vec!["8.8.8.8:80".parse().unwrap()]] {
+        let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(invalid));
+        let location = NetLocation::from_str("answer.test:53", None).unwrap();
+        assert!(
+            ResolvedUdpTarget::resolve(&resolver, location, &default)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn quic_udp_domain_strategy_selects_rules_before_applying_freedom() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let counting = CountingResolver::new(vec![
+        "8.8.8.8:53".parse().unwrap(),
+        "1.1.1.1:53".parse().unwrap(),
+    ]);
+    let resolver: Arc<dyn Resolver> = Arc::new(counting.clone());
+    let runtime = RuntimeState::new(
+        Vec::new(),
+        vec![
+            outbound("direct", "freedom"),
+            outbound("blocked", "blackhole"),
+        ],
+    );
+    let routing = runtime.data_plane().outbound_routing();
+    let location = NetLocation::from_str("route.example:53", None).unwrap();
+    let target = ResolvedUdpTarget::resolve(&resolver, location, &routing)
+        .await
+        .unwrap();
+    for (strategy, domain, blocked) in [
+        ("AsIs", "other.example", false),
+        ("IPIfNonMatch", "route.example", false),
+        ("IPIfNonMatch", "other.example", true),
+        ("IPOnDemand", "route.example", true),
+    ] {
+        runtime.replace_routing(
+            RoutingState::from_config(Some(&RoutingConfig {
+                domain_strategy: Some(strategy.into()),
+                rules: vec![
+                    RuleConfig {
+                        ip: vec!["1.1.1.1/32".into()],
+                        outbound_tag: Some("blocked".into()),
+                        ..RuleConfig::default()
+                    },
+                    RuleConfig {
+                        domain: vec![format!("full:{domain}")],
+                        outbound_tag: Some("direct".into()),
+                        ..RuleConfig::default()
+                    },
+                ],
+                ..RoutingConfig::default()
+            }))
+            .unwrap(),
+        );
+        let route = target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap();
+        assert_eq!(
+            matches!(route, UdpRoute::Blackhole { .. }),
+            blocked,
+            "{strategy} {domain}"
+        );
+    }
+    assert_eq!(counting.calls(), 1);
+}
+
+#[cfg(not(feature = "freedom-firewall"))]
+#[test]
+fn freedom_profile_rejects_uncompiled_static_and_wire_rules() {
+    for settings in [
+        serde_json::json!({"firewall": [{"action":"block"}]}),
+        serde_json::json!({"finalRules": [{"action":"allow"}]}),
+        serde_json::json!({"FireWall": [], "finalRules":[{"action":"block"}]}),
+        serde_json::json!({"firewall": null,"FinalRules":[]}),
+    ] {
+        let item: OutboundItem = serde_json::from_value(serde_json::json!({
+            "protocol": "freedom", "tag": "edge", "settings": settings
+        }))
+        .unwrap();
+        let error =
+            compile_static_outbound(&item).expect_err("cannot silently drop rules");
+        assert!(
+            error.contains("freedom-firewall") && error.contains("edge"),
+            "{error}"
+        );
+    }
+    // Xray Freedom.Config.final_rules is field 8. Even an empty nested
+    // message is a real rule (allow-all), not an empty repeated field.
+    for wire in [vec![0x42, 0], vec![0x42, 2, 8, 1]] {
+        let mut item = freedom_outbound("edge", 0);
+        item.proxy_settings_value = Some(wire);
+        let err = super::compile_freedom_settings(&item).unwrap_err();
+        assert!(err.to_string().contains("freedom-firewall"));
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        assert!(
+            runtime
+                .add_outbound(item)
+                .unwrap_err()
+                .contains("freedom-firewall")
+        );
+        runtime
+            .add_outbound(freedom_outbound("edge", 0))
+            .expect("invalid rule must not reserve a tag");
+    }
+    assert_eq!(
+        std::mem::size_of::<super::freedom_rules::CompiledRules>(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn freedom_profile_separates_explicit_rules_from_default_policy() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(Vec::new()));
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let routing = runtime.data_plane().outbound_routing();
+    let target = ResolvedUdpTarget::resolve(
+        &resolver,
+        NetLocation::from_str("127.0.0.1:443", None).unwrap(),
+        &routing,
+    )
+    .await
+    .unwrap();
+    let blocked = UdpRoute::Blackhole {
+        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.to_owned(),
+    };
+    for (proto, deny) in [
+        ("hysteria2", cfg!(feature = "freedom-default-policy")),
+        ("vless", cfg!(feature = "freedom-default-policy")),
+        ("vmess", cfg!(feature = "freedom-default-policy")),
+        ("trojan", cfg!(feature = "freedom-default-policy")),
+        ("shadowsocks-2022", cfg!(feature = "freedom-default-policy")),
+        ("wireguard", cfg!(feature = "freedom-default-policy")),
+        ("tuic", false),
+        ("vless-reverse", true),
+    ] {
+        let result = target.route(&routing, direct_udp_context(proto)).unwrap();
+        assert_eq!(result == blocked, deny, "{proto}");
+        assert_eq!(
+            super::freedom_requires_target_ip_check(&routing, None, Some(proto))
+                .unwrap(),
+            deny
+        );
+        assert_eq!(
+            super::freedom_allows_targets(
+                &routing,
+                None,
+                Some(proto),
+                2,
+                &["[::ffff:127.0.0.1]:443".parse().unwrap()]
+            )
+            .unwrap(),
+            !deny
+        );
+    }
+    #[cfg(feature = "freedom-firewall")]
+    for (action, deny) in [("block", true), ("allow", false)] {
+        runtime
+            .add_outbound(udp_firewall_outbound(serde_json::json!({
+                "firewall":[{"ip":"127.0.0.0/8","action":action}]
+            })))
+            .unwrap();
+        let result = target
+            .route(&routing, direct_udp_context("hysteria2"))
+            .unwrap();
+        assert_eq!(result == blocked, deny);
+        runtime.remove_outbound("direct").unwrap();
+    }
 }

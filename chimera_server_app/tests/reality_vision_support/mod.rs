@@ -1,9 +1,12 @@
 #![allow(dead_code)]
 
+#[path = "../tls_test_support/mod.rs"]
+mod tls_test_support;
+
 use std::{
     env,
     fs::{self, File},
-    io::{self, BufReader, Read, Write},
+    io::{self, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -17,14 +20,13 @@ use std::{
 
 use rustls::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError,
-    ServerConfig as RustlsServerConfig, SignatureScheme,
+    SignatureScheme,
     client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use rustls_pemfile::{certs, private_key};
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -198,14 +200,30 @@ pub async fn serial_guard() -> MutexGuard<'static, ()> {
     XRAY_TEST_LOCK.lock().await
 }
 
+fn loopback_outbound(target: SocketAddr) -> Value {
+    assert!(target.ip().is_loopback());
+    let prefix = if target.is_ipv4() { 32 } else { 128 };
+    json!({
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {"finalRules": [{
+            "action": "allow",
+            "network": "tcp",
+            "port": target.port(),
+            "ip": format!("{}/{prefix}", target.ip())
+        }]}
+    })
+}
+
 pub async fn start_vision_harness(
     name: &str,
+    target: SocketAddr,
     server: VisionServerOptions,
     client: VisionClientOptions,
 ) -> VisionHarness {
     let workspace = workspace_root();
     let work_dir = create_test_dir(name);
-    let (reality_dest_addr, dest_accepts) = start_tls13_dest(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let chimera_config_path = work_dir.join("chimera.json");
@@ -264,15 +282,17 @@ pub async fn start_vision_harness(
                     "realitySettings": Value::Object(reality_settings)
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_outbound(target)]
         }),
     );
 
-    let mut client_user = Map::new();
-    client_user.insert("id".into(), Value::String(client.user_id));
-    client_user.insert("encryption".into(), Value::String("none".into()));
+    let mut client_settings = Map::new();
+    client_settings.insert("address".into(), json!("127.0.0.1"));
+    client_settings.insert("port".into(), json!(chimera_port));
+    client_settings.insert("id".into(), Value::String(client.user_id));
+    client_settings.insert("encryption".into(), Value::String("none".into()));
     if let Some(flow) = client.flow {
-        client_user.insert("flow".into(), Value::String(flow));
+        client_settings.insert("flow".into(), Value::String(flow));
     }
 
     write_json(
@@ -289,13 +309,7 @@ pub async fn start_vision_harness(
             "outbounds": [{
                 "tag": "to-chimera",
                 "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [Value::Object(client_user)]
-                    }]
-                },
+                "settings": client_settings,
                 "streamSettings": {
                     "network": "tcp",
                     "security": "reality",
@@ -335,7 +349,7 @@ pub async fn start_chimera_client_harness(
 ) -> ChimeraClientHarness {
     let workspace = workspace_root();
     let work_dir = create_test_dir(&format!("chimera-client-{name}"));
-    let (reality_dest_addr, dest_accepts) = start_tls13_dest(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest().await;
     let server_port = free_localhost_port();
     let socks_port = free_localhost_port();
     let server_config_path = work_dir.join("chimera-server.json");
@@ -458,10 +472,13 @@ rules:
     }
 }
 
-pub async fn start_xray_reference_harness(name: &str) -> XrayReferenceHarness {
+pub async fn start_xray_reference_harness(
+    name: &str,
+    target: SocketAddr,
+) -> XrayReferenceHarness {
     let workspace = workspace_root();
     let work_dir = create_test_dir(&format!("xray-reference-{name}"));
-    let (reality_dest_addr, _) = start_tls13_dest(&workspace).await;
+    let (reality_dest_addr, _) = start_tls13_dest().await;
     let server_port = free_localhost_port();
     let socks_port = free_localhost_port();
     let server_config_path = work_dir.join("xray-server.json");
@@ -495,7 +512,7 @@ pub async fn start_xray_reference_harness(name: &str) -> XrayReferenceHarness {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_outbound(target)]
         }),
     );
     write_json(
@@ -513,15 +530,11 @@ pub async fn start_xray_reference_harness(name: &str) -> XrayReferenceHarness {
                 "tag": "to-reference",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": server_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": server_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -823,9 +836,9 @@ pub fn start_half_close_server() -> SocketAddr {
 }
 
 pub async fn start_tls_echo_server() -> SocketAddr {
-    let workspace = workspace_root();
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(&workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::tls_server_config()));
     let listener = TokioTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind TLS echo server");
@@ -860,9 +873,10 @@ pub async fn start_tls_echo_server() -> SocketAddr {
     addr
 }
 
-async fn start_tls13_dest(workspace: &Path) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn start_tls13_dest() -> (SocketAddr, Arc<AtomicUsize>) {
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::reality_destination_config()));
     let listener = TokioTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind REALITY TLS 1.3 destination");
@@ -1265,27 +1279,6 @@ fn install_rustls_provider() {
             rustls::crypto::aws_lc_rs::default_provider(),
         );
     });
-}
-
-fn tls_server_config(workspace: &Path) -> RustlsServerConfig {
-    let cert_file =
-        File::open(workspace.join("cert/cert.pem")).expect("open TLS certificate");
-    let key_file =
-        File::open(workspace.join("cert/key.pem")).expect("open TLS private key");
-    let cert_chain = certs(&mut BufReader::new(cert_file))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("parse TLS certificates");
-    let key = private_key(&mut BufReader::new(key_file))
-        .expect("parse TLS private key")
-        .expect("TLS private key present");
-    RustlsServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("default TLS versions")
-    .with_no_client_auth()
-    .with_single_cert(cert_chain, key)
-    .expect("build TLS server config")
 }
 
 fn tls_test_client_config() -> RustlsClientConfig {

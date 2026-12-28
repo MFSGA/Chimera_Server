@@ -6,6 +6,8 @@ struct StaticFreedomConfig {
     #[serde(default)]
     proxy_protocol: u32,
     #[serde(default)]
+    firewall: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
     final_rules: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
     other_settings: HashMap<String, serde_json::Value>,

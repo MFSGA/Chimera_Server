@@ -500,6 +500,7 @@ impl RoutingState {
                 balancer_overrides,
                 balancer_targets,
             );
+            #[cfg(feature = "monitoring")]
             if let (Some(webhook), Some(outbound_tag)) =
                 (&rule.webhook, outbound_tag.as_deref())
             {
