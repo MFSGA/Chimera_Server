@@ -191,50 +191,8 @@ impl InboundInstance {
 
 #[cfg(feature = "vless")]
 fn single_vless_users(protocol: &ServerProxyConfig) -> Option<Vec<VlessUser>> {
-    let mut matches = Vec::new();
-    collect_vless_users(protocol, &mut matches);
-    (matches.len() == 1).then(|| matches.remove(0))
-}
-
-#[cfg(feature = "vless")]
-fn collect_vless_users(
-    protocol: &ServerProxyConfig,
-    matches: &mut Vec<Vec<VlessUser>>,
-) {
-    match protocol {
-        ServerProxyConfig::Vless { users, .. } => matches.push(users.clone()),
-        #[cfg(feature = "ws")]
-        ServerProxyConfig::Websocket { targets } => match targets.as_ref() {
-            crate::util::option::OneOrSome::One(target) => {
-                collect_vless_users(&target.protocol, matches);
-            }
-            crate::util::option::OneOrSome::Some(targets) => {
-                for target in targets {
-                    collect_vless_users(&target.protocol, matches);
-                }
-            }
-        },
-        #[cfg(feature = "tls")]
-        ServerProxyConfig::Tls(config) => {
-            collect_vless_users(&config.inner, matches)
-        }
-        #[cfg(feature = "reality")]
-        ServerProxyConfig::Reality(config) => {
-            collect_vless_users(&config.inner, matches)
-        }
-        ServerProxyConfig::Xhttp { inner, .. } => {
-            collect_vless_users(inner, matches)
-        }
-        #[cfg(feature = "httpupgrade")]
-        ServerProxyConfig::HttpUpgrade(config) => {
-            collect_vless_users(&config.inner, matches)
-        }
-        #[cfg(feature = "grpc_transport")]
-        ServerProxyConfig::Grpc(config) => {
-            collect_vless_users(&config.inner, matches)
-        }
-        _ => {}
-    }
+    crate::config::server_config::vless_inbound::single_user_list(protocol)
+        .map(<[VlessUser]>::to_vec)
 }
 
 #[cfg(feature = "vless")]

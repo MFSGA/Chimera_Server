@@ -161,16 +161,17 @@ pub fn start_chimera_with_env(
 }
 
 pub fn xray_binary(workspace: &Path) -> PathBuf {
-    env::var_os("XRAY_BIN")
-        .map(PathBuf::from)
-        .map(|path| {
-            if path.is_absolute() {
-                path
-            } else {
-                workspace.join(path)
-            }
-        })
-        .unwrap_or_else(|| workspace.join("xray"))
+    let Some(path) = env::var_os("XRAY_BIN") else {
+        return workspace.join("xray");
+    };
+    // An explicit client opts into real interop. A typo must not look like a pass.
+    let binary = workspace.join(path);
+    assert!(
+        binary.is_file(),
+        "XRAY_BIN is not a file: {}",
+        binary.display()
+    );
+    binary
 }
 
 pub fn start_xray(workspace: &Path, work_dir: &Path, config: &Path) -> ChildGuard {

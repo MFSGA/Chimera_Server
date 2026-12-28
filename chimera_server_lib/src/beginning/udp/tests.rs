@@ -199,7 +199,7 @@ impl AsyncStream for TestStream {}
 
 #[cfg(any(feature = "vless", feature = "vmess"))]
 struct FailingSessionResponseStream {
-    request: Option<(SessionMessage, Vec<u8>)>,
+    request: Option<SessionMessage>,
 }
 
 #[cfg(any(feature = "vless", feature = "vmess"))]
@@ -207,12 +207,10 @@ impl crate::async_stream::AsyncReadSessionMessage for FailingSessionResponseStre
     fn poll_read_session_message(
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<SessionMessage>> {
-        let Some((message, payload)) = self.request.take() else {
+        let Some(message) = self.request.take() else {
             return Poll::Pending;
         };
-        buffer.put_slice(&payload);
         Poll::Ready(Ok(message))
     }
 }
@@ -283,6 +281,29 @@ fn runtime_with_outbounds(outbounds: Vec<OutboundSummary>) -> RuntimeState {
     RuntimeState::new(Vec::new(), outbounds)
 }
 
+async fn select_udp_outbound_with_runtime(
+    runtime: &RuntimeState,
+    inbound_tag: &str,
+    client_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+    target_addr: SocketAddr,
+    target_location: &NetLocation,
+) -> std::io::Result<UdpOutboundAction> {
+    let data_plane = runtime.data_plane();
+    let outbound_routing = data_plane.outbound_routing();
+    let resolver = data_plane.resolver();
+    select_udp_outbound(
+        &outbound_routing,
+        &resolver,
+        inbound_tag,
+        client_addr,
+        local_addr,
+        target_addr,
+        target_location,
+    )
+    .await
+}
+
 fn outbound(tag: &str, protocol: &str) -> OutboundSummary {
     OutboundSummary {
         tag: tag.into(),
@@ -305,7 +326,8 @@ fn signed_user_domain_policy(default_action: &str) -> String {
     });
     let canonical = canonical_json(&value);
     let digest = Sha256::digest(canonical.as_bytes());
-    value["checksum"] = serde_json::Value::String(format!("sha256:{digest:x}"));
+    value["checksum"] =
+        serde_json::Value::String(format!("sha256:{}", hex::encode(digest)));
     value.to_string()
 }
 
@@ -549,6 +571,59 @@ fn global_udp_payload_plan_distinguishes_detached_stale_and_current() {
         }
         _ => panic!("current attachment token should be accepted"),
     }
+}
+
+#[tokio::test]
+async fn global_udp_sender_preserves_payload_for_retry_after_failed_completion() {
+    let (sender, mut receiver) = mpsc::channel(1);
+    let global_sender = SessionUdpSender::Global {
+        sender,
+        attachment_token: 7,
+    };
+    let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
+    let expected = vec![0x5a; 1200];
+    let send_task = tokio::spawn(async move {
+        global_sender.send_to(expected.clone(), target_addr).await
+    });
+
+    let request = receiver.recv().await.expect("global UDP request");
+    assert_eq!(request.attachment_token, 7);
+    assert_eq!(request.target_addr, target_addr);
+    assert!(matches!(
+        &request.payload,
+        GlobalUdpPayloadBuffer::Shared(_)
+    ));
+    assert_eq!(&*request.payload, &[0x5a; 1200]);
+    request
+        .completion
+        .send(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "test completion failure",
+        )))
+        .expect("send completion error");
+
+    assert_eq!(
+        send_task.await.expect("global UDP send task"),
+        Err(vec![0x5a; 1200]),
+    );
+}
+
+#[tokio::test]
+async fn global_udp_sender_returns_payload_when_channel_is_closed() {
+    let (sender, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let global_sender = SessionUdpSender::Global {
+        sender,
+        attachment_token: 8,
+    };
+    let payload = vec![0xa5; 64];
+
+    assert_eq!(
+        global_sender
+            .send_to(payload.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 53)))
+            .await,
+        Err(payload),
+    );
 }
 
 #[test]
@@ -1977,18 +2052,13 @@ async fn session_udp_write_error_waits_for_local_worker_cleanup() {
     });
 
     let stream = FailingSessionResponseStream {
-        request: Some((
-            SessionMessage::Data {
-                session_id: 24,
-                target: NetLocation::from_ip_addr(
-                    target_addr.ip(),
-                    target_addr.port(),
-                ),
-                global_id: None,
-                is_new: true,
-            },
-            b"cleanup".to_vec(),
-        )),
+        request: Some(SessionMessage::Data {
+            session_id: 24,
+            target: NetLocation::from_ip_addr(target_addr.ip(), target_addr.port()),
+            payload: b"cleanup".to_vec(),
+            global_id: None,
+            is_new: true,
+        }),
     };
     let relay = tokio::spawn(run_session_based_udp(
         Box::new(stream),
@@ -2029,6 +2099,10 @@ async fn session_udp_write_error_waits_for_local_worker_cleanup() {
 
 #[cfg(feature = "trojan")]
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn multi_directional_udp_relays_trojan_packets() {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2381,6 +2455,10 @@ async fn session_udp_routes_through_trojan_outbound() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn bidirectional_udp_relay_preserves_message_boundaries() {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2540,6 +2618,10 @@ async fn dokodemo_udp_follow_redirect_routes_by_original_destination() {
 
 #[cfg(feature = "shadowsocks")]
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn shadowsocks_udp_packet_stays_owned_after_listener_stop() {
     let target_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -2997,8 +3079,8 @@ async fn udp_routing_selects_blackhole_outbound() {
         .expect("routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3016,6 +3098,7 @@ async fn udp_routing_selects_blackhole_outbound() {
     );
 }
 
+#[cfg(feature = "freedom-firewall")]
 #[tokio::test]
 async fn dokodemo_udp_applies_freedom_final_rules_to_resolved_target() {
     let runtime = runtime_with_outbounds(vec![
@@ -3031,8 +3114,8 @@ async fn dokodemo_udp_applies_freedom_final_rules_to_resolved_target() {
     ]);
     let target = SocketAddr::from(([198, 51, 100, 9], 53));
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3057,8 +3140,8 @@ async fn udp_routing_rejects_user_domain_policy_before_outbound_selection() {
         .apply_user_domain_policy(&signed_user_domain_policy("reject"))
         .expect("user-domain access policy should apply");
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3099,8 +3182,8 @@ async fn udp_routing_matches_local_ip_and_port() {
         .expect("UDP local metadata routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))),
@@ -3148,8 +3231,8 @@ async fn udp_routing_selects_outbound_by_local_process() {
         .expect("UDP process routing should build"),
     );
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         client_addr,
         None,
@@ -3171,8 +3254,8 @@ async fn udp_routing_selects_outbound_by_local_process() {
 async fn udp_routing_defaults_to_first_outbound() {
     let runtime = runtime_with_outbounds(vec![outbound("direct", "freedom")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3195,8 +3278,8 @@ async fn udp_routing_defaults_to_first_outbound() {
 async fn dokodemo_udp_routing_selects_vless_outbound() {
     let runtime = runtime_with_outbounds(vec![outbound("to-hub", "vless")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "tun-gateway",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3220,8 +3303,8 @@ async fn udp_routing_selects_vless_reverse_outbound() {
     let runtime =
         runtime_with_outbounds(vec![outbound("reverse-out", "vless-reverse")]);
 
-    let action = select_udp_outbound(
-        &runtime.data_plane(),
+    let action = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3255,8 +3338,8 @@ async fn udp_routing_rejects_missing_routed_outbound() {
         .expect("missing UDP outbound routing rule should compile"),
     );
 
-    let error = select_udp_outbound(
-        &runtime.data_plane(),
+    let error = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3292,8 +3375,8 @@ async fn udp_routing_rejects_empty_balancer_without_falling_back() {
         .expect("empty UDP balancer routing rule should compile"),
     );
 
-    let error = select_udp_outbound(
-        &runtime.data_plane(),
+    let error = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,
@@ -3315,8 +3398,8 @@ async fn udp_routing_rejects_empty_balancer_without_falling_back() {
 async fn udp_routing_rejects_unsupported_outbound_protocol() {
     let runtime = runtime_with_outbounds(vec![outbound("proxy", "vmess")]);
 
-    let err = select_udp_outbound(
-        &runtime.data_plane(),
+    let err = select_udp_outbound_with_runtime(
+        &runtime,
         "dokodemo-udp",
         SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
         None,

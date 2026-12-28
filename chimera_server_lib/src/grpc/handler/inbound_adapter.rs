@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "vless")]
+use crate::config::server_config::vless_inbound;
 
 mod stream_settings;
 
@@ -211,10 +213,40 @@ impl HandlerServiceImpl {
         &self,
         config: VlessInboundConfigPayload,
     ) -> Result<ServerProxyConfig, Status> {
+        // Proto3 cannot distinguish an absent string from an empty string.
+        // Legacy HandlerService callers omit decryption when using plain VLESS.
+        let mode = if config.decryption.is_empty() {
+            "none"
+        } else {
+            &config.decryption
+        };
+        vless_inbound::validate_decryption(
+            Some(mode),
+            config.xor_mode,
+            config.seconds_from,
+            config.seconds_to,
+            &config.padding,
+        )
+        .map_err(|reason| {
+            Status::invalid_argument(format!("vless settings.{reason}"))
+        })?;
+        if !config.fallbacks.is_empty() {
+            return Err(Status::invalid_argument(
+                "vless settings.fallbacks are not supported by HandlerService",
+            ));
+        }
         let users = config
             .clients
             .iter()
-            .map(|client| self.parse_vless_user(client))
+            .enumerate()
+            .map(|(index, client)| {
+                self.parse_vless_user(client).map_err(|status| {
+                    Status::invalid_argument(format!(
+                        "vless settings.users[{index}]: {}",
+                        status.message()
+                    ))
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ServerProxyConfig::Vless {
             users,
@@ -230,66 +262,37 @@ impl HandlerServiceImpl {
         let account = user.account.as_ref().ok_or_else(|| {
             Status::invalid_argument("vless client account is required")
         })?;
-        let account = self.decode_typed_message::<VlessAccountWirePayload>(
-            account,
-            &[TYPE_PROXY_VLESS_ACCOUNT, TYPE_PROXY_VLESS_ACCOUNT_V2RAY],
-            "vless account",
-        )?;
-        let user_id = account.id.trim();
-        if user_id.is_empty() {
-            return Err(Status::invalid_argument("vless client id is required"));
-        }
-        validate_vless_flow(&account.flow)?;
-
-        let reverse = match account.reverse {
-            None => None,
-            Some(reverse) => {
-                #[cfg(not(feature = "vless-reverse"))]
-                {
-                    let _ = (&reverse.tag, &reverse.sniffing);
-                    return Err(Status::invalid_argument(
-                        "vless account reverse requires the vless-reverse feature",
-                    ));
-                }
-
-                #[cfg(feature = "vless-reverse")]
-                {
-                    if reverse.tag.is_empty() {
-                        return Err(Status::invalid_argument(
-                            "vless account reverse.tag cannot be empty",
-                        ));
-                    }
-                    if reverse.sniffing.is_some() {
-                        return Err(Status::invalid_argument(
-                            "vless inbound account reverse cannot have sniffing",
-                        ));
-                    }
-                    if !account.flow.is_empty() {
-                        return Err(Status::invalid_argument(
-                            "vless reverse users currently require an empty flow",
-                        ));
-                    }
-                    Some(crate::config::server_config::VlessReverseConfig {
-                        tag: reverse.tag,
-                    })
-                }
-            }
-        };
-
-        Ok(VlessUser {
-            user_id: user_id.to_string(),
-            user_label: if user.email.trim().is_empty() {
-                user_id.to_string()
-            } else {
-                user.email.clone()
-            },
-            user_level: user.level,
+        let account = self
+            .decode_typed_message::<VlessAccountWirePayload>(
+                account,
+                &[TYPE_PROXY_VLESS_ACCOUNT, TYPE_PROXY_VLESS_ACCOUNT_V2RAY],
+                "vless account",
+            )
+            .map_err(|_| {
+                Status::invalid_argument("invalid vless account type or payload")
+            })?;
+        vless_inbound::Account {
+            id: account.id,
+            email: user.email.clone(),
+            level: user.level,
             flow: account.flow,
-            reverse,
+            encryption: Some(account.encryption),
+            xor_mode: account.xor_mode,
+            seconds: account.seconds,
+            padding: account.padding,
+            testseed: account.testseed,
+            reverse: account.reverse.map(|reverse| vless_inbound::Reverse {
+                tag: reverse.tag,
+                sniffing: reverse.sniffing.is_some(),
+            }),
+        }
+        .compile("")
+        .map_err(|reason| {
+            Status::invalid_argument(format!("vless account.{reason}"))
         })
     }
 
-    #[cfg(feature = "vless")]
+    #[cfg(feature = "vmess")]
     pub(super) fn parse_vmess_inbound_config(
         &self,
         config: VmessInboundConfigPayload,
@@ -345,7 +348,7 @@ impl HandlerServiceImpl {
         })
     }
 
-    #[cfg(feature = "vmess")]
+    #[cfg(feature = "shadowsocks")]
     pub(super) fn parse_shadowsocks_user(
         &self,
         protocol: &ServerProxyConfig,
@@ -418,7 +421,11 @@ impl HandlerServiceImpl {
             email: user.email.clone(),
             user_level: user.level,
         };
-        crate::handler::shadowsocks::validate_user(&parsed).map_err(|err| {
+        crate::shadowsocks_credentials::validate_user(
+            &parsed.method,
+            &parsed.password,
+        )
+        .map_err(|err| {
             Status::invalid_argument(format!("invalid shadowsocks user: {err}"))
         })?;
         Ok(parsed)
@@ -452,7 +459,7 @@ impl HandlerServiceImpl {
         }
     }
 
-    #[cfg(feature = "shadowsocks")]
+    #[cfg(feature = "trojan")]
     pub(super) fn parse_trojan_user(
         &self,
         user: &proto::xray::common::protocol::User,

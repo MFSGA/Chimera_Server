@@ -285,10 +285,18 @@ pub(crate) fn build_server_config(
     let private_key = load_private_key(certificate)?;
 
     let versions = tls_versions(min_version, max_version)?;
-    let mut config = rustls::ServerConfig::builder_with_protocol_versions(&versions)
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| {
+                std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            }),
+    )
+    .with_protocol_versions(&versions)
+    .map_err(io::Error::other)?
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, private_key)
+    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     if reject_unknown_sni || encipherment_certificates.len() > 1 {
         let mut sni_certificates =
             Vec::with_capacity(encipherment_certificates.len());
@@ -489,9 +497,7 @@ mod tests {
             Transport,
             server_config::{ServerConfig, ServerProxyConfig},
         },
-        handler::vless_handler::protocol::{
-            COMMAND_TCP, XTLS_VISION_FLOW, encode_flow_addon_data,
-        },
+        handler::vless_handler::protocol::{COMMAND_TCP, XTLS_VISION_FLOW},
         runtime::RuntimeState,
     };
     #[cfg(feature = "vless")]
@@ -529,8 +535,7 @@ mod tests {
 
     #[cfg(feature = "vless")]
     fn vision_vless_tcp_request(user_id: [u8; 16]) -> Vec<u8> {
-        let addon = encode_flow_addon_data(XTLS_VISION_FLOW)
-            .expect("valid VLESS Vision addon");
+        let addon = [b"\x0a\x10".as_slice(), XTLS_VISION_FLOW.as_bytes()].concat();
         let mut request = Vec::with_capacity(32 + addon.len());
         request.push(0);
         request.extend_from_slice(&user_id);
@@ -658,7 +663,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("dynamic VLESS user update must not rebuild TLS handler")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: vision_user_id.into(),
                         user_label: "vision-user".into(),
@@ -679,9 +684,13 @@ mod tests {
             ))
             .expect("trust test certificate");
         let connector = TlsConnector::from(Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("default TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
         ));
 
         let vision = setup_tls_vless_request(

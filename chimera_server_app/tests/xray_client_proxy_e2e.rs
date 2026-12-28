@@ -1,3 +1,5 @@
+mod tls_test_support;
+
 use std::{
     env,
     fs::{self, File},
@@ -14,18 +16,21 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+
 use aws_lc_rs::digest::{SHA256, digest};
 use prost::Message;
 use rustls::{
     ClientConfig as RustlsClientConfig, DigitallySignedStruct, Error as RustlsError,
-    ServerConfig as RustlsServerConfig, SignatureScheme,
+    SignatureScheme,
     client::danger::{
         HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
     },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
-use rustls_pemfile::{certs, private_key};
+use rustls_pemfile::certs;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -148,6 +153,11 @@ impl ChildGuard {
             Err(err) => panic!("failed to poll {}: {err}", self.name),
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
 }
 
 impl Drop for ChildGuard {
@@ -164,13 +174,37 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
     let work_dir = create_test_dir("reality-vision");
     let echo_addr = start_tcp_echo_server();
     let domain_echo_addr = start_tcp_echo_server_v6();
-    let tls_echo_addr = start_tls_echo_server(&workspace).await;
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let tls_echo_addr = start_tls_echo_server().await;
+    let reality_dest_addr = start_tls13_dest().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
 
     let chimera_config_path = work_dir.join("chimera-reality-vision.json");
     let xray_config_path = work_dir.join("xray-reality-vision-client.json");
+    let mut loopback_rules = vec![
+        json!({
+            "action": "allow",
+            "network": "tcp",
+            "port": echo_addr.port(),
+            "ip": "127.0.0.1/32"
+        }),
+        json!({
+            "action": "allow",
+            "network": "tcp",
+            "port": tls_echo_addr.port(),
+            "ip": "127.0.0.1/32"
+        }),
+    ];
+    if let Some(domain_echo_addr) = domain_echo_addr {
+        for ip in ["127.0.0.1/32", "::1/128"] {
+            loopback_rules.push(json!({
+                "action": "allow",
+                "network": "tcp",
+                "port": domain_echo_addr.port(),
+                "ip": ip
+            }));
+        }
+    }
 
     write_json(
         &chimera_config_path,
@@ -202,7 +236,8 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
             }],
             "outbounds": [{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {"finalRules": loopback_rules}
             }]
         }),
     );
@@ -221,15 +256,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -361,8 +392,7 @@ async fn unauthenticated_tls_payload_reaches_vless_vision_fallback() {
     let alpn_fallback_addr = start_tcp_marker_echo_server(b"alpn:");
     let path_fallback_addr = start_tcp_marker_echo_server(b"path:");
     let chimera_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let chimera_config_path =
         work_dir.join("chimera-vless-tls-vision-fallback.json");
 
@@ -471,8 +501,7 @@ async fn unauthenticated_tls_payload_reaches_trojan_fallback_rules() {
     let alpn_addr = start_proxy_protocol_marker_echo_server(1, b"alpn-v1:");
     let path_addr = start_proxy_protocol_marker_echo_server(2, b"path-v2:");
     let chimera_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let config_path = work_dir.join("chimera-trojan-tls-fallback.json");
 
     write_json(
@@ -576,11 +605,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("tls-vision");
     let echo_addr = start_tcp_echo_server();
-    let tls_echo_addr = start_tls_echo_server(&workspace).await;
+    let tls_echo_addr = start_tls_echo_server().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
 
     let chimera_config_path = work_dir.join("chimera-tls-vision.json");
@@ -614,10 +642,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port(), tls_echo_addr.port()])]
         }),
     );
     write_json(
@@ -635,15 +660,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -685,11 +706,22 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
     let (echo_addr, target_accepts) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let valid_socks_port = loop {
+        let port = free_localhost_port();
+        if port != xray_socks_port
+            && port != chimera_port
+            && port != echo_addr.port()
+        {
+            break port;
+        }
+    };
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera-tls-vision-wrong-uuid.json");
     let xray_config_path = work_dir.join("xray-tls-vision-wrong-uuid-client.json");
+    let valid_config_path = work_dir.join("xray-tls-vision-valid-uuid-client.json");
+    let valid_work_dir = work_dir.join("valid-client");
+    fs::create_dir_all(&valid_work_dir).expect("create valid client log directory");
 
     write_json(
         &chimera_config_path,
@@ -719,50 +751,49 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
-    write_json(
-        &xray_config_path,
-        json!({
-            "log": {"loglevel": "warning"},
-            "inbounds": [{
-                "listen": "127.0.0.1",
-                "port": xray_socks_port,
-                "protocol": "socks",
-                "tag": "socks-in",
-                "settings": {"auth": "noauth"}
-            }],
-            "outbounds": [{
-                "tag": "to-chimera",
-                "protocol": "vless",
-                "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": WRONG_TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
-                },
-                "streamSettings": {
-                    "network": "tcp",
-                    "security": "tls",
-                    "tlsSettings": {
-                        "serverName": "localhost",
-                        "pinnedPeerCertSha256": pinned_peer_cert_sha256
-                    }
+    let mut xray_config = json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": xray_socks_port,
+            "protocol": "socks",
+            "tag": "socks-in",
+            "settings": {"auth": "noauth"}
+        }],
+        "outbounds": [{
+            "tag": "to-chimera",
+            "protocol": "vless",
+            "settings": {
+                "address": "127.0.0.1",
+                "port": chimera_port,
+                "id": WRONG_TEST_UUID,
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+            },
+            "streamSettings": {
+                "network": "tcp",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "localhost",
+                    "pinnedPeerCertSha256": pinned_peer_cert_sha256
                 }
-            }]
-        }),
-    );
+            }
+        }]
+    });
+    write_json(&xray_config_path, xray_config.clone());
+    xray_config["inbounds"][0]["port"] = json!(valid_socks_port);
+    xray_config["outbounds"][0]["settings"]["id"] = json!(TEST_UUID);
+    write_json(&valid_config_path, xray_config);
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "error")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
 
@@ -770,14 +801,32 @@ async fn xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision() {
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port)));
     xray.assert_running();
 
+    let mut valid_xray = start_xray(&workspace, &valid_work_dir, &valid_config_path);
+    let valid_socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, valid_socks_port));
+    wait_for_tcp(valid_socks_addr);
+    valid_xray.assert_running();
+    assert_socks5_echo(
+        valid_socks_addr,
+        echo_addr,
+        b"valid UUID through TLS Vision",
+    );
+    wait_for_counter(&target_accepts, 1);
+
     assert_socks5_echo_does_not_succeed(
         SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port)),
         echo_addr,
     );
-    thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !read_lossy(&chimera.stderr_path).contains("invalid VLESS user id") {
+        assert!(
+            Instant::now() < deadline,
+            "Chimera must report the VLESS authentication rejection"
+        );
+        thread::sleep(CONNECT_RETRY_INTERVAL);
+    }
     assert_eq!(
         target_accepts.load(Ordering::SeqCst),
-        0,
+        1,
         "wrong VLESS UUID must be rejected before Chimera dials the requested target"
     );
     chimera.assert_running();
@@ -791,8 +840,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
     let (echo_addr, target_accepts) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path =
         work_dir.join("chimera-tls-vision-truncated-request.json");
@@ -826,10 +874,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
                     }
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -847,15 +892,11 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none",
-                            "flow": "xtls-rprx-vision"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -964,7 +1005,7 @@ async fn truncated_vless_request_over_tls_vision_does_not_dial_target() {
 async fn plain_tls_client_falls_back_to_reality_dest_on_sni_mismatch() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-sni");
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let reality_dest_addr = start_tls13_dest().await;
     let chimera_port = free_localhost_port();
     let chimera_config_path = work_dir.join("chimera-reality-fallback-sni.json");
 
@@ -1018,8 +1059,7 @@ async fn plain_tls_client_falls_back_to_reality_dest_on_sni_mismatch() {
 async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-shortid");
-    let (reality_dest_addr, dest_accepts) =
-        start_tls13_dest_with_counter(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest_with_counter().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let chimera_config_path = work_dir.join("chimera-reality-fallback-shortid.json");
@@ -1073,14 +1113,10 @@ async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -1116,8 +1152,7 @@ async fn xray_client_with_wrong_reality_short_id_falls_back_to_dest() {
 async fn xray_client_with_wrong_reality_sni_falls_back_to_dest() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-fallback-sni-xray");
-    let (reality_dest_addr, dest_accepts) =
-        start_tls13_dest_with_counter(&workspace).await;
+    let (reality_dest_addr, dest_accepts) = start_tls13_dest_with_counter().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let chimera_config_path =
@@ -1172,14 +1207,10 @@ async fn xray_client_with_wrong_reality_sni_falls_back_to_dest() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "tcp",
@@ -1466,7 +1497,11 @@ async fn xray_client_can_proxy_tcp_through_chimera_shadowsocks() {
                 }],
                 "outbounds": [{
                     "tag": "direct",
-                    "protocol": "freedom"
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [
+                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
+                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
+                    ]}
                 }]
             }),
         );
@@ -1758,7 +1793,11 @@ async fn xray_client_can_proxy_tcp_and_aes_udp_through_chimera_shadowsocks_2022(
                 }],
                 "outbounds": [{
                     "tag": "direct",
-                    "protocol": "freedom"
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [
+                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
+                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
+                    ]}
                 }]
             }),
         );
@@ -1930,11 +1969,10 @@ async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": xray_stream
             }]
@@ -1965,8 +2003,18 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_tcp() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera and a versioned Xray client to verify Freedom finalRules"]
 async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
+    check_vless_freedom_targets("clients", "finalRules");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts Chimera and a versioned Xray client to verify users and firewall"]
+async fn xray_client_vless_users_and_freedom_firewall_allow_and_block_tcp_targets() {
+    check_vless_freedom_targets("users", "firewall");
+}
+
+fn check_vless_freedom_targets(user_field: &str, rule_field: &str) {
     let workspace = workspace_root();
-    let work_dir = create_test_dir("vless-freedom-final-rules");
+    let work_dir = create_test_dir(&format!("vless-freedom-{rule_field}"));
     let (allowed_addr, allowed_connections) = start_tcp_echo_server_with_counter();
     let (blocked_addr, blocked_connections) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
@@ -1983,7 +2031,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
                 "protocol": "vless",
                 "tag": "vless-final-rules-in",
                 "settings": {
-                    "clients": [{"id": TEST_UUID, "email": "final-rules@example.test"}],
+                    (user_field): [{"id": TEST_UUID, "email": "final-rules@example.test"}],
                     "decryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
@@ -1992,7 +2040,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
                 "tag": "direct",
                 "protocol": "freedom",
                 "settings": {
-                    "finalRules": [{
+                    (rule_field): [{
                         "action": "allow",
                         "network": "tcp",
                         "port": allowed_addr.port(),
@@ -2015,11 +2063,10 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -2034,7 +2081,7 @@ async fn xray_client_vless_freedom_final_rules_allow_and_block_tcp_targets() {
     wait_for_tcp(socks_addr);
     xray.assert_running();
 
-    assert_socks5_echo(socks_addr, allowed_addr, b"finalRules allowed target");
+    assert_socks5_echo(socks_addr, allowed_addr, b"freedom allowed target");
     assert_eq!(allowed_connections.load(Ordering::SeqCst), 1);
     assert_socks5_echo_does_not_succeed(socks_addr, blocked_addr);
     assert_eq!(blocked_connections.load(Ordering::SeqCst), 0);
@@ -2066,7 +2113,7 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {
                 "hosts": {
                     "allowed.example": echo_ip,
@@ -2098,18 +2145,22 @@ async fn xray_client_domain_access_policy_allows_and_rejects_vless_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -2192,7 +2243,7 @@ async fn xray_client_xhttp_domain_access_policy_allows_and_rejects_target() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2220,11 +2271,10 @@ async fn xray_client_xhttp_domain_access_policy_allows_and_rejects_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2318,7 +2368,7 @@ async fn xray_client_xhttp_tls_domain_access_policy_allows_and_rejects_target() 
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2346,11 +2396,10 @@ async fn xray_client_xhttp_tls_domain_access_policy_allows_and_rejects_target() 
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2460,7 +2509,7 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2488,11 +2537,10 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2519,7 +2567,12 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     thread::sleep(Duration::from_millis(250));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -2567,7 +2620,7 @@ async fn xray_client_xhttp_http3_domain_access_policy_allows_and_rejects_target(
 async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_target() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("vless-xhttp-reality-domain-access-policy");
-    let reality_dest_addr = start_tls13_dest(&workspace).await;
+    let reality_dest_addr = start_tls13_dest().await;
     let (echo_addr, accepted) = start_tcp_echo_server_with_counter();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
@@ -2612,7 +2665,7 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2640,11 +2693,10 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "xhttp",
@@ -2672,7 +2724,12 @@ async fn xray_client_xhttp_reality_domain_access_policy_allows_and_rejects_targe
         }),
     );
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
+    let mut chimera = start_chimera_with_env(
+        &workspace,
+        &work_dir,
+        &chimera_config_path,
+        &[("RUST_LOG", "info")],
+    );
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
     let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
@@ -3124,7 +3181,7 @@ async fn xray_client_route_only_sniffed_domain_reaches_user_policy() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "userDomainAccess": signed_vless_domain_access_policy(
                 TEST_UUID,
                 "blocked.example"
@@ -3144,11 +3201,10 @@ async fn xray_client_route_only_sniffed_domain_reaches_user_policy() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -3215,7 +3271,7 @@ async fn xray_client_native_routing_user_domain_rule_allows_and_rejects_target()
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
             "outbounds": [
-                {"tag": "direct", "protocol": "freedom"},
+                loopback_tcp_freedom_outbound(&[echo_addr.port()]),
                 {"tag": "blocked", "protocol": "blackhole"}
             ],
             "routing": {
@@ -3249,11 +3305,10 @@ async fn xray_client_native_routing_user_domain_rule_allows_and_rejects_target()
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -3313,7 +3368,7 @@ async fn xray_client_vmess_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3340,11 +3395,12 @@ async fn xray_client_vmess_domain_access_policy_allows_and_rejects_target() {
             }},
             "outbounds": [{
                 "protocol": "vmess",
-                "settings": {"vnext": [{
+                "settings": {
                     "address": "127.0.0.1",
                     "port": chimera_port,
-                    "users": [{"id": TEST_UUID, "security": "auto"}]
-                }]},
+                    "id": TEST_UUID,
+                    "security": "auto"
+                },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
         }),
@@ -3404,7 +3460,24 @@ async fn xray_client_trojan_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [
+                    {
+                        "action": "allow",
+                        "network": "tcp",
+                        "port": echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    },
+                    {
+                        "action": "allow",
+                        "network": "udp",
+                        "port": udp_echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    }
+                ]}
+            }],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3523,7 +3596,24 @@ async fn xray_client_hysteria2_domain_access_policy_allows_and_rejects_target() 
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [
+                    {
+                        "action": "allow",
+                        "network": "tcp",
+                        "port": echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    },
+                    {
+                        "action": "allow",
+                        "network": "udp",
+                        "port": udp_echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    }
+                ]}
+            }],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3634,7 +3724,16 @@ async fn xray_client_xudp_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "udp",
+                    "port": udp_echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }],
             "dns": {
                 "hosts": {
                     "allowed.example": echo_ip,
@@ -3666,11 +3765,10 @@ async fn xray_client_xudp_domain_access_policy_allows_and_rejects_target() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"},
                 "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 1}
@@ -3728,7 +3826,16 @@ async fn xray_client_remote_policy_update_reaches_new_xudp_session() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "udp",
+                    "port": udp_echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3756,11 +3863,10 @@ async fn xray_client_remote_policy_update_reaches_new_xudp_session() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "tcp", "security": "none"},
                 "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 1}
@@ -3811,6 +3917,301 @@ async fn xray_client_remote_policy_update_reaches_new_xudp_session() {
     .await;
 }
 
+// This manual benchmark is Linux-only because process CPU and RSS are sampled from /proc.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "manual Xray VLESS XUDP end-to-end throughput and latency probe"]
+async fn xray_client_global_xudp_end_to_end_perf_probe() {
+    let workspace = workspace_root();
+    let work_dir = create_test_dir("vless-global-xudp-perf");
+    let chimera_port = free_localhost_port();
+    let xray_socks_port = free_localhost_port();
+    let chimera_config_path = work_dir.join("chimera.json");
+    let xray_config_path = work_dir.join("xray-client.json");
+    let xray_version = xray_version_triplet(&workspace);
+    let sessions = xudp_perf_env("CHIMERA_XUDP_E2E_SESSIONS", 16);
+    let packets_per_session =
+        xudp_perf_env("CHIMERA_XUDP_E2E_PACKETS_PER_SESSION", 2048);
+    let datagram_size = xudp_perf_env("CHIMERA_XUDP_E2E_DATAGRAM_SIZE", 1200);
+    let inflight_window = xudp_perf_env("CHIMERA_XUDP_E2E_INFLIGHT_WINDOW", 4);
+    let warmup_packets = xudp_perf_env("CHIMERA_XUDP_E2E_WARMUP_PACKETS", 16);
+    let runs = xudp_perf_env("CHIMERA_XUDP_E2E_RUNS", 5);
+
+    assert!((1..=128).contains(&sessions), "sessions must be 1..=128");
+    assert!(packets_per_session > 0, "packet count must be nonzero");
+    assert!(packets_per_session <= u32::MAX as usize);
+    assert!(
+        (8..=4096).contains(&datagram_size),
+        "datagram size must be 8..=4096"
+    );
+    assert!((1..=256).contains(&inflight_window));
+    assert!(runs > 0 && runs <= 20, "runs must be 1..=20");
+    let (udp_echo_addr, echo_counters) =
+        start_xudp_perf_echo_server(sessions, runs).await;
+
+    write_json(
+        &chimera_config_path,
+        json!({
+            "inbounds": [{
+                "listen": "127.0.0.1",
+                "port": chimera_port,
+                "protocol": "vless",
+                "tag": "chimera-vless-global-xudp-perf",
+                "settings": {
+                    "clients": [{"id": TEST_UUID, "email": "xudp-perf@example.test"}],
+                    "decryption": "none"
+                },
+                "streamSettings": {"network": "tcp", "security": "none"}
+            }],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "udp",
+                    "port": udp_echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }]
+        }),
+    );
+    write_json(
+        &xray_config_path,
+        json!({
+            "log": {"loglevel": "warning"},
+            "inbounds": [{
+                "listen": "127.0.0.1",
+                "port": xray_socks_port,
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": true}
+            }],
+            "outbounds": [{
+                "protocol": "vless",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
+                },
+                "streamSettings": {"network": "tcp", "security": "none"},
+                "mux": {"enabled": true, "concurrency": 4, "xudpConcurrency": 4}
+            }]
+        }),
+    );
+
+    let chimera_binary = env::var_os("CHIMERA_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace.join("target/release/chimera_server_app"));
+    assert!(
+        chimera_binary.is_file(),
+        "release server binary not found at {}; build it with `cargo build --release -p chimera_server_app` or set CHIMERA_BIN",
+        chimera_binary.display()
+    );
+    let mut chimera = ChildGuard::spawn(
+        "chimera",
+        &chimera_binary,
+        &[
+            "--config",
+            chimera_config_path.to_str().expect("config utf8"),
+            "--format",
+            "json",
+        ],
+        &work_dir,
+    )
+    .expect("start release Chimera server");
+    wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
+    chimera.assert_running();
+    let mut xray = start_xray(&workspace, &work_dir, &xray_config_path);
+    let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port));
+    wait_for_tcp(socks_addr);
+    xray.assert_running();
+
+    // Reuse the same client associations across runs so measurements reflect
+    // steady-state GlobalID sessions instead of repeated setup and expiry.
+    let mut associations = Vec::with_capacity(sessions);
+    for _ in 0..sessions {
+        associations.push(open_xray_socks_udp_association(socks_addr).await);
+    }
+    for (session_id, association) in associations.iter().enumerate() {
+        let warmup = run_xudp_perf_session(
+            Arc::clone(&association.udp),
+            association.relay_addr,
+            XudpPerfSessionConfig {
+                target_addr: udp_echo_addr,
+                session_id: 0x8000_0000 | session_id as u32,
+                packet_count: warmup_packets,
+                datagram_size,
+                inflight_window,
+                stale_session_ids: &[],
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!("XUDP warmup session {session_id} failed: {error}")
+        });
+        assert_eq!(warmup.sent_packets, warmup_packets);
+        assert_eq!(warmup.received_packets, warmup_packets);
+        assert_eq!(warmup.response_timeout_packets, 0);
+        assert_eq!(warmup.not_sent_packets, 0);
+    }
+
+    println!(
+        "xudp_e2e_environment={{\"xray_version\":\"{}.{}.{}\",\"chimera_binary\":\"release\",\"sessions\":{sessions},\"packets_per_session\":{packets_per_session},\"datagram_size\":{datagram_size},\"inflight_window\":{inflight_window},\"warmup_packets\":{warmup_packets},\"runs\":{runs},\"xudp_concurrency\":4}}",
+        xray_version.0, xray_version.1, xray_version.2
+    );
+
+    for (run, echo_run_counters) in echo_counters.by_run.iter().enumerate() {
+        let server_before = linux_process_snapshot(chimera.pid())
+            .expect("read Chimera process metrics before run");
+        let xray_before = linux_process_snapshot(xray.pid())
+            .expect("read Xray process metrics before run");
+        let start_barrier = Arc::new(tokio::sync::Barrier::new(sessions + 1));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (session_id, association) in associations.iter().enumerate() {
+            let udp = Arc::clone(&association.udp);
+            let relay_addr = association.relay_addr;
+            let barrier = Arc::clone(&start_barrier);
+            let stale_session_ids = (0..run)
+                .map(|previous_run| (previous_run * sessions + session_id) as u32)
+                .collect::<Vec<_>>();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let result = run_xudp_perf_session(
+                    udp,
+                    relay_addr,
+                    XudpPerfSessionConfig {
+                        target_addr: udp_echo_addr,
+                        session_id: (run * sessions + session_id) as u32,
+                        packet_count: packets_per_session,
+                        datagram_size,
+                        inflight_window,
+                        stale_session_ids: &stale_session_ids,
+                    },
+                )
+                .await;
+                (session_id, result)
+            });
+        }
+
+        let wall_started = tokio::time::Instant::now();
+        start_barrier.wait().await;
+        let mut session_samples = Vec::with_capacity(sessions);
+        while let Some(result) = tasks.join_next().await {
+            let (session_id, result) = result.expect("XUDP load task panicked");
+            let sample = result.unwrap_or_else(|error| {
+                panic!("XUDP load session {session_id} failed: {error}")
+            });
+            session_samples.push(sample);
+        }
+        let elapsed = wall_started.elapsed();
+        let server_after = linux_process_snapshot(chimera.pid())
+            .expect("read Chimera process metrics after run");
+        let xray_after = linux_process_snapshot(xray.pid())
+            .expect("read Xray process metrics after run");
+        let echo_received =
+            echo_run_counters.datagrams_received.load(Ordering::Relaxed);
+        let echo_echoed = echo_run_counters.datagrams_echoed.load(Ordering::Relaxed);
+        chimera.assert_running();
+        xray.assert_running();
+
+        let offered_packets = sessions * packets_per_session;
+        let sent_packets = session_samples
+            .iter()
+            .map(|sample| sample.sent_packets)
+            .sum::<usize>();
+        let received_packets = session_samples
+            .iter()
+            .map(|sample| sample.received_packets)
+            .sum::<usize>();
+        let response_timeout_packets = session_samples
+            .iter()
+            .map(|sample| sample.response_timeout_packets)
+            .sum::<usize>();
+        let not_sent_packets = session_samples
+            .iter()
+            .map(|sample| sample.not_sent_packets)
+            .sum::<usize>();
+        let stale_response_packets = session_samples
+            .iter()
+            .map(|sample| sample.stale_response_packets)
+            .sum::<usize>();
+        let first_send_at = session_samples
+            .iter()
+            .filter_map(|sample| sample.first_send_at)
+            .min();
+        let last_response_at = session_samples
+            .iter()
+            .filter_map(|sample| sample.last_response_at)
+            .max();
+        let response_span_seconds = match (first_send_at, last_response_at) {
+            (Some(first_send), Some(last_response)) => {
+                last_response.duration_since(first_send).as_secs_f64()
+            }
+            _ => 0.0,
+        };
+        let mut sorted_latencies = session_samples
+            .iter()
+            .flat_map(|sample| sample.latencies_microseconds.iter().copied())
+            .collect::<Vec<_>>();
+        let (p50_us, p99_us) = if sorted_latencies.is_empty() {
+            (0, 0)
+        } else {
+            (
+                percentile_microseconds(&mut sorted_latencies, 50, 100),
+                percentile_microseconds(&mut sorted_latencies, 99, 100),
+            )
+        };
+        let elapsed_seconds = elapsed.as_secs_f64();
+        let active_packet_rate = if response_span_seconds == 0.0 {
+            0.0
+        } else {
+            received_packets as f64 / response_span_seconds
+        };
+        let wall_packet_rate = received_packets as f64 / elapsed_seconds;
+        let server_cpu_seconds =
+            server_after.cpu_seconds - server_before.cpu_seconds;
+        let xray_cpu_seconds = xray_after.cpu_seconds - xray_before.cpu_seconds;
+
+        println!(
+            "{}",
+            json!({
+                "record_type": "xray-client-global-xudp-e2e",
+                "run": run + 1,
+                "xray_version": format!("{}.{}.{}", xray_version.0, xray_version.1, xray_version.2),
+                "sessions": sessions,
+                "offered_packets": offered_packets,
+                "sent_packets": sent_packets,
+                "received_packets": received_packets,
+                "echo_target_received_packets": echo_received,
+                "echo_target_echoed_packets": echo_echoed,
+                "response_timeout_packets": response_timeout_packets,
+                "not_sent_packets": not_sent_packets,
+                "stale_response_packets": stale_response_packets,
+                "datagram_size": datagram_size,
+                "inflight_window": inflight_window,
+                "elapsed_seconds": elapsed_seconds,
+                "response_span_seconds": response_span_seconds,
+                "received_roundtrips_per_active_second": active_packet_rate,
+                "wall_received_roundtrips_per_second": wall_packet_rate,
+                "rtt_p50_microseconds": p50_us,
+                "rtt_p99_microseconds": p99_us,
+                "chimera_cpu_seconds": server_cpu_seconds,
+                "chimera_cpu_per_million_received_packets": if received_packets == 0 { 0.0 } else { server_cpu_seconds * 1_000_000.0 / received_packets as f64 },
+                "chimera_cpu_one_core_percent": server_cpu_seconds * 100.0 / elapsed_seconds,
+                "chimera_rss_start_kib": server_before.rss_kib,
+                "chimera_rss_end_kib": server_after.rss_kib,
+                "chimera_peak_rss_kib": server_after.peak_rss_kib,
+                "xray_cpu_seconds": xray_cpu_seconds,
+                "xray_cpu_per_million_received_packets": if received_packets == 0 { 0.0 } else { xray_cpu_seconds * 1_000_000.0 / received_packets as f64 },
+                "xray_cpu_one_core_percent": xray_cpu_seconds * 100.0 / elapsed_seconds,
+                "xray_rss_start_kib": xray_before.rss_kib,
+                "xray_rss_end_kib": xray_after.rss_kib,
+                "xray_peak_rss_kib": xray_after.peak_rss_kib
+            })
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera as server and ./xray as client for VLESS WebSocket"]
 async fn xray_client_can_proxy_tcp_through_chimera_vless_ws() {
@@ -3848,7 +4249,16 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_mkcp() {
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "tcp",
+                    "port": echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }]
         }),
     );
     write_json(
@@ -3864,11 +4274,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_vless_mkcp() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }]
@@ -3917,7 +4326,7 @@ async fn xray_client_vless_mkcp_recovers_from_loss_and_reordering() {
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
 
@@ -3939,11 +4348,10 @@ async fn xray_client_vless_mkcp_recovers_from_loss_and_reordering() {
             "outbounds": [{
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": proxy.addr.port(),
-                        "users": [{"id": TEST_UUID, "encryption": "none"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": proxy.addr.port(),
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {"network": "kcp", "security": "none"}
             }]
@@ -3973,8 +4381,7 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
     let echo_addr = start_tcp_echo_server();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera.json");
     let xray_config_path = work_dir.join("xray-client.json");
@@ -4038,7 +4445,7 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
                 },
                 "streamSettings": chimera_stream
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -4054,11 +4461,10 @@ async fn run_xray_client_vmess_transport_case(case: VlessTransportCase) {
             "outbounds": [{
                 "protocol": "vmess",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{"id": TEST_UUID, "security": "auto"}]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "security": "auto"
                 },
                 "streamSettings": xray_stream
             }]
@@ -4121,8 +4527,7 @@ async fn run_xray_client_trojan_transport_case(case: TrojanTransportCase) {
     let echo_addr = start_tcp_echo_server();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
+    let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
     let chimera_config_path = work_dir.join("chimera.json");
     let xray_config_path = work_dir.join("xray-client.json");
@@ -4322,14 +4727,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_grpc() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "grpc",
@@ -4417,14 +4818,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_httpupgrade() {
                 "tag": "to-chimera",
                 "protocol": "vless",
                 "settings": {
-                    "vnext": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "users": [{
-                            "id": TEST_UUID,
-                            "encryption": "none"
-                        }]
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "id": TEST_UUID,
+                    "encryption": "none"
                 },
                 "streamSettings": {
                     "network": "httpupgrade",
@@ -4457,6 +4854,10 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
     let work_dir = create_test_dir("hysteria2");
     let echo_addr = start_tcp_echo_server();
     let udp_echo_addr = start_udp_echo_server().await;
+    let denied = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let denied_port = denied.local_addr().unwrap().port();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
     let (cert_path, key_path) = generate_test_certificate(&work_dir);
@@ -4498,9 +4899,26 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
                     }
                 }
             }],
+            "dns": {"hosts": {"udp-check.example": "127.0.0.1"}},
             "outbounds": [{
                 "tag": "direct",
-                "protocol": "freedom"
+                "protocol": "freedom",
+                "settings": {"finalRules": [
+                    {"action": "block", "network": "udp", "port": denied_port},
+                    {"action": "allow", "network": "udp", "port": denied_port, "ip": "127.0.0.1/32"},
+                    {
+                        "action": "allow",
+                        "network": "tcp",
+                        "port": echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    },
+                    {
+                        "action": "allow",
+                        "network": "udp",
+                        "port": udp_echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    }
+                ]}
             }]
         }),
     );
@@ -4576,11 +4994,25 @@ async fn xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_d
     .await;
     assert_socks5_udp_domain_echo(
         socks_addr,
-        "localhost",
+        "udp-check.example",
         udp_echo_addr.port(),
         b"hysteria2 UDP domain through xray client",
     )
     .await;
+    // Assert non-delivery at the target, even if the client sees no reply.
+    assert_socks5_udp_domain_echo_does_not_succeed(
+        socks_addr,
+        "udp-check.example",
+        denied_port,
+    )
+    .await;
+    let mut buf = [0; 512];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), denied.recv_from(&mut buf))
+            .await
+            .is_err()
+    );
+    assert_socks5_udp_echo(socks_addr, udp_echo_addr, b"allowed after block").await;
 }
 
 #[cfg(feature = "brutal-ack-batch-trace")]
@@ -4632,7 +5064,7 @@ async fn xray_hysteria2_brutal_ack_batch_trace() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -4760,7 +5192,7 @@ async fn xray_hysteria2_brutal_pacing_publication_trace() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -4902,7 +5334,16 @@ fn xray_hysteria2_empty_user_auth_can_proxy_tcp() {
                     }
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"finalRules": [{
+                    "action": "allow",
+                    "network": "tcp",
+                    "port": echo_addr.port(),
+                    "ip": "127.0.0.1/32"
+                }]}
+            }]
         }),
     );
     write_json(
@@ -5000,7 +5441,16 @@ fn xray_hysteria2_uuid_auth_routes_by_embedded_vless_route() {
             }],
             "outbounds": [
                 {"tag": "blocked", "protocol": "blackhole"},
-                {"tag": "direct", "protocol": "freedom"}
+                {
+                    "tag": "direct",
+                    "protocol": "freedom",
+                    "settings": {"finalRules": [{
+                        "action": "allow",
+                        "network": "tcp",
+                        "port": echo_addr.port(),
+                        "ip": "127.0.0.1/32"
+                    }]}
+                }
             ],
             "routing": {
                 "rules": [{
@@ -5184,17 +5634,16 @@ fn workspace_root() -> PathBuf {
 
 fn generate_test_certificate(work_dir: &Path) -> (PathBuf, PathBuf) {
     let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)
-        .expect("generate Hysteria2 interoperability RSA key");
+        .expect("generate interop RSA key");
     let cert = rcgen::CertificateParams::new(["localhost".to_string()])
-        .expect("build Hysteria2 interoperability certificate params")
+        .expect("build interop certificate params")
         .self_signed(&signing_key)
-        .expect("generate Hysteria2 interoperability certificate");
+        .expect("generate interop certificate");
     let cert_path = work_dir.join("cert.pem");
     let key_path = work_dir.join("key.pem");
-    fs::write(&cert_path, cert.pem())
-        .expect("write Hysteria2 interoperability certificate");
+    fs::write(&cert_path, cert.pem()).expect("write interop certificate");
     fs::write(&key_path, signing_key.serialize_pem())
-        .expect("write Hysteria2 interoperability private key");
+        .expect("write interop private key");
     (cert_path, key_path)
 }
 
@@ -5214,6 +5663,25 @@ fn create_test_dir(name: &str) -> PathBuf {
 fn write_json(path: &Path, value: serde_json::Value) {
     let content = serde_json::to_string_pretty(&value).expect("serialize json");
     fs::write(path, content).expect("write json config");
+}
+
+fn loopback_tcp_freedom_outbound(ports: &[u16]) -> Value {
+    let rules: Vec<_> = ports
+        .iter()
+        .map(|port| {
+            json!({
+                "action": "allow",
+                "network": "tcp",
+                "port": port,
+                "ip": "127.0.0.1/32"
+            })
+        })
+        .collect();
+    json!({
+        "tag": "direct",
+        "protocol": "freedom",
+        "settings": {"finalRules": rules}
+    })
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -5413,7 +5881,7 @@ fn to_lower_hex(bytes: &[u8]) -> String {
 fn install_rustls_provider() {
     RUSTLS_PROVIDER.call_once(|| {
         let _ = CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         );
     });
 }
@@ -5428,7 +5896,11 @@ fn start_chimera_with_env(
     config: &Path,
     envs: &[(&str, &str)],
 ) -> ChildGuard {
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_chimera_server_app"));
+    // Allow the same interoperability fixtures to exercise a dedicated
+    // server binary. The ordinary app remains the default test subject.
+    let binary = env::var_os("CHIMERA_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_chimera_server_app")));
     ChildGuard::spawn_with_env(
         "chimera",
         &binary,
@@ -5765,6 +6237,73 @@ fn try_start_tcp_echo_server_on(bind_addr: SocketAddr) -> io::Result<SocketAddr>
     Ok(addr)
 }
 
+#[cfg(target_os = "linux")]
+struct XudpPerfEchoCounters {
+    sessions_per_run: usize,
+    by_run: Vec<XudpPerfEchoRunCounters>,
+}
+
+#[cfg(target_os = "linux")]
+struct XudpPerfEchoRunCounters {
+    datagrams_received: AtomicUsize,
+    datagrams_echoed: AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+async fn start_xudp_perf_echo_server(
+    sessions_per_run: usize,
+    runs: usize,
+) -> (SocketAddr, Arc<XudpPerfEchoCounters>) {
+    let socket = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind XUDP performance echo server");
+    let addr = socket.local_addr().expect("XUDP performance echo address");
+    let counters = Arc::new(XudpPerfEchoCounters {
+        sessions_per_run,
+        by_run: (0..runs)
+            .map(|_| XudpPerfEchoRunCounters {
+                datagrams_received: AtomicUsize::new(0),
+                datagrams_echoed: AtomicUsize::new(0),
+            })
+            .collect(),
+    });
+    let task_counters = Arc::clone(&counters);
+    tokio::spawn(async move {
+        let mut buf = [0u8; 65535];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+            let run_counters = (len >= 4)
+                .then(|| u32::from_be_bytes(buf[..4].try_into().unwrap()))
+                .and_then(|session_id| task_counters.for_session(session_id));
+            if let Some(run_counters) = run_counters {
+                run_counters
+                    .datagrams_received
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            match socket.send_to(&buf[..len], peer).await {
+                Ok(sent) if sent == len => {
+                    if let Some(run_counters) = run_counters {
+                        run_counters
+                            .datagrams_echoed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+    (addr, counters)
+}
+
+#[cfg(target_os = "linux")]
+impl XudpPerfEchoCounters {
+    fn for_session(&self, session_id: u32) -> Option<&XudpPerfEchoRunCounters> {
+        if session_id & 0x8000_0000 != 0 {
+            return None;
+        }
+        self.by_run.get(session_id as usize / self.sessions_per_run)
+    }
+}
+
 async fn start_udp_echo_server() -> SocketAddr {
     let socket = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -5991,13 +6530,14 @@ async fn assert_tls_handshake_to_localhost(_workspace: &Path, addr: SocketAddr) 
     tls.shutdown().await.expect("shutdown fallback TLS stream");
 }
 
-async fn start_tls13_dest(workspace: &Path) -> SocketAddr {
-    start_tls13_dest_with_counter(workspace).await.0
+async fn start_tls13_dest() -> SocketAddr {
+    start_tls13_dest_with_counter().await.0
 }
 
-async fn start_tls_echo_server(workspace: &Path) -> SocketAddr {
+async fn start_tls_echo_server() -> SocketAddr {
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::tls_server_config()));
     let listener =
         TokioTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
@@ -6034,11 +6574,10 @@ async fn start_tls_echo_server(workspace: &Path) -> SocketAddr {
     addr
 }
 
-async fn start_tls13_dest_with_counter(
-    workspace: &Path,
-) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn start_tls13_dest_with_counter() -> (SocketAddr, Arc<AtomicUsize>) {
     install_rustls_provider();
-    let acceptor = TlsAcceptor::from(Arc::new(tls_server_config(workspace)));
+    let acceptor =
+        TlsAcceptor::from(Arc::new(tls_test_support::reality_destination_config()));
     let listener =
         TokioTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
@@ -6061,29 +6600,16 @@ async fn start_tls13_dest_with_counter(
     (addr, accepted)
 }
 
-fn tls_server_config(workspace: &Path) -> RustlsServerConfig {
-    let cert_path = workspace.join("cert/cert.pem");
-    let key_path = workspace.join("cert/key.pem");
-    let cert_file = File::open(&cert_path).expect("open tls cert");
-    let key_file = File::open(&key_path).expect("open tls key");
-    let cert_chain = certs(&mut BufReader::new(cert_file))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("parse tls certs");
-    let key = private_key(&mut BufReader::new(key_file))
-        .expect("parse tls private key")
-        .expect("tls private key present");
-    RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, key)
-        .expect("build tls server config")
-}
-
 fn tls_test_client_config() -> RustlsClientConfig {
     install_rustls_provider();
-    RustlsClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptTestServerCert))
-        .with_no_client_auth()
+    RustlsClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptTestServerCert))
+    .with_no_client_auth()
 }
 
 async fn assert_socks5_echo_async(
@@ -6184,6 +6710,303 @@ async fn assert_socks5_udp_echo(
         payload.len()
     );
     assert_eq!(&response[payload_offset..len], payload);
+}
+
+#[cfg(target_os = "linux")]
+struct XraySocksUdpAssociation {
+    _control: tokio::net::TcpStream,
+    udp: Arc<TokioUdpSocket>,
+    relay_addr: SocketAddr,
+}
+
+#[cfg(target_os = "linux")]
+struct XudpPerfSessionSample {
+    latencies_microseconds: Vec<u64>,
+    sent_packets: usize,
+    received_packets: usize,
+    response_timeout_packets: usize,
+    not_sent_packets: usize,
+    stale_response_packets: usize,
+    first_send_at: Option<tokio::time::Instant>,
+    last_response_at: Option<tokio::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+struct XudpPerfSessionConfig<'a> {
+    target_addr: SocketAddr,
+    session_id: u32,
+    packet_count: usize,
+    datagram_size: usize,
+    inflight_window: usize,
+    stale_session_ids: &'a [u32],
+}
+
+#[cfg(target_os = "linux")]
+const XUDP_PERF_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "linux")]
+async fn open_xray_socks_udp_association(
+    socks_addr: SocketAddr,
+) -> XraySocksUdpAssociation {
+    let mut control = tokio::net::TcpStream::connect(socks_addr)
+        .await
+        .expect("connect Xray SOCKS UDP control");
+    control
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .expect("write Xray SOCKS UDP greeting");
+    let mut greeting = [0u8; 2];
+    control
+        .read_exact(&mut greeting)
+        .await
+        .expect("read Xray SOCKS UDP greeting");
+    assert_eq!(greeting, [0x05, 0x00]);
+
+    control
+        .write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("request Xray SOCKS UDP association");
+    let mut response = [0u8; 4];
+    control
+        .read_exact(&mut response)
+        .await
+        .expect("read Xray SOCKS UDP association response");
+    assert_eq!(response[0], 0x05);
+    assert_eq!(response[1], 0x00, "Xray SOCKS UDP association failed");
+    let mut relay_addr =
+        read_async_socks_bound_address(&mut control, response[3]).await;
+    if relay_addr.ip().is_unspecified() {
+        relay_addr.set_ip(socks_addr.ip());
+    }
+
+    let udp = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind Xray SOCKS UDP client socket");
+    XraySocksUdpAssociation {
+        _control: control,
+        udp: Arc::new(udp),
+        relay_addr,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_xudp_perf_session(
+    udp: Arc<TokioUdpSocket>,
+    relay_addr: SocketAddr,
+    config: XudpPerfSessionConfig<'_>,
+) -> io::Result<XudpPerfSessionSample> {
+    let XudpPerfSessionConfig {
+        target_addr,
+        session_id,
+        packet_count,
+        datagram_size,
+        inflight_window,
+        stale_session_ids,
+    } = config;
+    let target_ip = match target_addr.ip() {
+        std::net::IpAddr::V4(ip) => ip,
+        std::net::IpAddr::V6(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "XUDP performance target must be IPv4",
+            ));
+        }
+    };
+    let mut request = vec![0; datagram_size + 10];
+    request[..4].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    request[4..8].copy_from_slice(&target_ip.octets());
+    request[8..10].copy_from_slice(&target_addr.port().to_be_bytes());
+    let mut response = vec![0; datagram_size + 64];
+    let mut pending = HashMap::with_capacity(inflight_window);
+    let mut latencies = Vec::with_capacity(packet_count);
+    let mut next_sequence = 0usize;
+    let mut stale_response_packets = 0usize;
+    let mut first_send_at = None;
+    let mut last_response_at = None;
+
+    while next_sequence < packet_count || !pending.is_empty() {
+        while next_sequence < packet_count && pending.len() < inflight_window {
+            let sequence = next_sequence as u32;
+            let marker = session_id.wrapping_mul(31).wrapping_add(sequence) as u8;
+            request[10..14].copy_from_slice(&session_id.to_be_bytes());
+            request[14..18].copy_from_slice(&sequence.to_be_bytes());
+            request[18..].fill(marker);
+            let sent_at = tokio::time::Instant::now();
+            udp.send_to(&request, relay_addr).await?;
+            first_send_at.get_or_insert_with(tokio::time::Instant::now);
+            pending.insert(sequence, sent_at);
+            next_sequence += 1;
+        }
+
+        let (length, source) = match tokio::time::timeout(
+            XUDP_PERF_RESPONSE_TIMEOUT,
+            udp.recv_from(&mut response),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => break,
+        };
+        if source != relay_addr {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Xray SOCKS UDP response came from unexpected source {source}"
+                ),
+            ));
+        }
+        let payload_offset = socks_udp_payload_offset(&response[..length]);
+        let Some(payload_length) = length.checked_sub(payload_offset) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Xray SOCKS UDP response address header was truncated",
+            ));
+        };
+        if payload_length != datagram_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Xray SOCKS UDP response payload length was {payload_length}, expected {datagram_size}"
+                ),
+            ));
+        }
+        let payload = &response[payload_offset..length];
+        let response_session = u32::from_be_bytes(payload[..4].try_into().unwrap());
+        let sequence = u32::from_be_bytes(payload[4..8].try_into().unwrap());
+        let marker =
+            (response_session.wrapping_mul(31).wrapping_add(sequence)) as u8;
+        if payload[8..].iter().any(|byte| *byte != marker) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("XUDP response payload changed for sequence {sequence}"),
+            ));
+        }
+        if response_session != session_id {
+            if stale_session_ids.contains(&response_session) {
+                stale_response_packets += 1;
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "XUDP response was routed to session {response_session}, expected {session_id}"
+                ),
+            ));
+        }
+        let Some(sent_at) = pending.remove(&sequence) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate or unexpected XUDP response sequence {sequence}"),
+            ));
+        };
+        let received_at = tokio::time::Instant::now();
+        latencies.push(received_at.duration_since(sent_at).as_micros() as u64);
+        last_response_at = Some(received_at);
+    }
+
+    let received_packets = latencies.len();
+    Ok(XudpPerfSessionSample {
+        latencies_microseconds: latencies,
+        sent_packets: next_sequence,
+        received_packets,
+        response_timeout_packets: next_sequence - received_packets,
+        not_sent_packets: packet_count - next_sequence,
+        stale_response_packets,
+        first_send_at,
+        last_response_at,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn xudp_perf_env(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .unwrap_or_else(|error| panic!("{name} must be an integer: {error}"))
+        })
+        .unwrap_or(default)
+}
+
+#[cfg(target_os = "linux")]
+fn percentile_microseconds(
+    samples: &mut [u64],
+    numerator: usize,
+    denominator: usize,
+) -> u64 {
+    assert!(!samples.is_empty());
+    samples.sort_unstable();
+    let rank = samples
+        .len()
+        .saturating_mul(numerator)
+        .div_ceil(denominator);
+    samples[rank.saturating_sub(1).min(samples.len() - 1)]
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessSnapshot {
+    cpu_seconds: f64,
+    rss_kib: u64,
+    peak_rss_kib: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot(pid: u32) -> io::Result<LinuxProcessSnapshot> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let status = fs::read_to_string(proc_dir.join("status"))?;
+    let rss_kib = linux_status_kib(&status, "VmRSS:")?;
+    let peak_rss_kib = linux_status_kib(&status, "VmHWM:")?;
+    let stat = fs::read_to_string(proc_dir.join("stat"))?;
+    let command_end = stat.rfind(')').ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "invalid Linux process stat")
+    })?;
+    let fields = stat[command_end + 1..]
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let user_ticks = fields
+        .get(11)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing process utime")
+        })?
+        .parse::<u64>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let system_ticks = fields
+        .get(12)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing process stime")
+        })?
+        .parse::<u64>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    // SAFETY: sysconf reads no pointers; _SC_CLK_TCK is a valid Linux selector.
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks_per_second <= 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(LinuxProcessSnapshot {
+        cpu_seconds: (user_ticks + system_ticks) as f64 / ticks_per_second as f64,
+        rss_kib,
+        peak_rss_kib,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_status_kib(status: &str, name: &str) -> io::Result<u64> {
+    status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(name)
+                .and_then(|value| value.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("missing {name} in Linux process status"),
+            )
+        })
 }
 
 async fn assert_socks5_udp_domain_echo(

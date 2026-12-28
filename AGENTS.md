@@ -54,8 +54,15 @@ report any necessary deviation from the project conventions.
   whether human approval is required. Use the PR template for submitted changes.
 - Treat governance, workflow, release, secrets, `ref/`, and `vendor/` changes
   as protected high-risk work (L3). Protocol, cryptography, policy, runtime,
-  platform and feature changes are at least L2. Neither class is eligible for
-  AI-only auto-merge; policy changes require maintainer review.
+  platform and feature changes are at least L2. When the user authorizes a merge,
+  Codex may directly merge `vendor/` changes after applicable verification and
+  independent review, without a separate maintainer approval. Other L3 changes
+  and policy changes retain their existing review requirements.
+- When the user authorizes direct integration or pushing to `master`, Codex may
+  commit, merge and push directly to `master` after relevant local verification.
+  Do not change branch protections or CI gates to enable this. If an existing
+  authorized account bypasses a required check, report that fact and the actual
+  check status; never claim an unrun or pending check passed.
 - Automation is not permission. Codex must not auto-merge, push, release, deploy,
   edit branch protections, or change CI gates without explicit authorization and
   the applicable repository safeguards. The existing manually dispatched
@@ -164,11 +171,22 @@ Paths below are relative to the repository root.
 | Path | Responsibility |
 | --- | --- |
 | `chimera_server_app/src/main.rs` | Main CLI, config source selection, validation and startup |
+| `chimera_stream/src/`, `chimera_server_lib/src/async_stream.rs` | Shared asynchronous byte-stream contract and server message-stream contracts |
+| `chimera_server_lib/src/util/prefixed_stream.rs` | Compatibility facade for the shared prefix-replay stream adapter |
+| `chimera_mkcp/src/` | mKCP segment codec, reliable connection state and byte-stream runtime |
+| `chimera_server_lib/src/transport/mkcp.rs`, `transport/mkcp/server.rs` | mKCP socket binding, socket policy and server session dispatch |
+| `chimera_xudp_wire/src/` | XUDP metadata wire codec shared by VLESS, VMess and UDP sessions |
+| `chimera_server_lib/src/handler/xudp/frame.rs` | Internal facade for the XUDP wire crate |
+| `chimera_reverse_mux_wire/src/` | VLESS Reverse Mux metadata codec and asynchronous frame I/O |
+| `chimera_server_lib/src/handler/vless_reverse/mux_frame.rs`, `mux_io.rs` | Reverse Mux server facade and per-connection session ID tracker |
+| `chimera_proxy_protocol/src/` | PROXY protocol v1/v2 parser and outbound header encoder |
+| `chimera_server_lib/src/handler/proxy_protocol.rs`, `transport/tcp.rs` | PROXY protocol facades for inbound adapters and Freedom outbound |
+| `chimera_server_config/src/` | Literal configuration schema, parsing, routing schema, logging schema and config errors |
+| `chimera_tun_linux/src/` | Linux TUN interface-address, system-route and source-policy netlink transactions with explicit cleanup owners |
 | `chimera_server_lib/src/lib.rs` | Library entry points, runtime preparation and server lifecycle |
 | `chimera_server_lib/src/config_loader.rs` | Local and external configuration loading |
-| `chimera_server_lib/src/config/def.rs` | Literal configuration structures |
+| `chimera_server_lib/src/config/mod.rs` | Compatibility facade over `chimera_server_config` plus server-side compiler modules |
 | `chimera_server_lib/src/config/server_config/` | Server configuration types and builders |
-| `chimera_server_lib/src/config/rule/` | Routing configuration |
 | `chimera_server_lib/src/beginning/` | Listeners and transport entry points |
 | `chimera_server_lib/src/handler/` | Protocol and transport handler layers |
 | `chimera_server_lib/src/outbound.rs` | Outbound connection behavior |
@@ -177,8 +195,15 @@ Paths below are relative to the repository root.
 | `chimera_server_lib/src/traffic.rs`, `traffic_impl.rs` | Traffic interface and implementation (both under `src/`) |
 | `chimera_server_lib/src/grpc/`, `chimera_server_lib/src/mcp.rs` | Control-plane APIs and streams |
 | `chimera_server_lib/src/reality/` | REALITY handshake and cryptographic helpers |
-| `chimera_server_lib/proto/`, `chimera_server_lib/build.rs` | Protobuf sources and binding generation |
+| `chimera_server_proto/proto/`, `chimera_server_proto/build.rs` | Xray and Chimera management protobuf sources and binding generation |
+| `chimera_geodata/proto/common/geodata/geodat.proto`, `chimera_geodata/build.rs`, `chimera_geodata/src/lib.rs` | Xray GeoIP/GeoSite schema, generated types, asset loading and rule expansion |
+| `chimera_server_lib/src/geodata.rs` | Internal facade for the data-plane geodata crate |
+| `chimera_tls_wire/src/client_hello.rs`, `chimera_tls_wire/src/record.rs` | TLS ClientHello inspection and record framing |
+| `chimera_server_lib/src/tls_client_hello.rs`, `chimera_server_lib/src/handler/tls_deframer.rs` | Internal facades for the TLS wire crate |
+| `chimera_server_proto/src/lib.rs`, `chimera_server_lib/src/grpc/proto.rs` | Generated management wire types and the server compatibility facade |
 | `chimera_cli/` | CLI utilities |
+| `chimera_hysteria2_server/` | Dedicated Hysteria2 performance-test server binary and example configuration |
+| `chimera_server_lib/src/tcp_reality_server.rs` | Explicit config, runtime preparation, listener startup and supervision API for the dedicated TCP REALITY binary |
 | `chimera_tcp_reality_server/` | Dedicated TCP REALITY server crate |
 | `chimera_server_lib/tests/`, `chimera_server_app/tests/` | Integration tests |
 | `chimera_server_lib/src/config/README.md`, `examples/xray-compatible/` | Configuration documentation and examples |
@@ -295,7 +320,9 @@ Paths below are relative to the repository root.
 ## Validation Commands
 
 Run commands from the repository root unless stated otherwise. The root workspace contains
-`chimera_server_app`, `chimera_server_lib`, `chimera_cli`, and `chimera_tcp_reality_server`.
+`chimera_address`, `chimera_stream`, `chimera_user_domain`, `chimera_traffic`, `chimera_resolver`,
+`chimera_reality`, `chimera_geodata`, `chimera_tls_wire`, `chimera_mkcp`, `chimera_server_config`, `chimera_tun_linux`, `chimera_xudp_wire`, `chimera_reverse_mux_wire`, `chimera_proxy_protocol`, `chimera_server_proto`, `chimera_server_app`, `chimera_server_lib`, `chimera_cli`,
+`chimera_hysteria2_server`, and `chimera_tcp_reality_server`.
 `--all-features` enables all features of selected packages; it is not the default feature set.
 
 For Rust changes, run formatting, Clippy, and the smallest meaningful tests:

@@ -3,8 +3,6 @@ use super::*;
 use crate::async_stream::AsyncStream;
 #[cfg(feature = "ws")]
 use crate::handler::ws::WebsocketStream;
-#[cfg(feature = "grpc_transport")]
-use crate::transport::grpc::{decode_grpc_message_payloads, encode_grpc_message};
 use crate::{
     config::{
         def::OutboundItem,
@@ -18,6 +16,8 @@ use crate::{
 use base64::Engine as _;
 #[cfg(feature = "grpc_transport")]
 use bytes::BytesMut;
+#[cfg(feature = "grpc_transport")]
+use chimera_grpc_wire::{decode_grpc_message_payloads, encode_grpc_message};
 #[cfg(feature = "grpc_transport")]
 use http_body_util::{BodyExt as _, StreamBody};
 #[cfg(feature = "grpc_transport")]
@@ -1229,7 +1229,7 @@ async fn observatory_probe_uses_configured_trojan_tls_outbound() {
             generated.signing_key.serialize_der(),
         ),
     );
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("select TLS protocol versions")
