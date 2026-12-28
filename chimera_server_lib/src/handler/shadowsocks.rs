@@ -12,15 +12,13 @@ use aes::{Aes128, Aes256};
 use async_trait::async_trait;
 use aws_lc_rs::{
     aead::{
-        AES_128_GCM, AES_256_GCM, Aad, Algorithm, BoundKey, CHACHA20_POLY1305,
-        NONCE_LEN, Nonce, NonceSequence, OpeningKey, SealingKey, UnboundKey,
+        Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, OpeningKey, SealingKey,
+        UnboundKey,
     },
     error::Unspecified,
     rand::{SecureRandom, SystemRandom},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce, aead::AeadInPlace as _};
-use md5::{Digest, Md5};
 use tokio::{
     io::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
@@ -37,9 +35,13 @@ use crate::{
     handler::tcp::tcp_handler::{
         TcpServerConnectionContext, TcpServerHandler, TcpServerSetupResult,
     },
+    shadowsocks_credentials::{ShadowsocksCipher, ShadowsocksKeyMaterial},
     traffic::TrafficContext,
     util::prefixed_stream::PrefixedStream,
 };
+
+#[cfg(test)]
+use crate::shadowsocks_credentials::derive_master_key;
 
 const TAG_LEN: usize = 16;
 const MAX_PAYLOAD_LEN: usize = 0x3fff;
@@ -48,126 +50,10 @@ const MAX_AEAD2022_VARIABLE_HEADER_LEN: usize = 18 * 1024;
 const CODEC_BUFFER_SIZE: usize = 64 * 1024;
 const SALT_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy)]
-pub struct ShadowsocksCipher {
-    algorithm: &'static Algorithm,
-    salt_len: usize,
-    name: &'static str,
-    xchacha: bool,
-}
-
-impl ShadowsocksCipher {
-    pub fn parse(value: &str) -> io::Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "aes-128-gcm" | "aead_aes_128_gcm" => Ok(Self {
-                algorithm: &AES_128_GCM,
-                salt_len: 16,
-                name: "aes-128-gcm",
-                xchacha: false,
-            }),
-            "aes-256-gcm" | "aead_aes_256_gcm" => Ok(Self {
-                algorithm: &AES_256_GCM,
-                salt_len: 32,
-                name: "aes-256-gcm",
-                xchacha: false,
-            }),
-            "chacha20-poly1305"
-            | "aead_chacha20_poly1305"
-            | "chacha20-ietf-poly1305" => Ok(Self {
-                algorithm: &CHACHA20_POLY1305,
-                salt_len: 32,
-                name: "chacha20-ietf-poly1305",
-                xchacha: false,
-            }),
-            "xchacha20-poly1305"
-            | "aead_xchacha20_poly1305"
-            | "xchacha20-ietf-poly1305" => Ok(Self {
-                algorithm: &CHACHA20_POLY1305,
-                salt_len: 32,
-                name: "xchacha20-ietf-poly1305",
-                xchacha: true,
-            }),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported Shadowsocks cipher method: {other}"),
-            )),
-        }
-    }
-
-    fn key_len(self) -> usize {
-        self.algorithm.key_len()
-    }
-
-    fn is_xchacha(self) -> bool {
-        self.xchacha
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ShadowsocksKeyMaterial {
-    Legacy(Arc<[u8]>),
-    Aead2022(Arc<[u8]>),
-}
-
-impl ShadowsocksKeyMaterial {
-    fn is_aead2022(&self) -> bool {
-        matches!(self, Self::Aead2022(_))
-    }
-
-    fn bytes(&self) -> Arc<[u8]> {
-        match self {
-            Self::Legacy(key) | Self::Aead2022(key) => key.clone(),
-        }
-    }
-}
-
 fn parse_user_key(
     user: &ShadowsocksUser,
 ) -> io::Result<(ShadowsocksCipher, ShadowsocksKeyMaterial)> {
-    if user.password.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Shadowsocks password is not specified",
-        ));
-    }
-    if let Some(method) = user.method.strip_prefix("2022-blake3-") {
-        let cipher = ShadowsocksCipher::parse(method)?;
-        if cipher.is_xchacha() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Shadowsocks 2022 does not support XChaCha20-Poly1305",
-            ));
-        }
-        let key = BASE64.decode(&user.password).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid Shadowsocks 2022 base64 key: {error}"),
-            )
-        })?;
-        if key.len() != cipher.key_len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Shadowsocks 2022 key length must be {} bytes, got {}",
-                    cipher.key_len(),
-                    key.len()
-                ),
-            ));
-        }
-        Ok((cipher, ShadowsocksKeyMaterial::Aead2022(key.into())))
-    } else {
-        let cipher = ShadowsocksCipher::parse(&user.method)?;
-        Ok((
-            cipher,
-            ShadowsocksKeyMaterial::Legacy(
-                derive_master_key(&user.password, cipher.key_len()).into(),
-            ),
-        ))
-    }
-}
-
-pub(crate) fn validate_user(user: &ShadowsocksUser) -> io::Result<()> {
-    parse_user_key(user).map(|_| ())
+    crate::shadowsocks_credentials::parse_user_key(&user.method, &user.password)
 }
 
 #[derive(Debug)]
@@ -808,23 +694,6 @@ fn derive_aead2022_session_key(
     let mut output = vec![0u8; key_len];
     reader.fill(&mut output);
     Ok(output)
-}
-
-fn derive_master_key(password: &str, key_len: usize) -> Vec<u8> {
-    let password = password.as_bytes();
-    let mut output = Vec::with_capacity(key_len);
-    let mut previous = Vec::new();
-    while output.len() < key_len {
-        let mut digest = Md5::new();
-        if !previous.is_empty() {
-            digest.update(&previous);
-        }
-        digest.update(password);
-        previous = digest.finalize().to_vec();
-        output.extend_from_slice(&previous);
-    }
-    output.truncate(key_len);
-    output
 }
 
 struct SessionKeyLen(usize);

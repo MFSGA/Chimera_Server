@@ -93,7 +93,7 @@ async fn configured_start_uses_generation_for_untagged_inbounds() {
 
     assert_eq!(
         manager
-            .start_configured_inbounds(runtime.clone(), None)
+            .start_configured_inbounds(runtime.data_plane(), None)
             .await
             .expect("start untagged inbounds"),
         2
@@ -117,7 +117,7 @@ async fn configured_start_rejects_duplicate_nonempty_tags_before_binding() {
     let manager = runtime.inbound_manager();
 
     let error = manager
-        .start_configured_inbounds(runtime, None)
+        .start_configured_inbounds(runtime.data_plane(), None)
         .await
         .expect_err("duplicate nonempty tags must fail startup");
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
@@ -349,7 +349,7 @@ async fn cancelled_alter_recovers_original_listener() {
 
     let (armed_tx, armed_rx) = tokio::sync::oneshot::channel();
     let transition_manager = Arc::clone(&manager);
-    let transition_runtime = runtime.clone();
+    let transition_runtime = runtime.data_plane();
     let transition_original = original.clone();
     let transition = tokio::spawn(async move {
         let _operation_guard =
@@ -412,7 +412,7 @@ async fn configured_start_rolls_back_prior_listener_on_later_bind_failure() {
     let manager = runtime.inbound_manager();
 
     manager
-        .start_configured_inbounds(runtime.clone(), None)
+        .start_configured_inbounds(runtime.data_plane(), None)
         .await
         .expect_err("second inbound bind must fail");
 
@@ -465,7 +465,7 @@ async fn dynamic_add_publishes_running_and_remove_clears_lifecycle() {
     let manager = runtime.inbound_manager();
 
     manager
-        .add_started(runtime.clone(), inbound("primary", port))
+        .add_started(runtime.data_plane(), inbound("primary", port))
         .await
         .expect("dynamic add");
     assert_eq!(
@@ -490,7 +490,7 @@ async fn remove_then_readd_same_tag_keeps_new_generation_running() {
     let manager = runtime.inbound_manager();
 
     manager
-        .add_started(runtime.clone(), inbound("primary", first_port))
+        .add_started(runtime.data_plane(), inbound("primary", first_port))
         .await
         .expect("first dynamic add");
     let first_generation = manager.generation("primary").expect("first generation");
@@ -502,7 +502,7 @@ async fn remove_then_readd_same_tag_keeps_new_generation_running() {
     assert_eq!(manager.lifecycle_state("primary"), None);
 
     manager
-        .add_started(runtime.clone(), inbound("primary", second_port))
+        .add_started(runtime.data_plane(), inbound("primary", second_port))
         .await
         .expect("second dynamic add");
     let second_generation =
@@ -533,7 +533,7 @@ async fn failed_dynamic_add_clears_starting_reservation() {
 
     assert!(
         manager
-            .add_started(runtime, inbound("primary", port))
+            .add_started(runtime.data_plane(), inbound("primary", port))
             .await
             .is_err()
     );
@@ -618,7 +618,7 @@ async fn cancelled_alter_recovery_does_not_revive_stale_generation() {
 
     drop(AlterRecoveryGuard::new(
         Arc::clone(&manager),
-        runtime,
+        runtime.data_plane(),
         "primary".to_string(),
         old_generation,
         original,

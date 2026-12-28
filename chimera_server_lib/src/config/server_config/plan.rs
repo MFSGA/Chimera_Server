@@ -24,6 +24,11 @@ impl InboundPlan {
 }
 
 fn validate_compiled_inbound(config: &ServerConfig) -> Result<(), Error> {
+    #[cfg(feature = "vless")]
+    super::vless_inbound::validate_transport(config).map_err(|reason| {
+        Error::InvalidConfig(format!("inbound {} {reason}", config.tag))
+    })?;
+
     let has_quic_settings = config.quic_settings.is_some();
     let is_quic_transport = matches!(config.transport, Transport::Quic);
     if has_quic_settings != is_quic_transport {

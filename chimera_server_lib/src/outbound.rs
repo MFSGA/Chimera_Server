@@ -19,6 +19,8 @@ mod wire;
 #[cfg(feature = "tls")]
 mod xhttp_transport;
 
+#[cfg(any(test, feature = "monitoring"))]
+use decode::decode_freedom_proxy_protocol;
 #[cfg(all(test, feature = "vless-reverse"))]
 use decode::decode_vless_reverse_bridge;
 #[cfg(feature = "vless-reverse")]
@@ -26,8 +28,8 @@ use decode::maybe_decode_vless_reverse_bridge;
 #[cfg(feature = "api")]
 pub(crate) use decode::validate_outbound_sender_settings;
 use decode::{
-    decode_freedom_proxy_protocol, decode_outbound_transport, decode_socks_outbound,
-    decode_trojan_outbound, decode_vless_outbound,
+    decode_outbound_transport, decode_socks_outbound, decode_trojan_outbound,
+    decode_vless_outbound,
 };
 use wire::*;
 
@@ -52,23 +54,35 @@ use protocol::{
 #[cfg(feature = "tls")]
 use xhttp_transport::{connect_xhttp_h2, connect_xhttp_h3};
 
-#[cfg(any(feature = "hysteria", feature = "tuic"))]
-pub(crate) use routing::connection_routing_input;
-#[cfg(feature = "tuic")]
-pub(crate) use routing::select_direct_outbound;
-#[cfg(feature = "hysteria")]
-pub(crate) use routing::select_direct_outbound_with_policy_identities;
 pub(crate) use routing::{
     DirectOutboundAction, FREEDOM_FINAL_RULES_BLACKHOLE_TAG, InboundRoutingMetadata,
     OutboundRoutingContext, USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
     select_direct_outbound_for_location,
 };
+#[cfg(any(feature = "hysteria", feature = "tuic"))]
+pub(crate) use routing::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
 use routing::{TcpRoutePlan, plan_tcp_route};
 
 #[cfg(all(test, feature = "grpc_transport"))]
 use static_config::{StaticOutboundGrpcSettings, encode_static_grpc_config};
 pub(crate) use static_config::{compile_static_outbound, parse_xray_uuid};
 pub(crate) use vless_udp::{VlessUdpOutboundStream, VlessUdpSendOutcome};
+
+#[derive(Debug)]
+pub(crate) struct CompiledFreedomSettings {
+    pub(crate) proxy_protocol: u32,
+    pub(crate) final_rules: freedom_rules::CompiledRules,
+}
+
+pub(crate) fn compile_freedom_settings(
+    outbound: &OutboundSummary,
+) -> std::io::Result<Arc<CompiledFreedomSettings>> {
+    let (proxy_protocol, final_rules) = decode::decode_freedom_settings(outbound)?;
+    Ok(Arc::new(CompiledFreedomSettings {
+        proxy_protocol,
+        final_rules,
+    }))
+}
 
 #[cfg(feature = "api")]
 pub(crate) fn validate_freedom_outbound_settings(
@@ -78,13 +92,14 @@ pub(crate) fn validate_freedom_outbound_settings(
 }
 
 pub(crate) fn freedom_requires_target_ip_check(
+    runtime: &OutboundRoutingRuntime,
     outbound: Option<&OutboundSummary>,
     inbound_protocol: Option<&str>,
 ) -> std::io::Result<bool> {
     let final_rules = outbound
-        .map(decode::decode_freedom_settings)
+        .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|(_, rules)| rules)
+        .map(|settings| settings.final_rules.clone())
         .unwrap_or_default();
     Ok(freedom_rules::requires_target_ip_check(
         &final_rules,
@@ -93,26 +108,23 @@ pub(crate) fn freedom_requires_target_ip_check(
 }
 
 pub(crate) fn freedom_allows_targets(
+    runtime: &OutboundRoutingRuntime,
     outbound: Option<&OutboundSummary>,
     inbound_protocol: Option<&str>,
     network: i32,
     targets: &[SocketAddr],
 ) -> std::io::Result<bool> {
     let final_rules = outbound
-        .map(decode::decode_freedom_settings)
+        .map(|outbound| runtime.freedom_settings(outbound))
         .transpose()?
-        .map(|(_, rules)| rules)
+        .map(|settings| settings.final_rules.clone())
         .unwrap_or_default();
-    let allowed = targets.iter().all(|target| {
-        freedom_rules::allows(
-            &final_rules,
-            inbound_protocol,
-            network,
-            target.ip(),
-            target.port(),
-        )
-    });
-    Ok(allowed)
+    Ok(freedom_rules::allows_targets(
+        &final_rules,
+        inbound_protocol,
+        network,
+        targets,
+    ))
 }
 
 use crate::{
@@ -120,7 +132,7 @@ use crate::{
     async_stream::AsyncStream,
     resolver::{Resolver, resolve_single_address},
     routing_state::OutboundObservation,
-    runtime::{DataPlaneRuntime, OutboundSummary},
+    runtime::{DataPlaneRuntime, OutboundRoutingRuntime, OutboundSummary},
     transport::tcp::build_proxy_protocol_header,
     util::socket::new_tcp_socket,
 };
@@ -579,7 +591,7 @@ pub(crate) async fn connect_tcp_outbound(
     .await
 }
 
-#[cfg(any(test, feature = "hysteria"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
 pub(crate) async fn connect_tcp_outbound_with_vless_route(
     resolver: &Arc<dyn Resolver>,
     remote_location: &NetLocation,
@@ -610,10 +622,11 @@ pub(crate) async fn connect_tcp_outbound_with_routing_metadata(
     source_addr: SocketAddr,
     routing_metadata: InboundRoutingMetadata,
 ) -> std::io::Result<Option<TcpOutboundConnection>> {
+    let routing = runtime.outbound_routing();
     let Some(plan) = plan_tcp_route(
         resolver,
         remote_location,
-        runtime,
+        &routing,
         inbound_tag,
         user,
         source_addr,
@@ -1256,6 +1269,7 @@ async fn connect_planned_tcp_outbound(
     })
 }
 
+#[cfg(feature = "monitoring")]
 pub(crate) async fn connect_tcp_via_outbound(
     resolver: &Arc<dyn Resolver>,
     target: &NetLocation,
@@ -1380,6 +1394,7 @@ pub(crate) async fn connect_trojan_udp_via_outbound(
     Ok(TrojanUdpStream::new(connection.stream))
 }
 
+#[cfg(feature = "monitoring")]
 pub(crate) fn reqwest_proxy_for_outbound(
     outbound: &OutboundSummary,
 ) -> std::io::Result<Option<reqwest::Proxy>> {
@@ -1496,7 +1511,7 @@ fn build_tls_client_config(
             "no CA certificates were available for outbound TLS",
         ));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| std::io::Error::other(error.to_string()))?
@@ -1580,6 +1595,6 @@ fn unix_time_secs() -> i64 {
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{
-    freedom_outbound_allow_loopback, freedom_outbound_with_final_rules,
-};
+pub(crate) use tests::freedom_outbound_allow_loopback;
+#[cfg(all(test, feature = "freedom-firewall"))]
+pub(crate) use tests::freedom_outbound_with_final_rules;

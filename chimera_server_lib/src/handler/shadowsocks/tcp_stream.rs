@@ -193,43 +193,49 @@ where
         )
     })?;
 
-    let mut first_payload = vec![0u8; MAX_AEAD2022_PAYLOAD_LEN];
-    let first_len = plaintext.read(&mut first_payload).await?;
+    // Xray ReadTCPResponse reads the salt and the complete fixed header in
+    // one read (SIP022 §3.1.4). Reserve space ahead of the first payload so
+    // a single write can submit the whole response without copying the body.
+    let header_len = cipher.salt_len + 11 + request_salt.len() + TAG_LEN;
+    let mut frame = vec![0u8; header_len + MAX_AEAD2022_PAYLOAD_LEN + TAG_LEN];
+    let first_len = plaintext
+        .read(&mut frame[header_len..header_len + MAX_AEAD2022_PAYLOAD_LEN])
+        .await?;
     if first_len == 0 {
         return encrypted.shutdown().await;
     }
-    first_payload.truncate(first_len);
-
-    let mut salt = vec![0u8; cipher.salt_len];
+    frame.truncate(header_len + first_len + TAG_LEN);
+    let (header, body) = frame.split_at_mut(header_len);
+    let (salt, fixed) = header.split_at_mut(cipher.salt_len);
     SystemRandom::new()
-        .fill(&mut salt)
+        .fill(salt)
         .map_err(|_| io::Error::other("failed to generate Shadowsocks 2022 salt"))?;
-    let session_key = derive_aead2022_session_key(&psk, &salt, cipher.key_len())?;
+    let session_key = derive_aead2022_session_key(&psk, salt, cipher.key_len())?;
     let unbound_key = UnboundKey::new(cipher.algorithm, &session_key)
         .map_err(|_| io::Error::other("invalid Shadowsocks 2022 sealing key"))?;
     let mut sealing_key = SealingKey::new(unbound_key, IncreasingSequence::new());
 
-    let mut fixed_header = Vec::with_capacity(11 + request_salt.len());
-    fixed_header.push(1);
-    fixed_header.extend_from_slice(&current_time_secs().to_be_bytes());
-    fixed_header.extend_from_slice(&request_salt);
-    fixed_header.extend_from_slice(&(first_len as u16).to_be_bytes());
+    let (fixed_header, header_tag) = fixed.split_at_mut(11 + request_salt.len());
+    fixed_header[0] = 1;
+    fixed_header[1..9].copy_from_slice(&current_time_secs().to_be_bytes());
+    fixed_header[9..9 + request_salt.len()].copy_from_slice(&request_salt);
+    fixed_header[9 + request_salt.len()..]
+        .copy_from_slice(&(first_len as u16).to_be_bytes());
     let fixed_tag = sealing_key
-        .seal_in_place_separate_tag(Aad::empty(), &mut fixed_header)
+        .seal_in_place_separate_tag(Aad::empty(), fixed_header)
         .map_err(|_| {
             io::Error::other("failed to encrypt Shadowsocks 2022 response header")
         })?;
+    header_tag.copy_from_slice(fixed_tag.as_ref());
+    let (first_payload, payload_tag) = body.split_at_mut(first_len);
     let first_tag = sealing_key
-        .seal_in_place_separate_tag(Aad::empty(), &mut first_payload)
+        .seal_in_place_separate_tag(Aad::empty(), first_payload)
         .map_err(|_| {
             io::Error::other("failed to encrypt Shadowsocks 2022 first response")
         })?;
-
-    encrypted.write_all(&salt).await?;
-    encrypted.write_all(&fixed_header).await?;
-    encrypted.write_all(fixed_tag.as_ref()).await?;
-    encrypted.write_all(&first_payload).await?;
-    encrypted.write_all(first_tag.as_ref()).await?;
+    payload_tag.copy_from_slice(first_tag.as_ref());
+    encrypted.write_all(&frame).await?;
+    drop(frame);
     encrypted.flush().await?;
 
     encrypt_chunk_stream(
@@ -714,3 +720,65 @@ impl AsyncPing for TaskBackedStream {
 }
 
 impl AsyncStream for TaskBackedStream {}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingWriter(Vec<usize>);
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(buf.len());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn first_response_is_submitted_as_one_frame() {
+        for method in ["aes-128-gcm", "aes-256-gcm"] {
+            for len in [0, 1, 64, MAX_AEAD2022_PAYLOAD_LEN] {
+                let cipher = ShadowsocksCipher::parse(method).unwrap();
+                let (tx, rx) = oneshot::channel();
+                tx.send(vec![1; cipher.salt_len]).unwrap();
+                let mut writes = RecordingWriter::default();
+                let plaintext = vec![42; len];
+                encrypt_aead2022_stream(
+                    plaintext.as_slice(),
+                    &mut writes,
+                    cipher,
+                    vec![2; cipher.key_len()].into(),
+                    rx,
+                )
+                .await
+                .unwrap();
+
+                if len == 0 {
+                    assert!(writes.0.is_empty());
+                } else {
+                    let header = 2 * cipher.salt_len + 11 + TAG_LEN;
+                    assert_eq!(writes.0, [header + len + TAG_LEN]);
+                }
+            }
+        }
+    }
+}

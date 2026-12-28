@@ -43,6 +43,7 @@ pub(crate) async fn run_shared_udp_relay(
     accounts: SocksUserStore,
     traffic_context: Option<TrafficContext>,
 ) -> std::io::Result<()> {
+    let outbound_routing = runtime.outbound_routing();
     let mut recv_buf = vec![0u8; MAX_UDP_DATAGRAM_SIZE];
     let mut client_sessions =
         HashMap::<(SocketAddr, bool), SocksUdpClientSession>::new();
@@ -101,7 +102,7 @@ pub(crate) async fn run_shared_udp_relay(
         let (action, target_addr) = select_direct_outbound_for_location(
             &resolver,
             &target_location,
-            &runtime,
+            &outbound_routing,
             OutboundRoutingContext::new(
                 inbound_tag,
                 identity,
@@ -244,10 +245,12 @@ pub(crate) async fn run_udp_relay_with_expected_client(
     user_level: u32,
     traffic_context: Option<TrafficContext>,
 ) -> std::io::Result<()> {
+    let outbound_routing = runtime.outbound_routing();
     let udp_socket_clone = udp_socket.clone();
     let _connection_guard = register_connection(traffic_context.as_ref());
-    let association_idle_timeout =
-        runtime.xray_connection_idle_timeout_for_level(user_level);
+    let association_idle_timeout = runtime
+        .traffic_policy()
+        .xray_connection_idle_timeout_for_level(user_level);
     if association_idle_timeout.is_zero() {
         tracing::debug!("SOCKS5 UDP relay: zero Xray connIdle, terminating");
         return Ok(());
@@ -365,7 +368,7 @@ pub(crate) async fn run_udp_relay_with_expected_client(
         let (action, target_addr) = match select_direct_outbound_for_location(
             &resolver,
             &target_location,
-            &runtime,
+            &outbound_routing,
             OutboundRoutingContext::new(
                 inbound_tag,
                 identity,

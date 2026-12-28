@@ -82,6 +82,7 @@ pub(crate) async fn run_multi_directional_udp_with_tasks(
         .map(|context| context.policy_identities.as_slice())
         .unwrap_or_default();
     let _connection_guard = register_connection(traffic_context.as_ref());
+    let outbound_routing = runtime.outbound_routing();
     let (response_sender, mut response_receiver) =
         mpsc::channel::<TargetedUdpResponse>(UDP_SESSION_CHANNEL_CAPACITY);
     let mut sessions =
@@ -106,7 +107,7 @@ pub(crate) async fn run_multi_directional_udp_with_tasks(
                 let (action, target_addr) = match select_direct_outbound_for_location(
                     &resolver,
                     &target_location,
-                    &runtime,
+                    &outbound_routing,
                     OutboundRoutingContext::new(
                         &inbound_tag,
                         &identity,
@@ -326,7 +327,7 @@ async fn start_trojan_targeted_udp_session(
 
     session_tasks.spawn(async move {
         let mut response_buffer = vec![0u8; VMESS_UDP_MESSAGE_BUFFER_SIZE];
-        let mut idle = Box::pin(sleep(UDP_SESSION_IDLE_TIMEOUT));
+        let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
             tokio::select! {
                 _ = idle.as_mut() => break,
@@ -411,7 +412,7 @@ async fn start_targeted_udp_session(
 
     session_tasks.spawn(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
-        let mut idle = Box::pin(sleep(UDP_SESSION_IDLE_TIMEOUT));
+        let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
             tokio::select! {
                 _ = idle.as_mut() => break,

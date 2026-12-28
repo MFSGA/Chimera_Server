@@ -598,6 +598,7 @@ fn routing_without_process_rules_skips_process_lookup() {
     assert!(!state.requires_process_lookup());
 }
 
+#[cfg(feature = "monitoring")]
 #[test]
 fn matched_rule_fires_webhook_with_headers_and_user_deduplication() {
     use std::io::{Read as _, Write as _};
@@ -741,7 +742,10 @@ fn invalid_webhook_url_is_rejected_during_rule_compile() {
     )
     .expect_err("unsupported webhook scheme must fail at compile time");
 
+    #[cfg(feature = "monitoring")]
     assert!(error.contains("webhook URL scheme unix is not supported"));
+    #[cfg(not(feature = "monitoring"))]
+    assert!(error.contains("webhook") && error.contains("monitoring"));
 }
 
 #[test]

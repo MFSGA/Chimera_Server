@@ -43,14 +43,28 @@ fn xray_compatible_examples_validate_through_public_config_path() {
             continue;
         }
 
-        validate(Options {
+        let result = validate(Options {
             config: ConfigType::File(path.to_string_lossy().into_owned()),
             config_format: Some(ConfigFormat::Json5),
             cwd: None,
             rt: None,
             log_file: None,
-        })
-        .unwrap_or_else(|err| panic!("{} should validate: {err}", path.display()));
+        });
+        if !cfg!(feature = "mkcp")
+            && path.file_name().and_then(|name| name.to_str())
+                == Some("vless-mkcp-none.json5")
+        {
+            let error = result.expect_err("uncompiled mKCP must be rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("mKCP transport requires the mkcp feature")
+            );
+        } else {
+            result.unwrap_or_else(|err| {
+                panic!("{} should validate: {err}", path.display())
+            });
+        }
     }
 }
 
