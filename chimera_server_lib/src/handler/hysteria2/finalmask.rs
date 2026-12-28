@@ -8,10 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blake2::{
-    Blake2bVar,
-    digest::{Update, VariableOutput},
-};
+use blake2::{Blake2b256, Digest};
 use quinn::{AsyncUdpSocket, UdpPoller, udp};
 use rand::{Rng, RngExt};
 
@@ -336,15 +333,10 @@ impl SalamanderObfuscator {
     }
 
     fn derive_key(&self, salt: &[u8]) -> [u8; SALAMANDER_KEY_LEN] {
-        let mut hasher = Blake2bVar::new(SALAMANDER_KEY_LEN)
-            .expect("BLAKE2b-256 output length is valid");
+        let mut hasher = Blake2b256::new();
         hasher.update(&self.psk);
         hasher.update(salt);
-        let mut key = [0_u8; SALAMANDER_KEY_LEN];
-        hasher
-            .finalize_variable(&mut key)
-            .expect("BLAKE2b output buffer has the configured length");
-        key
+        hasher.finalize().into()
     }
 }
 

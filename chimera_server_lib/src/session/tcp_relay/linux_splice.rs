@@ -19,8 +19,8 @@ impl SpliceRelay {
         right_fd: RawFd,
         requested_pipe_size: usize,
     ) -> io::Result<Self> {
-        let left = Arc::new(AsyncFd::new(duplicate_fd(left_fd)?)?);
-        let right = Arc::new(AsyncFd::new(duplicate_fd(right_fd)?)?);
+        let left = Arc::new(register_duplicate(left_fd)?);
+        let right = Arc::new(register_duplicate(right_fd)?);
         Ok(Self {
             left_to_right: SpliceDirection::with_endpoints(
                 Arc::clone(&left),
@@ -65,8 +65,8 @@ impl SpliceDirection {
         requested_pipe_size: usize,
     ) -> io::Result<Self> {
         Self::with_endpoints(
-            Arc::new(AsyncFd::new(duplicate_fd(source_fd)?)?),
-            Arc::new(AsyncFd::new(duplicate_fd(destination_fd)?)?),
+            Arc::new(register_duplicate(source_fd)?),
+            Arc::new(register_duplicate(destination_fd)?),
             requested_pipe_size,
         )
     }
@@ -151,12 +151,16 @@ impl SpliceDirection {
     }
 }
 
-fn duplicate_fd(fd: RawFd) -> io::Result<OwnedFd> {
+fn register_duplicate(fd: RawFd) -> io::Result<AsyncFd<OwnedFd>> {
     let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duplicated < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+    // SAFETY: F_DUPFD_CLOEXEC returned a new descriptor owned by this call.
+    let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+    // SAFETY: the relay keeps the same OwnedFd inside AsyncFd until deregistration.
+    // It only borrows the descriptor and never replaces or closes it directly.
+    Ok(unsafe { AsyncFd::register(owned) }?)
 }
 
 pub(super) fn nonblocking_pipe(

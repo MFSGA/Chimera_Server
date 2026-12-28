@@ -10,7 +10,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+mod registered_fd;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::registered_fd::register_owned_fd;
     use std::{
         io::{self, Write},
         net::{Shutdown, TcpListener, TcpStream},
@@ -467,8 +471,8 @@ mod linux {
             right_fd: RawFd,
             requested_pipe_size: usize,
         ) -> io::Result<Self> {
-            let left = Arc::new(AsyncFd::new(duplicate_fd(left_fd)?)?);
-            let right = Arc::new(AsyncFd::new(duplicate_fd(right_fd)?)?);
+            let left = Arc::new(register_owned_fd(duplicate_fd(left_fd)?)?);
+            let right = Arc::new(register_owned_fd(duplicate_fd(right_fd)?)?);
             Ok(Self {
                 left_to_right: SpliceDirection::with_endpoints(
                     Arc::clone(&left),
@@ -503,8 +507,8 @@ mod linux {
             requested_pipe_size: usize,
         ) -> io::Result<Self> {
             Self::with_endpoints(
-                Arc::new(AsyncFd::new(duplicate_fd(source_fd)?)?),
-                Arc::new(AsyncFd::new(duplicate_fd(destination_fd)?)?),
+                Arc::new(register_owned_fd(duplicate_fd(source_fd)?)?),
+                Arc::new(register_owned_fd(duplicate_fd(destination_fd)?)?),
                 requested_pipe_size,
             )
         }

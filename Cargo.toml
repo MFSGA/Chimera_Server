@@ -68,7 +68,7 @@ chimera_mcp = { path = "chimera_mcp", version = "*" }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
@@ -169,9 +169,9 @@ rcgen = { version = "0.14.12", features = ["x509-parser"] }
 subtle = "2"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 md-5 = "0.11"
-blake2 = "0.10"
+blake2 = "0.11"
 blake3 = "1.8"
-aes = "0.8"
+aes = "0.9"
 chacha20poly1305 = "0.10"
 shake = "0.1"
 sha1 = "0.11"
