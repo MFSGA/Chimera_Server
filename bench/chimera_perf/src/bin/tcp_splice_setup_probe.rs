@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
+mod registered_fd;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::registered_fd::register_owned_fd;
     use std::{
         hint::black_box,
         io,
@@ -13,7 +17,6 @@ mod linux {
     use chimera_perf::stats::{coefficient_of_variation, median};
     use clap::{Parser, ValueEnum};
     use serde::Serialize;
-    use tokio::io::unix::AsyncFd;
 
     #[derive(Debug, Clone, Copy, ValueEnum, Serialize)]
     #[serde(rename_all = "kebab-case")]
@@ -148,8 +151,8 @@ mod linux {
         right_fd: RawFd,
         pipe_size: usize,
     ) -> io::Result<()> {
-        let left = Arc::new(AsyncFd::new(duplicate_fd(left_fd)?)?);
-        let right = Arc::new(AsyncFd::new(duplicate_fd(right_fd)?)?);
+        let left = Arc::new(register_owned_fd(duplicate_fd(left_fd)?)?);
+        let right = Arc::new(register_owned_fd(duplicate_fd(right_fd)?)?);
         let left_clone = Arc::clone(&left);
         let right_clone = Arc::clone(&right);
         let pipe_a = nonblocking_pipe(pipe_size)?;
@@ -163,8 +166,8 @@ mod linux {
         right_fd: RawFd,
         pipe_size: usize,
     ) -> io::Result<()> {
-        let left = AsyncFd::new(duplicate_fd(left_fd)?)?;
-        let right = AsyncFd::new(duplicate_fd(right_fd)?)?;
+        let left = register_owned_fd(duplicate_fd(left_fd)?)?;
+        let right = register_owned_fd(duplicate_fd(right_fd)?)?;
         let pipe_a = nonblocking_pipe(pipe_size)?;
         let pipe_b = nonblocking_pipe(pipe_size)?;
         black_box((&left, &right, &pipe_a, &pipe_b));

@@ -68,7 +68,7 @@ chimera_mcp = { path = "chimera_mcp", version = "*" }
 chimera_server_proto = { path = "chimera_server_proto", version = "*", default-features = false }
 structopt = "0.3"
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
