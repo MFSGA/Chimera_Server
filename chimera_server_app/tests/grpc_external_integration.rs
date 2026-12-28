@@ -1,3 +1,6 @@
+// Each harness starts a management listener with StatsService enabled.
+#![cfg(all(feature = "api", feature = "traffic"))]
+
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -930,6 +933,10 @@ fn grpc_services_external_end_to_end() {
     trace_step("==== test grpc_services_external_end_to_end done ====");
 }
 
+#[cfg_attr(
+    not(feature = "monitoring"),
+    ignore = "fixture requires active monitoring"
+)]
 #[test]
 fn three_x_ui_default_api_config_and_grpc_calls_end_to_end() {
     trace_step("==== 3x-ui default API compatibility e2e start ====");

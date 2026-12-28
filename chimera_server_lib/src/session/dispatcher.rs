@@ -293,6 +293,10 @@ where
                 traffic_context.map(|context| context.with_outbound_tag(tag));
         }
         let _connection_guard = register_connection(traffic_context.as_ref());
+        #[cfg(not(feature = "traffic"))]
+        {
+            traffic_context = None;
+        }
         let mut client_stream = MeteredStream::new(
             client_stream,
             traffic_context.clone(),
@@ -438,6 +442,10 @@ where
                 .as_ref()
                 .map_or(0, |context| context.user_level);
             let _connection_guard = register_connection(traffic_context.as_ref());
+            #[cfg(not(feature = "traffic"))]
+            {
+                traffic_context = None;
+            }
             let relay_accounting =
                 RelayTrafficAccounting::new(traffic_context.clone());
             let mut server_stream = MeteredStream::new(

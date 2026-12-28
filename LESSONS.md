@@ -13,6 +13,13 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261226-002 | 2026-12-26 | Freedom / VLESS | 别名被忽略导致策略和认证偏差，错误回显配置值 | 本地回环验证通过 | `ebb0086` 与 Go Xray 26.12.22 对照 |
+| LESSON-20261226-003 | 2026-12-26 | QUIC UDP / VLESS | 出站规则与入站用户校验须覆盖所有适配器 | 本地回环回归 | `34de33f` 与 Go Xray 26.12.22 对照 |
+| LESSON-20261225-001 | 2026-12-25 | CI / Rust | 本地旧工具链漏检了格式和 Clippy 问题 | Rust 1.101.0 本地检查通过 | [CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) |
+| LESSON-20261211-003 | 2026-12-11 | Test / Performance | 探针将已测得的 API 超时当成测试执行失败，跳过完整汇总 | 十格数据已恢复并验证；临时 runner 需修正完成状态语义 | Q4/Q8 的 10 格、精确吞吐字节和全部 API 结果已持久化；Q8 有 1 次 timeout；runner 在结束后因零错误断言退出 1，独立分析器据保留数据生成并验证汇总 |
+| LESSON-20261211-002 | 2026-12-11 | Test / Performance | 1,000 流吞吐汇总把可变批次数和上中位数当作可比速率 | 固定工作量复测完成；初始筛查已排除 | 初筛 cell 的方向批次数为 1 或 2；双批 cell 的 `upload_median_mbps` 选中 6.496 Gbit/s，而总字节数/完整方向时长为 4.395 Gbit/s；固定两批/方向、共同窗口除总字节的五对复测见性能报告 |
+| LESSON-20261211-001 | 2026-12-11 | Test / Performance | Q4 五轮配对 runner 只运行了一格/变体 | 已修复并复验；少采样结果已排除 | 旧 summary 实有 2 格而非 10 格；新的配对摘要验证器拒绝该结果，三批修正后的 10 格结果通过 |
+| LESSON-20261209-001 | 2026-12-09 | Security / Diagnostics | 本地 HY2 压测配置检查输出了测试认证值 | 已轮换临时凭据；未写入仓库 | 临时配置字段检查曾输出完整 `settings` 对象；随后轮换认证值，路径白名单检查和配置校验通过 |
 | LESSON-20261203-005 | 2026-12-03 | Test / Platform | Windows 测试构建缺少父模块函数路径限定 | 修复并通过跨平台 CI 复验 | PR run 47134542936 的 Windows `cargo test --workspace --all-features --locked` 报 E0425；修正后 run 47136741608 Windows tests 通过 |
 | LESSON-20261203-004 | 2026-12-03 | Lifecycle / Shutdown | 零连接宽限期让协作式服务清理立即超时 | 本地修复和回归通过；待维护者审阅 | 修复前零宽限期的协作式 TUN owner 清理返回 TimedOut；分离清理 allowance 后同一测试通过 |
 | LESSON-20261203-003 | 2026-12-03 | Shadowsocks / Diagnostics | Base64 解码错误暴露无效凭据字节及偏移 | 本地修复和回归通过；待维护者审阅 | 测试输入 `QUJD$` 的解码错误包含字节值 `36` 和偏移 `4`；配置错误回归现不包含该信息 |
@@ -55,6 +62,65 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261211-003: API 错误数不能让已完成测量丢失汇总
+- 发现日期（UTC）：2026-12-11
+- 分类：Test / Performance
+- 严重度：Low
+- 状态：Q4/Q8 数据已从逐格记录恢复并复验；一次性 runner 的最终断言问题已识别。
+- 证据：产品 Client Q4/Q8 runner 持久化了 10/10 格和全部逐格 API 结果，其中 Q8 有 1 次 `TimeoutError`；数据汇总循环随后因 `any(row['api_loaded']['errors'])` 抛错退出，未生成汇总文件。保留数据经独立分析器验证后生成 [Q4/Q8 report](bench/chimera_perf/results/HY2_PRODUCT_CLIENT_Q4_Q8_C1000_2026-12-11.md)。
+- 影响范围：性能结果的完整性与错误率解释；没有发现产品转发或协议行为受测试脚本退出状态影响。
+- 观察到的失败：预期十格完成后总能写出汇总；实际测量格和请求结果已全部保存，但一次观测到的 API timeout 被当成禁止汇总的测试执行失败。
+- 根本原因：临时 runner 将“测量是否完整”和“性能质量是否满足零错误”合并成一个最终断言；未把 timeout 作为数据结果写入 summary。
+- 修复措施：使用独立离线分析器基于十格持久化数据生成摘要，保留 timeout 数量及其请求延迟；Q4/Q8 比较报告明确注明原 runner 的 exit 1 来自该最终断言。
+- 预防措施：性能 runner 应在所有样本结束后先持久化完整 summary；再将 API 错误数作为结果字段和独立质量结论。延迟分位数应说明是否包含失败请求。
+- 回归验证：`python3 -m py_compile /tmp/chimera-hy2-product-client-q4-q8-c1000-analyze-20261211.py` 与该 analyzer 执行均通过；校验 10 格、5 格/池、固定 Server、完整预检、精确字节数和全部 API 结果，并报告 Q4 0 错误、Q8 1 timeout。
+- 重复事件：与 LESSON-20261211-001 和 LESSON-20261211-002 有关，但本次是结果质量门误用导致不写 summary，不是样本数量或吞吐公式错误。
+- 是否提议升级为强制规则：否；已在本次结果分析和报告中区分测量完整性与性能错误率。
+
+### LESSON-20261211-002: 1,000 流测试把可变批次数和上中位数当作可比速率
+- 发现日期（UTC）：2026-12-11
+- 分类：Test / Performance
+- 严重度：Low
+- 状态：已修正测量口径并复验；初始 1,000 流筛查结果未用于结论。
+- 证据：初筛 `baseline-server-r1-Q4-B` 上传方向完成两批，JSON 汇总选择上中位数 `6.496 Gbit/s`；该方向总字节数 `67,108,864,000` 除以完整测量时长 `122.194 s` 为 `4.395 Gbit/s`。其他 cell 可能只完成一批。固定两批/方向的十格配对结果、逐批记录和共同窗口定义见 [Q4 sent-packet-history report](bench/chimera_perf/results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md)。
+- 影响范围：性能数据和优化决策；没有发现 Server 或 Client 转发行为受影响。
+- 观察到的失败：预期比较相同的全双工业务工作量，实际每个方向完成的传输批次数可能不同；偶数样本的 nearest-rank 中位数又选中较高速率，且两个方向使用各自不同的时间窗，导致相加值不是完整测试窗口的业务吞吐。
+- 根本原因：生成器的 `--duration-secs` 是最短测量时长，未在时限边界中断当前批次；循环会整批运行至最少批次数和时长均满足。生成器汇总用 nearest-rank median，而临时 runner 直接相加两个方向各自的中位数。
+- 修复措施：固定每方向恰好两批、逐格校验精确字节数；主吞吐指标改为同一 API 测试墙钟区间内两方向成功字节之和除以共同 elapsed；保留每批速率并将旧筛查标记为排除。
+- 预防措施：方向批次数不固定时，不比较单方向 run median 或其和；全双工主指标必须使用同一时间窗。需要限时采样时，使用能在共同截止时刻停止并计量实际传输字节的持续流量发生器。
+- 回归验证：临时 runner `python3 /tmp/chimera-hy2-sent-history-c1000-fixedpair-retry2-20261211.py` 成功完成 10/10 格；每方向均为 1,000 条流、64,000 MiB，API 错误为 0；`python3 -m py_compile` 通过。数值与限制见上述性能报告。
+- 重复事件：相关但不同于 LESSON-20261211-001 的配对 runner 样本数量错误；两者均表明需校验最终数据而不能相信计划标签。
+- 是否提议升级为强制规则：否；修正后的记录、固定工作量和报告口径已经落实。
+
+### LESSON-20261211-001: Q4 五轮配对 runner 只运行了一格/变体
+- 发现日期（UTC）：2026-12-11
+- 分类：Test / Performance
+- 严重度：Low
+- 状态：已修复并复验；少采样结果已排除。
+- 证据：HY2 sent-packet-history 临时汇总文件报告 `cell_count=2`、baseline 与 candidate 各 `n=1`，虽然 runner 名称和轮次字段声称执行了五对。新的结果验证器对该两格摘要返回错误 `expected exactly 10 completed cells`；三批修正后的摘要均有十格且通过验证。
+- 影响范围：性能结论的样本量与统计判断；没有发现应用转发、配置或协议行为受影响。
+- 观察到的失败：预期执行 5 对（10 格），实际只执行一格 baseline 和一格 candidate，样本不足以支持重复性结论。
+- 根本原因：临时 runner 只在 `sample_plan` 中放入两个 tuple，并把轮次数字 `5` 当成执行次数；主循环对每个 tuple 只运行一次。原断言只是重述这两个 tuple，没有验证最终单元数。
+- 修复措施：展开成十个显式交错单元，并增加逐变体数量与完整结果校验；新增 `bench/chimera_perf/validate_paired_q4.py`，拒绝缺样本、校验失败、API 错误和无效二进制摘要。
+- 预防措施：解读或发布 Q4 配对性能结果前，先对每批摘要运行配对结果验证器；不根据轮次标签推断实际样本数。
+- 回归验证：`python3 -m py_compile bench/chimera_perf/validate_paired_q4.py`、`python3 bench/chimera_perf/validate_paired_q4.py --self-test` 通过；三批各 10 格摘要验证通过；旧的两格摘要被验证器拒绝。数值与限制见 [Q4 sent-packet-history report](bench/chimera_perf/results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md)。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；小型样本数量验证器已加入压测工具。
+
+### LESSON-20261209-001: 本地 HY2 压测配置检查输出了测试认证值
+- 发现日期（UTC）：2026-12-09
+- 分类：Security / Diagnostics
+- 严重度：Low
+- 状态：已轮换本地临时凭据；未将认证值写入仓库或性能报告。
+- 证据：本机 HY2 loopback 压测准备期间，一条 `jq` 检查命令输出了完整 `settings` 对象，其中包含临时配置的认证字段。工具输出中没有显示生产配置；该临时凭据已立即轮换，新的服务端配置校验通过。
+- 影响范围：本地临时压测配置与本任务诊断输出；没有代码、仓库配置或生产服务受到影响的证据。
+- 观察到的失败：预期查看 TLS certificate/key 字段路径，实际命令输出了包含认证值的整个 settings 对象。
+- 根本原因：查询选择了 `.settings` 全部值，而不是仅选择允许显示的结构路径；这是对现有“不得输出密码、认证负载或完整配置”规则的执行失误。
+- 修复及预防：轮换本地测试凭据；后续只用字段路径或明确的非敏感 allowlist 检查配置。安全路径查询只输出证书字段路径；不打印完整对象后再尝试补做脱敏。
+- 回归验证：对轮换后的临时配置运行字段路径 allowlist 查询，仅输出 `certificateFile` / `keyFile` 路径；`chimera_hysteria2_server --config <rotated-temp-config> --check` 退出码为 0。未运行 Rust 测试，因为此次问题只涉及诊断命令。
+- 重复事件：与 LESSON-20261203-003 同属诊断暴露敏感内容的模式，但本次由宽泛配置查询造成，根因不同。
+- 是否提议升级为强制规则：否；现有规则已明确禁止输出完整配置和认证值，按 allowlist 读取即可避免复现。
 
 ### LESSON-20261203-005: Windows 测试构建缺少父模块函数路径限定
 - 发现日期（UTC）：2026-12-03
@@ -326,6 +392,7 @@
 - 回归验证：GitHub workflow 中 VLESS TCP、gRPC、HTTPUpgrade 三条精确 ignored 测试全部通过；本地使用同一固定版本 Xray 的这三项及额外 VLESS WebSocket TLS 用例也分别通过。Xray client：26.7.28；`ref/xray-core`：`701af60772cda123492f86e383e1fdba066614a9`。workflow：[39078597338](https://github.com/MFSGA/Chimera_Server/actions/runs/39078597338)。
 - 重复事件：2026-12-02 本地执行 Trojan TCP/UDP 域名策略 ignored 测试时，在 TCP echo 阶段遇到 EOF，尚未到 UDP；测试原配置没有为两个回环 fixture 指定 Freedom allow。参照既有默认规则后，仅添加该测试 TCP/UDP 随机端口与 `127.0.0.1/32` 的 allow，同一命令在 Xray 26.9.9 下通过允许与拒绝场景。此次未在原提交单独重建基线或抓取拒绝日志；测试配置缺口与修正前后结果支持上述判断。命令：`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_trojan_domain_access_policy_allows_and_rejects_target -- --ignored --exact`。
 - 重复事件（2026-12-04 UTC）：在 `217fd55` 使用 Xray 26.9.9 运行 HY2 Brutal trace、VLESS 和 XHTTP 域名策略 ignored 测试时，多个 TCP 回显先后遇到 EOF 或 reset；这些 fixture 同样没有为本地目标配置 Freedom allow。仅在临时配置允许回环 TCP 后，两个 Brutal trace 均通过；XHTTP/3 转发也恢复，但继承的 `RUST_LOG=warn` 屏蔽了测试要断言的 info 审计事件。修复将许可限定为 `127.0.0.1/32` 和各自的 echo 端口，并在需要断言审计日志的三个用例中显式设置 `RUST_LOG=info`；生产默认规则未改。复验以外部 `RUST_LOG=warn`、Xray 26.9.9 和基于同一代码的 release 服务端运行 VLESS、四种 XHTTP 用例（5/5 通过），并以诊断 feature 构建运行两个 HY2 Brutal trace（2/2 通过，包括用户态 UDP 丢包）。完整命令和基线见 `examples/xray-compatible/README.md` 的 2026-12-05 复验记录。
+- 2026-12-25 UTC 在 `2b5f07f` 复现同类问题。TLS Vision 的正确 UUID 用例漏放行两个本地回显端口。对照实验中只允许正确的 TCP 目标端口即可回显，改错端口后再次失败。改用逐例生成并固定指纹的证书，限定测试出站的回环地址与实际端口。设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e tls_vision -- --ignored --test-threads=1`，Xray 26.12.22 与 26.7.28 均通过正向、错误 UUID 和截断恢复用例。
 - 是否提议升级为强制规则：否；通过显式测试配置即可避免。
 
 ### LESSON-20261016-001: 自动合并策略范围误设为所有同仓 PR
@@ -357,3 +424,117 @@
 - 回归验证：`python3 .github/scripts/auto_merge_after_ci.py --self-test`、`python3 -m py_compile .github/scripts/auto_merge_after_ci.py`、`git diff --check` 均通过；修复后远端 Actions 验证尚未执行。
 - 重复事件：无已知关联事件。
 - 是否提议升级为强制规则：否；现有 CI 自测足以覆盖这一具体 API 响应契约。
+
+### LESSON-20261218-001: 乱序统计快照回退了 reset 基线
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Stats
+- 严重度：Medium
+- 状态：Verified
+- 证据：统计服务先读取完整 traffic snapshot，再逐项更新 reset baseline；复现时累计值从 100 reset 到 150 后应用旧快照 100，后续读数又返回 50。新增回归覆盖 `100 -> 150 -> stale 100`，期望返回 `100, 50, 0` 且基线保持 150。
+- 影响范围：并发的 Xray Stats `QueryStats`、`GetStats` 和用户统计 reset/read 可返回负数或重新暴露已清零流量。
+- 根本原因：快照采集与 reset map 写入分开，旧快照可能晚于更新值提交；原实现无条件替换基线。
+- 修复措施：reset 基线只增不减，先用原基线计算并截断非负 delta，再发布 `max(old, snapshot)`。
+- 预防措施：累计计数器的 reset 必须考虑查询快照乱序；覆盖旧快照 reset 和普通 read 的非负行为。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored）；`cargo test --locked -p chimera_traffic`（16 passed, 1 ignored）。首次实现因先更新基线再计算 delta 而被单测发现，顺序修正后整套库测试通过。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；按计数器语义补单测即可防止回退。
+
+### LESSON-20261218-002: Freedom 路由对成功 DNS 结果再次查询
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Routing
+- 严重度：Medium
+- 状态：Verified
+- 证据：使用只允许第一次解析成功的 resolver 和 `IpIfNonMatch`，路由第一次获得 `203.0.113.9:443` 后，旧 Freedom 目标表达式仍执行第二次解析并返回测试错误；新增用例要求解析一次并复用该地址。
+- 影响范围：`IpIfNonMatch` / `IpOnDemand` 为路由解析域名后，Freedom 连接还会重复 DNS；第二次失败会丢掉首次有效结果并拒绝连接。
+- 根本原因：`Option::unwrap_or` 的参数会先求值，传入其中的 async DNS 查询即使已有地址也会执行。
+- 修复措施：改为显式分支，只有没有已解析地址时才运行记录 DNS 失败的 fallback 查询。
+- 预防措施：带副作用或异步操作的默认分支使用惰性控制流；用 first-success-then-fail resolver 验证调用次数和结果。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored），包含 `ip_if_non_match_reuses_dns_result_for_freedom_dial_target`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；目标 DNS 复用测试覆盖该路径。
+
+### LESSON-20261218-003: XHTTP 关闭后 TTL 等待任务继续存活
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Lifecycle
+- 严重度：Medium
+- 状态：Verified
+- 证据：XHTTP session 的 TTL task 只等待 TTL 或 server shutdown；连接 cleanup 已关闭 session，但 task 仍保留 session 引用到 30 秒 TTL。新增 30 秒 TTL 用例关闭已连接 session，并要求 tracked task 数立刻回到 0。
+- 影响范围：大量短生命周期 split XHTTP session 会让已完成的 cleanup task 暂时保留状态，并可能拖慢服务 drain。
+- 根本原因：TTL timer 没有观察 `XhttpSession.closed` cancellation token。
+- 修复措施：TTL waiter 同时监听 session close 并在取消时退出。
+- 预防措施：会话 cleanup timer 应同时绑定会话关闭、服务 shutdown 和超时；生命周期测试检查 task owner 登记数。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored），包含 `closed_xhttp_session_releases_ttl_cleanup_task_immediately`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；跟踪任务的关闭测试覆盖该生命周期。
+
+### LESSON-20261218-004: HY2 UDP 分片未完成时创建出站资源
+- 发现日期（UTC）：2026-12-18
+- 分类：Runtime / Hysteria2 UDP
+- 严重度：Medium
+- 状态：Verified
+- 证据：旧分派器在分片重组前解析目标、绑定 UDP socket、启动接收任务并登记连接；新的 pending-session 用例验证这些资源初始均不存在，Xray HY2 TCP/UDP 端到端用例（含 4 KiB UDP payload）通过。
+- 影响范围：不完整或重复分片可触发不必要的 DNS、socket、后台任务和 online-session 计数，增加资源压力。
+- 根本原因：把每个新 Hysteria session ID 直接建成 active outbound session，资源创建早于完整数据报和路由决策。
+- 修复措施：先创建只含有界分片缓存的 pending session；完整 payload 经过域名策略、DNS 和路由之后，再创建 UDP socket、响应 task 与连接 guard。session drop 仍 abort 响应 task。
+- 预防措施：新会话只持有分片状态；转发资源在完整、获准的请求上按需初始化，并保留取消 owner。
+- 回归验证：`cargo test --locked -p chimera_server_lib --lib`（1,358 passed, 4 ignored）；`XRAY_BIN="$PWD/xray" cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e --all-features -- --ignored --exact xray_client_can_proxy_tcp_and_udp_through_chimera_hysteria2_with_xray_defaults --nocapture`（1 passed，Xray 26.9.9 Custom）。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否；pending/active 资源生命周期测试及 Xray 互通用例覆盖该路径。
+
+### LESSON-20261225-001: 本地旧工具链漏检了格式和 Clippy 问题
+- 发现日期（UTC）：2026-12-25
+- 分类：CI / Rust
+- 严重度：Medium
+- 状态：已在 Linux 使用 Rust 1.101.0 复现并验证修复。
+- 证据：[CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) 在 Format 步骤失败。相同代码在本地 1.98.0 格式检查通过，1.101.0 报告 gRPC 测试的闭包换行差异。修正格式后，本地严格 Clippy 检查又报告测试模块位置和 8 处 UDP 定时器分配问题。
+- 影响范围：Required checks 失败。远端该次运行未执行到 Clippy。
+- 根本原因：CI 使用 stable，本地默认版本较旧，两者对行尾注释的格式处理及启用的 lint 有差异。
+- 修复措施：移除过时的类型注释并格式化闭包，移至文件末尾的 XHTTP 测试保持原样，UDP 定时器使用局部固定，保留原超时和重置逻辑。
+- 预防措施：排查 Lint 失败时核对 runner 的工具链版本，并在修复首个失败步骤后继续检查后续步骤。
+- 回归验证：`cargo +1.101.0 fmt --all -- --check` 和 `cargo +1.101.0 clippy --workspace --all-targets --all-features --locked -- -D warnings`。
+- 重复事件：无已知关联事件。
+- 是否提议升级为强制规则：否。
+
+### LESSON-20261225-002 互通测试需核实客户端配置与实际传输
+
+- 发现日期为 2026-12-25 UTC，基线为 `2b5f07f`。测试配置修复已在 Linux 回环环境验证。
+- Xray 26.12.22 拒绝 VLESS 和 VMess 的嵌套 `settings.vnext`。4 项反向代理用例因客户端没有启动而等待监听超时。相同目标和用户使用扁平 `settings` 后全部通过。两种协议的扁平配置也通过了 26.7.28 的 `xray run -test`。
+- Chimera Bridge 到 Xray Portal 的 H3 用例原先探测 TCP 端口，双方 ALPN 都写成了 `h2`。改为 UDP 和 `h3` 后从 Portal 日志确认 QUIC 监听。强杀 Portal 后要等 QUIC 检测空闲，测试端协商 5 秒超时，保留 12 秒就绪断言。默认配置的单独探针恢复时间约 32 秒。
+- 复测时显式设置 `XRAY_BIN`，核对进程启动和传输日志，避免把缺少客户端时提前返回视为互通成功。执行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- h3 --test-threads=1` 可复现 H3 组，7 项通过。当次 H2 方向有 3 项就绪超时，后续修复详见[兼容性记录](examples/xray-compatible/README.md#reverse-xhttp-retest-on-2026-12-25)。
+
+### LESSON-20261226-001 反向代理的上传启动与双向背压
+
+- 在 `2b5f07f` 上使用 Xray 26.12.22 作为 Portal，HTTP/2 `stream-up` 的普通、混淆和来源转发三项都超过了 12 秒就绪时限。固定 `scStreamUpServerSecs` 为 20 秒时，旧实现发出 POST 请求头约 20 秒后才发第一帧 DATA。
+- Xray 的 `transport/internet/splithttp/hub.go` 可以在首次写入填充时才把响应头发到网络。旧 Bridge 等待上传响应后才把流交给 VLESS，首包因此依赖填充定时器。参考同目录 `client.go` 的 `OpenStream`，提交 POST 后立即允许写入，后台校验响应并持续读取填充。拒绝、复位或丢弃流时，连接和请求体任务一起退出。
+- 单独检查持续回显时还发现，Bridge 在目标写入阻塞时停止读取回包。四字节双工缓冲可以脱离网络复现旧实现的超时。参照 Xray 的 `proxy/freedom/freedom.go`，两个方向在同一个会话任务内并发推进，保留有界队列和半关闭语义。终止任务时只回收属于本会话的路由。
+- 运行 `cargo test --locked -p chimera_server_lib --lib -- bridge_worker::tests:: outbound::xhttp_transport::` 可检查调度、错误和清理，31 项通过。让 `XRAY_BIN` 指向对应版本的官方程序后，运行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- --test-threads=1` 可复测完整矩阵。本次先分四组执行全部 37 项，再直接用 Cargo 配合 `--test-threads=3` 运行整个目标，两次均通过 37 项。验证启动时应同时核对请求头、首帧 DATA 和响应头的先后顺序，持续传输另测双向背压。
+
+### LESSON-20261226-002 输入别名必须验证到转发和认证结果
+
+- 在 `ebb0086` 上用 Go Xray 26.12.22（`cb0b20e`）对照，同一条 Freedom `firewall` 拒绝规则下，Chimera 仍向回环目标转发了 TCP 和 UDP 数据。只写 `users` 的 VLESS 配置通过检查，实际登录却失败。无效 `decryption` 字符串在启动和检查错误中可见。
+- 原编译器只读取 `finalRules` 和 `clients`，还把省略的网络限制成 TCP。字段验证直接拼接了配置值。修复时保留缺失、空值与空列表的区别，按 Go 的优先级选取单个列表。检查已知字段的大小写变体和冲突，用户索引与配置校验共用 UUID 解析，错误只报告位置和约束。
+- 本地验证通过。运行 `cargo test --locked -p chimera_server_lib --lib -- freedom vless_users_alias vless_invalid_ compiled_user_index`。将 `XRAY_BIN` 指向已核验的官方二进制后，运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 xray_client_vless_freedom xray_client_vless_users`。用合成错误值分别检查启动和 `--check` 的两个输出流，确认字段名和入站标签可见、错误值不可见。策略测试应同时核对目标端是否收包，避免把启动失败当成拒绝成功。
+
+### LESSON-20261226-003 校验必须覆盖实际发包和运行中的用户发布
+
+- 在 `34de33f` 上，明确拒绝的 HY2 与 TUIC UDP 数据仍到达回环目标。两条路径只读取 Freedom 的标签。复用会话只能缓存解析结果，必须对每个完整数据报检查当前出口和全部候选地址，再把批准的地址交给发送端。IPv4 映射地址按 IPv4 判定，分片按关联及包号分组。
+- 同一版本的 HandlerService 接受不支持的 VLESS 解密参数和无效长 ID。原适配器的 protobuf 字段及独立用户转换遗漏了静态配置的约束。共享编译步骤，区分文件和旧面板的缺省值，在初始注册和在线更新时都检查 Vision 所需的传输能力。失败后核对用户快照、监听任务和错误中是否含原始输入。
+- 复现检查可运行 `cargo test --locked -p chimera_server_lib --lib -- quic_udp packet_ids_are_scoped handler_vless vless_unsupported_security`。设置已校验的 `XRAY_BIN`，运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 hysteria2_with_xray_defaults`。先放行再拒绝，验证目标端未收包，最后再验证放行。
+
+### LESSON-20261226-004 并行准备服务时日志器只能安装一次
+
+- 同一份无计量库测试二进制，单线程运行 `tests::prepare_server_runtime_` 12 次均通过，四线程运行 12 次有 10 次报告已设置全局 trace dispatcher。全库偶尔通过会漏掉这个问题。
+- 两个初始化调用都可能在 reload 句柄发布前进入首次安装。用同一把状态锁串行执行安装和重启，安装成功后才记录配置。正常写日志和转发不获取这把锁。
+- 用 `cargo test --locked -p chimera_server_lib --lib --no-default-features --features protocols -- tests::prepare_server_runtime_ --test-threads=4` 重复启动新进程。再单独运行 `cargo test --locked -p chimera_server_lib --lib log::tests::concurrent_logger_installation_and_restart -- --exact`，避免已安装的全局订阅器掩盖首次注册竞争。
+
+### LESSON-20261226-005 Release 必须执行 mKCP 数据入队
+
+- 用官方 Xray 26.12.22 检查 VLESS/mKCP，旧标准版和仅协议版 Release 都是 0/24 次回显成功，调试构建通过 24/24。原有分段单测在 Release 下实际生成 0 段，预期 3 段。
+- `debug_assert!` 包含了有副作用的 `push_payload`。移除调试断言时也移除了入队操作。修复后先执行操作，只对返回值做调试断言。
+- 运行 `cargo test --locked --release -p chimera_mkcp --features runtime --lib`，17 项通过。再用真实客户端验证两个修复版本各 24/24 次回显成功。
+
+### LESSON-20261226-006 Shadowsocks 2022 响应头需要一起提交
+
+- 本机 SS2022 AES-128-GCM 的 24 项时序用例中，旧标准版和仅协议版均只通过 11 项，Go Xray 26.12.22 服务端通过 24 项。目标已收到数据，客户端却看到 EOF。
+- Xray 的 `proxy/shadowsocks_2022/stream.go` 中 `ReadTCPResponse` 一次读取盐和固定头。原实现将盐、头和标签拆成多次写入。首响应改为预留头部后原位组帧，再一次提交，保持认证与后续流处理不变。TCP 仍可能发生短读。
+- 运行 `cargo test --locked -p chimera_server_lib --lib first_response_is_submitted_as_one_frame` 验证空、最小、普通和最大载荷；两个修复版 Release 对同一客户端各通过 24/24 次时序测试。

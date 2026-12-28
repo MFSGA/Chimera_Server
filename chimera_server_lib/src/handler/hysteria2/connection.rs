@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     convert::TryFrom,
     future::{Future, poll_fn},
-    io::{Error, ErrorKind},
+    io::{Error, ErrorKind, IoSlice},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -15,7 +15,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use h3::quic::{
-    RecvStream as H3RecvStream, SendStream as H3SendStream, SendStreamUnframed,
+    BidiStream as H3BidiStream, RecvStream as H3RecvStream,
+    SendStream as H3SendStream, SendStreamUnframed,
 };
 use h3_quinn::BidiStream;
 use http::{Request, Response, StatusCode};
@@ -40,7 +41,8 @@ use crate::{
     resolver::Resolver,
     runtime::{DataPlaneRuntime, TrafficPolicyRuntime},
     traffic::{
-        MeteredStream, TrafficContext, TrafficDirection, register_connection,
+        MeteredStream, TrafficContext, TrafficDirection, record_transfer_ref,
+        register_connection,
     },
 };
 

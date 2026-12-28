@@ -659,7 +659,7 @@ fn serialize_address(location: &NetLocation) -> Vec<u8> {
 mod udp;
 use dashmap::DashMap;
 #[cfg(test)]
-use udp::{UdpSession, forward_udp_payload, serialize_socket_addr};
+use udp::{forward_udp_payload, route_udp_payload, serialize_socket_addr};
 use udp::{run_datagram_loop, run_unidirectional_loop};
 
 struct QuicStream {
@@ -723,7 +723,7 @@ mod tests {
 
     use crate::{
         runtime::{OutboundSummary, RuntimeState},
-        traffic::{register_connection, snapshot},
+        traffic::snapshot,
     };
 
     struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
@@ -929,19 +929,17 @@ mod tests {
             target_addr.port(),
         );
         let base_context = context.traffic_context();
-        let connection_guard = register_connection(Some(&base_context));
-        let session = UdpSession {
-            send_socket: Arc::new(
-                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
-            ),
-            last_location: location.clone(),
-            last_socket_addr: target_addr,
-            last_activity: std::time::Instant::now(),
-            cancel_token: CancellationToken::new(),
-            base_context,
-            response_contexts: Arc::new(DashMap::new()),
-            _connection_guard: connection_guard,
-        };
+        let resolver: Arc<dyn crate::resolver::Resolver> =
+            Arc::new(crate::resolver::NativeResolver::default());
+        let resolved = crate::outbound::ResolvedUdpTarget::resolve(
+            &resolver,
+            location,
+            &context.connection.runtime.outbound_routing(),
+        )
+        .await
+        .unwrap();
+        let send_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let responses = DashMap::new();
         let before = snapshot()
             .per_outbound
             .get(outbound_tag)
@@ -949,17 +947,21 @@ mod tests {
             .unwrap_or_default();
         let payload = b"tuic UDP accounting";
 
+        let (address, traffic) =
+            route_udp_payload(&resolved, &context, &base_context, 7, payload.len())
+                .unwrap()
+                .unwrap();
+        assert_eq!(address, target_addr);
         assert!(
             forward_udp_payload(
-                &session,
-                &context,
+                &send_socket,
+                &responses,
                 7,
-                &location,
-                target_addr,
-                payload,
+                address,
+                traffic,
+                payload
             )
             .await
-            .unwrap()
         );
 
         let mut received = [0u8; 64];
@@ -969,9 +971,13 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(&received[..len], payload);
-        let response_context = session.response_contexts.get(&target_addr).unwrap();
+        let response_context = responses.get(&target_addr).unwrap();
         assert_eq!(response_context.outbound_tag.as_deref(), Some(outbound_tag));
-        let after = snapshot().per_outbound[outbound_tag].upload_bytes;
-        assert_eq!(after - before, payload.len() as u64);
+        if cfg!(feature = "traffic") {
+            let after = snapshot().per_outbound[outbound_tag].upload_bytes;
+            assert_eq!(after - before, payload.len() as u64);
+        } else {
+            assert!(!snapshot().per_outbound.contains_key(outbound_tag));
+        }
     }
 }

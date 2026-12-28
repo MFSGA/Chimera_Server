@@ -302,7 +302,13 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                         )?;
                         Ok::<ServerConfig, Status>(updated)
                     },
-                    |users| self.apply_vless_runtime_operation(users, operation),
+                    |users, supports_vision| {
+                        self.apply_vless_runtime_operation(
+                            users,
+                            operation,
+                            supports_vision,
+                        )
+                    },
                 )
                 .await
         };

@@ -2,7 +2,7 @@ use std::{
     fs::OpenOptions,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tracing_subscriber::{
     EnvFilter, Registry,
@@ -31,7 +31,17 @@ type FilterReloadHandle = reload::Handle<EnvFilter, FormatSubscriber>;
 static LOG_FORMAT_RELOAD: OnceLock<reload::Handle<FormatLayer, Registry>> =
     OnceLock::new();
 static LOG_FILTER_RELOAD: OnceLock<FilterReloadHandle> = OnceLock::new();
-static LOG_STATE: OnceLock<RwLock<LogState>> = OnceLock::new();
+// Startup and management reloads share one process-wide subscriber. Serialize
+// the initial try_init with publication of both reload handles and its config.
+// Writing a log event never takes this lock.
+static LOG_STATE: Mutex<Option<LogState>> = Mutex::new(None);
+
+fn logger_state() -> Result<std::sync::MutexGuard<'static, Option<LogState>>, Error>
+{
+    LOG_STATE
+        .lock()
+        .map_err(|_| Error::InvalidConfig("logger state lock poisoned".into()))
+}
 
 pub fn init(
     cfg: Option<&LogConfig>,
@@ -39,8 +49,14 @@ pub fn init(
     override_error_target: Option<&str>,
 ) -> Result<(), Error> {
     let log_cfg = cfg.cloned().unwrap_or_default();
-    LogState::store(log_cfg.clone(), cwd, override_error_target);
-    log_cfg.install(cwd, override_error_target)
+    let mut state = logger_state()?;
+    log_cfg.install(cwd, override_error_target)?;
+    *state = Some(LogState {
+        cfg: log_cfg,
+        cwd: cwd.map(str::to_owned),
+        override_error_target: override_error_target.map(str::to_owned),
+    });
+    Ok(())
 }
 
 trait LogConfigInstall {
@@ -115,7 +131,6 @@ impl LogConfigInstall for LogConfig {
     }
 }
 
-#[derive(Clone, Debug)]
 #[allow(dead_code)] // Restart state is an optional management-plane capability.
 struct LogState {
     cfg: LogConfig,
@@ -123,32 +138,15 @@ struct LogState {
     override_error_target: Option<String>,
 }
 
-impl LogState {
-    fn store(
-        cfg: LogConfig,
-        cwd: Option<&str>,
-        override_error_target: Option<&str>,
-    ) {
-        let state = LogState {
-            cfg,
-            cwd: cwd.map(|value| value.to_string()),
-            override_error_target: override_error_target
-                .map(|value| value.to_string()),
-        };
-        let lock = LOG_STATE.get_or_init(|| RwLock::new(state.clone()));
-        *lock.write().expect("log state poisoned") = state;
-    }
-}
-
 #[allow(dead_code)] // Called by the optional logger management service.
 pub fn restart() -> Result<(), Error> {
-    let state = LOG_STATE
-        .get()
+    let guard = logger_state()?;
+    let state = guard
+        .as_ref()
         .ok_or_else(|| Error::InvalidConfig("logger not initialized".into()))?;
-    let guard = state.read().expect("log state poisoned");
-    guard
+    state
         .cfg
-        .install(guard.cwd.as_deref(), guard.override_error_target.as_deref())
+        .install(state.cwd.as_deref(), state.override_error_target.as_deref())
 }
 
 fn parse_destination(
@@ -235,5 +233,25 @@ impl Write for SharedFileWriter {
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap();
         guard.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Run this test alone to exercise simultaneous first-time installation.
+    #[test]
+    fn concurrent_logger_installation_and_restart() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    init(None, None, None).expect("initialize shared logger");
+                    restart().expect("reload installed logger");
+                });
+            }
+        });
     }
 }

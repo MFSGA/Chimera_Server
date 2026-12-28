@@ -73,7 +73,7 @@ impl PolicyRelayTimeouts {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OutboundSummary {
     pub tag: String,
     pub protocol: String,
@@ -452,7 +452,7 @@ impl RuntimeState {
     where
         E: Send,
         F: FnOnce(&ServerConfig) -> Result<ServerConfig, E> + Send,
-        U: FnOnce(&mut Vec<VlessUser>) -> Result<bool, E> + Send,
+        U: FnOnce(&mut Vec<VlessUser>, bool) -> Result<bool, E> + Send,
     {
         self.data_plane
             .0

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use async_trait::async_trait;
 use aws_lc_rs::{
@@ -18,7 +18,9 @@ use aws_lc_rs::{
     error::Unspecified,
     rand::{SecureRandom, SystemRandom},
 };
-use chacha20poly1305::{XChaCha20Poly1305, XNonce, aead::AeadInPlace as _};
+use chacha20poly1305::{
+    KeyInit as _, XChaCha20Poly1305, XNonce, aead::AeadInPlace as _,
+};
 use tokio::{
     io::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,

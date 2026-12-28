@@ -1,10 +1,12 @@
+use super::CounterSnapshot;
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     fmt,
+    hash::{BuildHasher, RandomState},
     net::IpAddr,
     sync::{
-        OnceLock, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::SystemTime,
@@ -531,6 +533,37 @@ fn merge_stats_into_snapshot(snapshot: &mut TrafficSnapshot, stats: &StatsInner)
         .extend(stats.known_identities.iter().cloned());
 }
 
+// Reuse two contiguous buffers across shards. Copying just the name bytes and
+// counters avoids allocating a String and hashing it for every row under the
+// read lock. End offsets preserve arbitrary names, including empty ones.
+#[derive(Default)]
+struct CounterRows {
+    names: String,
+    rows: Vec<(usize, TrafficBytes)>,
+}
+
+impl CounterRows {
+    fn push(&mut self, name: &str, bytes: TrafficBytes) {
+        self.names.push_str(name);
+        self.rows.push((self.names.len(), bytes));
+    }
+
+    fn merge_into(&mut self, totals: &mut HashMap<String, TrafficBytes>) {
+        let mut start = 0;
+        for (end, bytes) in self.rows.drain(..) {
+            let name = &self.names[start..end];
+            if let Some(entry) = totals.get_mut(name) {
+                entry.0 = entry.0.saturating_add(bytes.0);
+                entry.1 = entry.1.saturating_add(bytes.1);
+            } else {
+                totals.insert(name.to_owned(), bytes);
+            }
+            start = end;
+        }
+        self.names.clear();
+    }
+}
+
 struct TrafficRecorder {
     shards: [RwLock<StatsInner>; TRAFFIC_SHARD_COUNT],
     fast_shards: [FastTrafficShard; TRAFFIC_SHARD_COUNT],
@@ -611,6 +644,43 @@ impl TrafficRecorder {
             merge_stats_into_snapshot(&mut snapshot, &guard);
         }
         merge_fast_traffic_into_snapshot(&mut snapshot, &self.fast_shards);
+        snapshot
+    }
+
+    fn counter_snapshot(&self) -> CounterSnapshot {
+        let mut snapshot = CounterSnapshot::default();
+        let mut users = CounterRows::default();
+        let mut inbounds = CounterRows::default();
+        let mut outbounds = CounterRows::default();
+        for shard in &self.shards {
+            {
+                let guard = shard.read().expect("traffic stats shard poisoned");
+                for identity in &guard.known_identities {
+                    users.push(identity, (0, 0));
+                }
+                for (tag, inbound) in &guard.per_inbound {
+                    let totals = &inbound.totals;
+                    if totals.connections != 0 {
+                        inbounds
+                            .push(tag, (totals.upload_bytes, totals.download_bytes));
+                    }
+                    // User and inbound accounting can be enabled independently.
+                    for (identity, totals) in &inbound.per_user {
+                        users.push(
+                            identity,
+                            (totals.upload_bytes, totals.download_bytes),
+                        );
+                    }
+                }
+                for (tag, totals) in &guard.per_outbound {
+                    outbounds
+                        .push(tag, (totals.upload_bytes, totals.download_bytes));
+                }
+            }
+            users.merge_into(&mut snapshot.users);
+            inbounds.merge_into(&mut snapshot.inbounds);
+            outbounds.merge_into(&mut snapshot.outbounds);
+        }
         snapshot
     }
 
@@ -754,6 +824,12 @@ pub fn snapshot() -> TrafficSnapshot {
     TrafficRecorder::global().snapshot()
 }
 
+/// Capture only stats API counters, merging each shard after releasing its lock.
+/// As with `snapshot`, each shard is sampled once, not at a single global instant.
+pub fn counter_snapshot() -> CounterSnapshot {
+    TrafficRecorder::global().counter_snapshot()
+}
+
 /// Read one user's aggregate inbound traffic without materializing a full
 /// traffic snapshot. Returns `None` when the identity has never been exposed.
 pub fn user_traffic(identity: &str) -> Option<(u64, u64)> {
@@ -834,10 +910,73 @@ impl From<ActiveConnection> for ActiveConnectionSnapshot {
     }
 }
 
+// Keep a single point-in-time view across all users and inbounds. Readers pin
+// pages under the same lock as insert/remove, then scan them without the lock.
+// A writer overlapping a slow reader copies at most two bounded pages, even
+// when all connections belong to one user.
+const CONNECTION_PAGE_SIZE: usize = 64;
+const USER_BUCKETS: usize = 256;
+type ConnectionPage = Arc<Vec<(usize, ActiveConnection)>>;
+
+#[derive(Default)]
+struct ConnectionBucket {
+    pages: Vec<ConnectionPage>,
+}
+
+impl ConnectionBucket {
+    fn push(&mut self, id: usize, entry: ActiveConnection) -> usize {
+        if self
+            .pages
+            .last()
+            .is_none_or(|page| page.len() == CONNECTION_PAGE_SIZE)
+        {
+            self.pages.push(Arc::default());
+        }
+        let page_index = self.pages.len() - 1;
+        let page = Arc::make_mut(&mut self.pages[page_index]);
+        let slot = page_index * CONNECTION_PAGE_SIZE + page.len();
+        page.push((id, entry));
+        slot
+    }
+
+    // Dense slots keep snapshot cost proportional to live connections, not
+    // the historical high-water mark. Return the ID that moved, if any.
+    fn swap_remove(&mut self, slot: usize) -> Option<usize> {
+        let last = self.pages.len() - 1;
+        let page = Arc::make_mut(&mut self.pages[last]);
+        let tail = page.pop().expect("indexed bucket has a nonempty tail");
+        let last_slot = last * CONNECTION_PAGE_SIZE + page.len();
+        if page.is_empty() {
+            self.pages.pop();
+        }
+        if slot == last_slot {
+            return None;
+        }
+        let moved = tail.0;
+        let page = Arc::make_mut(&mut self.pages[slot / CONNECTION_PAGE_SIZE]);
+        page[slot % CONNECTION_PAGE_SIZE] = tail;
+        Some(moved)
+    }
+}
+
+struct ConnectionTable {
+    positions: slab::Slab<(usize, usize)>,
+    buckets: [ConnectionBucket; USER_BUCKETS + 1],
+}
+
+impl Default for ConnectionTable {
+    fn default() -> Self {
+        Self {
+            positions: slab::Slab::new(),
+            buckets: std::array::from_fn(|_| ConnectionBucket::default()),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ActiveConnections {
-    next_id: AtomicU64,
-    inner: RwLock<HashMap<u64, ActiveConnection>>,
+    hash: RandomState,
+    inner: RwLock<ConnectionTable>,
 }
 
 impl ActiveConnections {
@@ -846,38 +985,118 @@ impl ActiveConnections {
         INSTANCE.get_or_init(ActiveConnections::default)
     }
 
-    fn insert(&self, entry: ActiveConnection) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.inner.write().expect("active connections poisoned");
-        guard.insert(id, entry);
+    fn user_bucket(&self, identity: &str) -> usize {
+        self.hash.hash_one(identity) as usize % USER_BUCKETS
+    }
+
+    fn insert(&self, entry: ActiveConnection) -> usize {
+        let bucket = entry
+            .identity
+            .as_deref()
+            .map_or(USER_BUCKETS, |user| self.user_bucket(user));
+        let mut table = self.inner.write().expect("active connections poisoned");
+        // One non-cloneable guard owns each live slot. Reuse is safe after
+        // removal; a pinned page never dereferences its old IDs.
+        let table = &mut *table;
+        let position = table.positions.vacant_entry();
+        let id = position.key();
+        let slot = table.buckets[bucket].push(id, entry);
+        position.insert((bucket, slot));
         id
     }
 
-    fn remove(&self, id: u64) {
-        let mut guard = self.inner.write().expect("active connections poisoned");
-        guard.remove(&id);
+    fn remove(&self, id: usize) {
+        let mut table = self.inner.write().expect("active connections poisoned");
+        let (bucket, slot) = table.positions.remove(id);
+        if let Some(moved) = table.buckets[bucket].swap_remove(slot) {
+            table.positions[moved].1 = slot;
+        }
+    }
+
+    fn pages(&self, identity: Option<&str>) -> Vec<ConnectionPage> {
+        let bucket = identity.map(|user| self.user_bucket(user));
+        let table = self.inner.read().expect("active connections poisoned");
+        if let Some(index) = bucket {
+            return table.buckets[index].pages.clone();
+        }
+        let mut pages = Vec::with_capacity(
+            table.positions.len() / CONNECTION_PAGE_SIZE + USER_BUCKETS + 1,
+        );
+        for bucket in &table.buckets {
+            pages.extend_from_slice(&bucket.pages);
+        }
+        pages
     }
 
     fn snapshot(&self) -> Vec<ActiveConnectionSnapshot> {
-        let entries = {
-            let guard = self.inner.read().expect("active connections poisoned");
-            guard.values().cloned().collect::<Vec<_>>()
-        };
+        let pages = self.pages(None);
+        let mut entries =
+            Vec::with_capacity(pages.iter().map(|page| page.len()).sum());
+        for page in pages {
+            entries
+                .extend(page.iter().map(|(_, entry)| {
+                    ActiveConnectionSnapshot::from(entry.clone())
+                }));
+        }
         entries
-            .into_iter()
-            .map(ActiveConnectionSnapshot::from)
-            .collect()
     }
 
     fn count(&self) -> usize {
-        let guard = self.inner.read().expect("active connections poisoned");
-        guard.len()
+        self.inner
+            .read()
+            .expect("active connections poisoned")
+            .positions
+            .len()
     }
+
+    fn visit_online(
+        &self,
+        identity: Option<&str>,
+        inbound_tag: Option<&str>,
+        mut visit: impl FnMut(Option<&str>, IpAddr, SystemTime),
+    ) {
+        for page in self.pages(identity) {
+            for (_, entry) in page.iter() {
+                let Some(ip) = entry.client_ip else { continue };
+                // A bucket only narrows the search. Always check exact names.
+                if identity.is_some() && entry.identity.as_deref() != identity
+                    || inbound_tag.is_some()
+                        && entry.inbound_tag.as_deref() != inbound_tag
+                {
+                    continue;
+                }
+                visit(entry.identity.as_deref(), ip, entry.started_at);
+            }
+        }
+    }
+
+    fn client_ips_for_user(&self, identity: &str) -> Vec<IpAddr> {
+        let mut ips = Vec::new();
+        self.visit_online(Some(identity), None, |_, ip, _| ips.push(ip));
+        ips
+    }
+
+    fn client_ips_for_inbound(&self, inbound_tag: &str) -> Vec<IpAddr> {
+        let mut ips = Vec::new();
+        self.visit_online(None, Some(inbound_tag), |_, ip, _| ips.push(ip));
+        ips
+    }
+}
+
+/// Visit the visible identity, client IP and start time of each matching
+/// connection with an IP. Omitted filters match all. The view is captured
+/// atomically and the callback never runs under the connection table lock.
+pub fn visit_online_connections(
+    identity: Option<&str>,
+    inbound_tag: Option<&str>,
+    visit: impl FnMut(Option<&str>, IpAddr, SystemTime),
+) {
+    ActiveConnections::global().visit_online(identity, inbound_tag, visit);
 }
 
 #[derive(Debug)]
 pub struct ConnectionGuard {
-    id: Option<u64>,
+    id: Option<usize>,
 }
 
 impl Drop for ConnectionGuard {
@@ -909,9 +1128,49 @@ pub fn active_connection_count() -> usize {
     ActiveConnections::global().count()
 }
 
+/// Return only the client IPs for connections belonging to one user.
+///
+/// Unlike `active_connections`, this does not clone identity, inbound-tag, or
+/// timestamp data for unrelated connections.
+pub fn active_connection_ips_for_user(identity: &str) -> Vec<IpAddr> {
+    ActiveConnections::global().client_ips_for_user(identity)
+}
+
+/// Return only the client IPs for connections accepted by one inbound.
+pub fn active_connection_ips_for_inbound(inbound_tag: &str) -> Vec<IpAddr> {
+    ActiveConnections::global().client_ips_for_inbound(inbound_tag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_connection_ip_queries_copy_only_matching_addresses() {
+        let entries = ActiveConnections::default();
+        entries.insert(ActiveConnection {
+            inbound_tag: Some("in-a".into()),
+            identity: Some("alice".into()),
+            client_ip: Some("192.0.2.1".parse().unwrap()),
+            started_at: SystemTime::now(),
+        });
+        entries.insert(ActiveConnection {
+            inbound_tag: Some("in-b".into()),
+            identity: Some("bob".into()),
+            client_ip: Some("192.0.2.2".parse().unwrap()),
+            started_at: SystemTime::now(),
+        });
+
+        assert_eq!(
+            entries.client_ips_for_user("alice"),
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            entries.client_ips_for_inbound("in-b"),
+            vec!["192.0.2.2".parse::<IpAddr>().unwrap()]
+        );
+        assert!(entries.client_ips_for_user("unknown").is_empty());
+    }
 
     #[test]
     fn traffic_record_plan_derives_all_index_keys_before_mutation() {

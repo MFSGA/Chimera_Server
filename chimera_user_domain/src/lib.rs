@@ -898,7 +898,7 @@ fn safe_routing_user_summary(value: &str) -> String {
         return "none".to_string();
     }
     let digest = Sha256::digest(value.as_bytes());
-    format!("sha256:{digest:x}")
+    format!("sha256:{}", hex::encode(digest))
 }
 
 fn unix_timestamp_ms() -> u64 {
@@ -987,7 +987,7 @@ fn unknown_target_audit_key(
         key.push_str(target_domain);
     }
     let digest = Sha256::digest(key.as_bytes());
-    format!("{digest:x}")
+    hex::encode(digest)
 }
 
 fn revision_of(
@@ -1005,7 +1005,7 @@ fn revision_of(
 fn checksum_for_value(value: &Value) -> Result<String, serde_json::Error> {
     let canonical = canonical_json(value)?;
     let digest = Sha256::digest(canonical.as_bytes());
-    Ok(format!("sha256:{digest:x}"))
+    Ok(format!("sha256:{}", hex::encode(digest)))
 }
 
 fn canonical_json(value: &Value) -> Result<String, serde_json::Error> {

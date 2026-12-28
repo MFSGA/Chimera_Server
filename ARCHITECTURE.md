@@ -208,6 +208,9 @@ stateDiagram-v2
 
 ## 8. 身份、策略、分发与统计
 
+- VLESS 文件配置和 HandlerService 共用 `config/server_config/vless_inbound.rs` 的入站用户编译与传输校验。协议适配器保留各自缺省值语义。动态更新在同一代入站配置下取得用户存储和 Vision 能力，验证候选成功后才发布。握手继续读取已编译快照。
+- HY2 与 TUIC 负责分片和会话生命周期，`outbound/routing/udp.rs` 持有一次解析所得的目标集合。完整数据报按当时的用户策略、路由与 Freedom 规则检查该集合。只有放行结果携带可发送地址，拒绝只按黑洞计量，不创建响应映射。会话可缓存解析结果，不能缓存上次的授权结论。域名路由保留解析来源标记，发包不做第二次解析。
+
 - 初始用户属于计划；可变用户与授权状态属于运行存储。存储可共享实现，但协议特定凭据和认证流程保留在对应模块。
 - 认证身份由协议产生，再用于策略、目标选择与统计；不能依靠统计上下文充当认证的唯一事实来源。
 - 数据面仅持有查询/执行能力，管理面持有发布/变更能力。优先使用具体窄接口，确有替换或测试需求时再引入 trait。
@@ -451,7 +454,7 @@ Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verif
 Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4`，以下 Cargo 测试、Clippy 与文档构建命令均加 `--locked`：
 
 - 提取前 `cargo test -p chimera_server_lib --lib mcp::tests::` 通过 3 项新建的响应基线；提取后 `cargo test -p chimera_mcp` 通过 6 项，覆盖初始化身份、资源读取、JSON-RPC 错误、订阅与取消、实际 WebSocket 通知、监听失败及已订阅/未订阅连接随 owner 退出。独立新增的 server 用例 `cargo test -p chimera_server_lib --lib server::tests::startup_failure_rolls_back_mcp_listener -- --exact` 通过 1 项；`cargo test -p chimera_server_lib --lib` 通过 1365 项、4 项 ignored。
-- `CHIMERA_TEST_EXPECT_COUNT=0 cargo test -p chimera_server_app --no-default-features --features minimal-vless --test mcp_feature_e2e -- --nocapture` 通过，真实 SOCKS 活动连接期间 MCP 返回 0；将期望改为 1、feature 改为 `minimal-hysteria` 后通过并返回 1。`cargo test -p chimera_server_app --test mcp_feature_e2e -- --nocapture` 的默认 feature 构建也返回 1。三个测试均验证连接结束后计数回到 0；它们使用本地客户端而非 Xray。对应 app feature 反向依赖树确认前者没有启用 `chimera_traffic/traffic`，后者启用该 feature。
+- 历史基线（下述无统计返回 0 的行为已由配置阶段拒绝 `mcp.listen` 取代，当前测试自动识别构建能力）。`CHIMERA_TEST_EXPECT_COUNT=0 cargo test -p chimera_server_app --no-default-features --features minimal-vless --test mcp_feature_e2e -- --nocapture` 通过，真实 SOCKS 活动连接期间 MCP 返回 0；将期望改为 1、feature 改为 `minimal-hysteria` 后通过并返回 1。`cargo test -p chimera_server_app --test mcp_feature_e2e -- --nocapture` 的默认 feature 构建也返回 1。三个测试均验证连接结束后计数回到 0；它们使用本地客户端而非 Xray。对应 app feature 反向依赖树确认前者没有启用 `chimera_traffic/traffic`，后者启用该 feature。
 - `cargo clippy -p chimera_mcp --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 和 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；前者为交叉编译，不是 Windows 运行测试。`cargo tree -p chimera_mcp --edges normal --depth 1` 的直接生产依赖为 Axum、futures、serde_json、Tokio、tracing，没有 server、traffic 或管理 gRPC 反向依赖。22 个 workspace package 的 normal/build 依赖图经 `cargo metadata --no-deps` 检查无环。
 - `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_mcp --no-deps`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。Linux 精简 feature 构建有未修改 server 代码的 unused/dead-code warnings。本轮没有改变 Xray inbound 协议或声称新增 Xray 互通。提交 `3c8eb4b307d775aa3843aeb0187428f2d89f0362` 的 [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451) 全部 12 个 job 通过，包括 Linux/Windows tests、GNU/musl/MSVC builds、feature compatibility、Clippy 与 `Required checks`；推送时账号绕过了当时尚未生成的 `Required checks` 状态。
 
@@ -517,6 +520,22 @@ Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --fe
 | 核心保障 | 生命周期、取消、必要校验与错误处理保持必需 | 不能作为关闭后“更快”或“更容易排障”的选项 |
 
 上表是目标分类，不是现有 feature 清单。当前 manifest 已包含协议/传输 feature、`full`、`minimal-vless`、`minimal-vless-tls` 等组合；XHTTP、MCP 是否独立裁剪等事项仍需审计。先验证既有边界是否真实有效，再决定新增或调整 feature；本文件不授权立即重命名或修改默认构建。
+
+#### Freedom 与计量的编译边界
+
+服务和库默认包含 `freedom-firewall` 与 `freedom-default-policy`。前者负责静态规则与 HandlerService 的解析、编译和匹配。缺少它时仍识别规则字段并拒绝发布，避免丢失规则后放行。后者只决定普通入站在没有匹配规则时是否拒绝私网。VLESS Reverse 的默认拒绝独立保留。关闭私网保护的完整服务计划会产生警告。该组合有意偏离 Xray 默认行为，不能替代网络隔离。UDP 会话仍须复查当前路由与用户域名策略。
+
+`traffic` 管理字节计量与在线表。关掉计量时，完整配置编译拒绝要求这些数据的配置。TCP 在路由、用户级别与连接登记步骤之后释放计量上下文，计量流不再保存方向与上下文，splice 不分配共享原子计数器。超时监督和半关闭仍由会话层持有。管理 `api` 与 gRPC 传输保持独立。`protocols` 可单独组合上述四项，原有 app 预设默认保留两项保护。按包验证依赖图，并分别测试四种规则组合和无计量组合，不能用全特性构建替代。
+
+本地 Linux x86_64 验证了 17 组依赖图、五种构建的 55 次 CLI 配置检查，以及官方 Xray 26.12.22（`cb0b20e`）经 VLESS TCP 和 HY2 UDP 的 54 次目标端观察。默认与精简构建拒绝回环地址，缺少私网保护的构建按预期放行。未编译自定义规则时，HandlerService 添加规则失败后原出站列表不变，普通出站可复用标签。此验证不覆盖全部协议或平台。
+
+#### 多协议纯代理构建
+
+`full-performance` 直接复用 `protocols`，与 `full` 共享协议、传输、认证、路由、访问策略校验和会话生命周期。不会启动另一套简化转发实现。管理 `api`、计量 `traffic` 和两项 Freedom 策略可单独添加。默认与 `full-core` 的服务能力保持不变。全协议指标准版的代理集合，设备型 TUN 仍单独编译。
+
+`monitoring` 同时控制 MCP、metrics、主动探测和路由 Webhook。`MonitoringPlan` 由完整配置编译器创建并交给服务启动边界，未编译时没有这些字段和任务。静态及动态路由共用 webhook 校验。路由选择仍保留负载均衡使用的被动出站观测。无管理 API 时在解析入站占用关系前拒绝整个 `api` 配置，避免仅给出 tag 时跳过代理监听。`remote-config` 控制 HTTP(S) 与 HTTP over Unix socket 配置源。异步 HTTP 和 SOCKS 代理支持仍供 HY2 反向代理伪装使用。
+
+Linux x86_64 的 normal 依赖图中，两档均启用同一组 16 个协议与传输 feature；纯代理档不再带入 `chimera_server_proto`、`tonic`、`chimera_mcp` 或 `axum`。三轮本机多入站收发及拒绝后恢复测试通过，范围见[兼容性矩阵](examples/xray-compatible/README.md)。自定义构建按包验证，不能同时构建默认服务包后假定未发生 feature 合并。
 
 ### 11.2 依赖与能力记录
 
@@ -1920,3 +1939,13 @@ Risk: L2, because this touches Linux network resources and feature-gated runtime
 Policy idle and half-close timers now wrap streams transparently: the wrapper delegates raw TCP readiness and file descriptors to the underlying streams, allowing the configured handoff/splice/auto backend to remain eligible while the policy owner observes userspace reads, splice progress and directional shutdown. This removes the earlier forced-userspace restriction for timeout-controlled relays. It does not change timeout values, EOF/half-close behavior, or backend selection for streams that are not raw-ready. A per-user `bufferSize` override is carried into the relay buffer configuration and remains explicit for auto-backend sizing.
 
 Traffic ownership remains split by path: `MeteredStream` records userspace-copied bytes, while the relay accounting owner records only bytes that bypass metering through splice. Its final drop records those bytes once on normal completion, relay error or cancellation; timeout errors also retain partial directional byte/path information for diagnostics. Linux tests force downlink splice under policy timers, verify both half-close completion and idle-timeout partial accounting, exercise cancellation after delivered splice bytes, and verify policy buffer override selection. Current local verification on Linux: `cargo test -p chimera_server_lib --lib` passed 1705 tests with 6 ignored; `cargo clippy --workspace --all-targets --all-features -- -D warnings`, Rustfmt and `git diff --check` passed. The related ignored XUDP remote-policy Xray E2E passed with official Xray 26.10.29 (`0afec66`, Go 1.27.3, Linux amd64). These tests establish the local relay lifecycle and accounting paths, not cross-platform splice behavior or a broader Xray interoperability claim.
+
+### 14.36 Runtime counters, route publication, and HY2 session activation (2026-12-18)
+
+Concurrent Stats API reads may apply a counter snapshot after a newer reset. Reset baselines therefore move only forward, and a reset reports the delta against the prior baseline before publishing the new maximum. An older snapshot reports zero and cannot reintroduce bytes already cleared. Online-user and online-inbound counts use narrow traffic queries that copy only matching client IPs; they still scan the active-connection table, while avoiding a full clone of unrelated connection metadata.
+
+`RoutingPublication` now compiles each Freedom outbound's protobuf settings once when the immutable publication is built and shares the validated rules through `Arc`. A later configuration publication rebuilds that cache. Invalid settings remain cached as errors and still fail when the outbound is selected. Hysteria2 UDP sessions retain bounded fragment state first; DNS, the UDP socket, response task, and online-connection guard are created only after a complete datagram reaches the forwarding path. The session remains the owner of that task and aborts it on drop. XHTTP's TTL waiter exits when its logical session closes rather than remaining scheduled for the full TTL.
+
+**Verification on Linux x86_64:** `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` passed. `cargo test --locked -p chimera_server_lib --lib` passed 1,358 tests (4 ignored); `cargo test --locked -p chimera_traffic` passed 16 tests (1 ignored); `cargo check --locked -p chimera_server_lib --no-default-features --features api` passed with existing unused/dead-code warnings. The ignored Hysteria2 Xray test passed with Xray 26.9.9 Custom (`go1.27rc2 linux/amd64`) from the repository's existing client binary and local reference `ref/xray-core` commit `701af60772cda123492f86e383e1fdba066614a9`; it exercised configured TCP and UDP paths, including a 4 KiB UDP payload.
+
+The release online-statistics probe used baseline `c7739f9e1cedd5f965cd3e1f7d404823b8e3b748` and the candidate revision on Linux 6.18.35 x86_64, AMD Ryzen 7 5800 8-Core Processor (16 logical CPUs). The exact command, run in each checkout, was `cargo test --locked --release -p chimera_server_lib --lib --no-default-features --features api,traffic grpc::stats::tests::online_stats_query_scaling_probe -- --ignored --exact --nocapture`. It used 20,000 synthetic connections, selected 10%, warmed up for 10 iterations, then measured five samples of 100 queries in one CPU-bound local process. The baseline's repeated large-query samples had medians of 160.65–162.31 ms per 100 queries and the candidate's 15.67–15.74 ms, about a 10.3x improvement for that query. The probe also measured the full snapshot after each query series; those samples differed substantially between worktrees because the prior query warms different fields, so they are not used to claim a snapshot-path performance change. This synthetic result does not establish service-wide throughput or latency.

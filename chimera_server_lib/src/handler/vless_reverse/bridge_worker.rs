@@ -426,6 +426,7 @@ async fn handle_new_tcp(
         .await?;
 
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_FRAME_CAPACITY);
+    let route = inbound_tx.downgrade();
     sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned")
@@ -436,6 +437,7 @@ async fn handle_new_tcp(
         stream,
         frame.payload,
         inbound_rx,
+        route,
         outbound,
         sessions,
         cancellation,
@@ -780,6 +782,7 @@ async fn run_tcp_session(
     stream: Box<dyn AsyncStream>,
     initial_payload: Bytes,
     mut inbound: mpsc::Receiver<InboundEvent>,
+    route: mpsc::WeakSender<InboundEvent>,
     outbound: mpsc::Sender<Bytes>,
     sessions: SessionRoutes,
     cancellation: CancellationToken,
@@ -787,93 +790,105 @@ async fn run_tcp_session(
 ) {
     let initial_payload_bytes = initial_payload.len();
     let (mut remote_read, mut remote_write) = split(stream);
-    if !initial_payload.is_empty()
-        && remote_write.write_all(&initial_payload).await.is_err()
-    {
-        let _ = send_end_frame(session_id, false, &outbound).await;
-        sessions
-            .lock()
-            .expect("Reverse Bridge routes lock poisoned")
-            .remove(&session_id);
-        return;
-    }
-
     debug!(
         session_id,
         initial_payload_bytes, "started VLESS Reverse TCP relay"
     );
 
-    let mut buffer = vec![0u8; STREAM_CHUNK_SIZE];
-    let mut inbound_open = true;
-    let mut remote_read_open = true;
-    let mut first_keep_logged = false;
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            event = inbound.recv(), if inbound_open => {
-                match event {
-                    Some(InboundEvent::Data { payload, .. }) => {
-                        if !first_keep_logged {
-                            debug!(
-                                session_id,
-                                payload_bytes = payload.len(),
-                                "received first VLESS Reverse TCP data frame"
-                            );
-                            first_keep_logged = true;
-                        }
-                        if remote_write.write_all(&payload).await.is_err() {
-                            break;
-                        }
+    // As in Xray's Freedom request/response copies, a blocked target write
+    // must not stop reads. This includes the initial NEW frame. Keep both
+    // directions in the session task so cancellation also covers blocked I/O.
+    let to_target = async move {
+        remote_write.write_all(&initial_payload).await?;
+        let mut first_keep_logged = false;
+        loop {
+            match inbound.recv().await {
+                Some(InboundEvent::Data { payload, .. }) => {
+                    if !first_keep_logged {
+                        debug!(
+                            session_id,
+                            payload_bytes = payload.len(),
+                            "received first VLESS Reverse TCP data frame"
+                        );
+                        first_keep_logged = true;
                     }
-                    Some(InboundEvent::HalfClose) => {
-                        let _ = remote_write.shutdown().await;
-                        inbound_open = false;
-                        if !remote_read_open {
-                            break;
-                        }
-                    }
-                    Some(InboundEvent::End) | None => {
-                        let _ = remote_write.shutdown().await;
-                        break;
-                    }
+                    remote_write.write_all(&payload).await?;
+                }
+                Some(InboundEvent::HalfClose) => {
+                    remote_write.shutdown().await?;
+                    return Ok::<_, std::io::Error>(Some(inbound));
+                }
+                Some(InboundEvent::End) | None => {
+                    let _ = remote_write.shutdown().await;
+                    return Ok(None);
                 }
             }
-            read = remote_read.read(&mut buffer), if remote_read_open => {
-                match read {
-                    Ok(0) => {
-                        if send_half_close_frame(session_id, &outbound).await.is_err() {
-                            break;
+        }
+    };
+    let from_target = async {
+        let mut buffer = vec![0u8; STREAM_CHUNK_SIZE];
+        loop {
+            let size = remote_read.read(&mut buffer).await?;
+            if size == 0 {
+                return send_half_close_frame(session_id, &outbound).await;
+            }
+            send_keep_frame(
+                session_id,
+                Bytes::copy_from_slice(&buffer[..size]),
+                &outbound,
+            )
+            .await?;
+        }
+    };
+
+    let relay = async {
+        tokio::pin!(to_target, from_target);
+        tokio::select! {
+            result = &mut from_target => {
+                result?;
+                to_target.await.map(drop)
+            }
+            result = &mut to_target => {
+                let Some(mut remaining) = result? else { return Ok(()) };
+                // A later full END still cancels the outstanding response.
+                // Duplicate FINs must not close the other direction.
+                loop {
+                    tokio::select! {
+                        result = &mut from_target => return result,
+                        event = remaining.recv() => match event {
+                            Some(InboundEvent::HalfClose) => continue,
+                            Some(InboundEvent::End) | None => return Ok(()),
+                            Some(InboundEvent::Data { .. }) => return Err(
+                                std::io::ErrorKind::InvalidData.into()
+                            ),
                         }
-                        remote_read_open = false;
-                        if !inbound_open {
-                            break;
-                        }
-                    }
-                    Ok(size) => {
-                        if send_keep_frame(
-                            session_id,
-                            Bytes::copy_from_slice(&buffer[..size]),
-                            &outbound,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = send_end_frame(session_id, true, &outbound).await;
-                        break;
                     }
                 }
             }
         }
+    };
+    let finish = async {
+        if let Err(error) = relay.await {
+            debug!(session_id, kind = ?error.kind(), "VLESS Reverse TCP relay failed");
+            let _ = send_end_frame(session_id, true, &outbound).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => {}
+        _ = finish => {}
     }
-    sessions
+    // END removes the old route immediately. The peer can already have
+    // reused the same logical ID while this task was finishing.
+    let mut routes = sessions
         .lock()
-        .expect("Reverse Bridge routes lock poisoned")
-        .remove(&session_id);
+        .expect("Reverse Bridge routes lock poisoned");
+    if routes
+        .get(&session_id)
+        .is_some_and(|tx| route.upgrade().is_some_and(|old| old.same_channel(tx)))
+    {
+        routes.remove(&session_id);
+    }
 }
 
 fn destination_socket_addr(destination: &Destination) -> Option<SocketAddr> {

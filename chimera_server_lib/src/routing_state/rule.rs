@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc};
+#[cfg(feature = "monitoring")]
+use crate::routing_webhook::RoutingWebhook;
+use std::collections::HashMap;
+#[cfg(feature = "monitoring")]
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -7,7 +11,6 @@ use crate::{
     routing_matcher::{
         DomainMatcher, IpMatcher, matches_domains, parse_domain_matcher,
     },
-    routing_webhook::RoutingWebhook,
 };
 
 use super::RoutingInput;
@@ -36,6 +39,7 @@ pub(super) struct CompiledRule {
     target_ports: Vec<PortRangeConfig>,
     users: UserMatcher,
     vless_routes: Vec<PortRangeConfig>,
+    #[cfg(feature = "monitoring")]
     pub(super) webhook: Option<Arc<RoutingWebhook>>,
 }
 
@@ -230,6 +234,12 @@ impl TryFrom<RuleConfig> for CompiledRule {
     type Error = String;
 
     fn try_from(rule: RuleConfig) -> Result<Self, Self::Error> {
+        #[cfg(not(feature = "monitoring"))]
+        if rule.webhook.is_some() {
+            return Err(
+                "routing rule webhook requires the \"monitoring\" feature".into()
+            );
+        }
         if !rule_has_effective_fields(&rule) {
             return Err("routing rule has no effective fields".into());
         }
@@ -273,6 +283,7 @@ impl TryFrom<RuleConfig> for CompiledRule {
             target_ports: rule.port.0,
             users: UserMatcher::from_xray_values(rule.user),
             vless_routes: rule.vless_route.0,
+            #[cfg(feature = "monitoring")]
             webhook: rule
                 .webhook
                 .map(RoutingWebhook::from_config)

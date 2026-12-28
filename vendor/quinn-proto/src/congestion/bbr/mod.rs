@@ -13,6 +13,7 @@ use crate::{Duration, Instant};
 use super::{Controller, ControllerFactory, BASE_DATAGRAM_SIZE};
 
 mod bw_estimation;
+mod delivery;
 mod min_max;
 
 /// Experimental! Use at your own risk.
@@ -44,7 +45,7 @@ pub struct Bbr {
     min_cwnd: u64,
     prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
+    min_rtt_timestamp: Option<Instant>,
     min_rtt: Duration,
     exiting_quiescence: bool,
     pacing_rate: u64,
@@ -86,7 +87,7 @@ impl Bbr {
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
+            min_rtt_timestamp: None,
             min_rtt: Default::default(),
             exiting_quiescence: false,
             pacing_rate: 0,
@@ -221,12 +222,9 @@ impl Bbr {
 
     fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
         !app_limited
-            && self
-                .probe_rtt_last_started_at
-                .map(|last| {
-                    now.saturating_duration_since(last) > Duration::from_secs(10)
-                })
-                .unwrap_or(true)
+            && self.min_rtt_timestamp.is_some_and(|last| {
+                now.saturating_duration_since(last) > Duration::from_secs(10)
+            })
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -244,7 +242,6 @@ impl Bbr {
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
         }
 
         if self.mode == Mode::ProbeRtt {
@@ -262,6 +259,7 @@ impl Bbr {
                     }
                 }
                 Some(exit_time) if is_round_start && now >= exit_time => {
+                    self.min_rtt_timestamp = Some(now);
                     if !self.is_at_full_bandwidth {
                         self.enter_startup_mode();
                     } else {
@@ -277,7 +275,7 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let bdp = self.min_rtt.as_micros().saturating_mul(u128::from(bw));
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -328,11 +326,12 @@ impl Bbr {
         let mut target_window = self.get_target_cwnd(self.cwnd_gain);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
-            target_window += self.ack_aggregation.max_ack_height.get();
+            target_window = target_window
+                .saturating_add(self.ack_aggregation.max_ack_height.get());
         } else {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
-            target_window += excess_acked;
+            target_window = target_window.saturating_add(excess_acked);
         }
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
@@ -411,6 +410,30 @@ impl Bbr {
             self.is_at_full_bandwidth = true;
         }
     }
+
+    fn record_ack(
+        &mut self,
+        now: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.last_app_limited_ack = Some(app_limited);
+        self.acked_bytes += bytes;
+        // Like Xray's maybeUpdateMinRtt, age the first measured minimum, not
+        // the initial RTT estimate. An improved minimum restarts the interval.
+        let Some(sample) = rtt.min_rtt_sample() else {
+            return;
+        };
+        let expired = self.is_min_rtt_expired(now, app_limited);
+        if expired || self.min_rtt_timestamp.is_none() || sample < self.min_rtt {
+            self.min_rtt = sample;
+            // Keep expiry visible to on_end_acks until ProbeRTT completes.
+            if !expired {
+                self.min_rtt_timestamp = Some(now);
+            }
+        }
+    }
 }
 
 impl Controller for Bbr {
@@ -435,13 +458,54 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.last_app_limited_ack = Some(app_limited);
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
-        self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+        self.record_ack(now, bytes, app_limited, rtt);
+    }
+
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        space: crate::SpaceId,
+        packet_number: u64,
+        bytes: u64,
+        bytes_in_flight: u64,
+        app_limited: bool,
+        ack_eliciting: bool,
+    ) {
+        if ack_eliciting {
+            self.max_bandwidth.delivery.sent(
+                now,
+                space,
+                packet_number,
+                bytes,
+                bytes_in_flight,
+                app_limited,
+            );
         }
+    }
+
+    fn on_ack_with_packet_state(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        space: crate::SpaceId,
+        packet_number: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.max_bandwidth
+            .on_packet_ack(now, sent, space, packet_number, bytes);
+        self.record_ack(now, bytes, app_limited, rtt);
+    }
+
+    fn on_packet_discarded(&mut self, space: crate::SpaceId, packet_number: u64) {
+        self.max_bandwidth.delivery.discard(space, packet_number);
+    }
+
+    fn on_space_discarded(&mut self, space: crate::SpaceId) {
+        self.max_bandwidth.delivery.discard_space(space);
     }
 
     fn on_end_acks(
@@ -451,6 +515,7 @@ impl Controller for Bbr {
         app_limited: bool,
         largest_packet_num_acked: Option<u64>,
     ) {
+        self.max_bandwidth.finish_batch(self.round_count);
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -532,11 +597,45 @@ impl Controller for Bbr {
         self.cwnd
     }
 
+    fn pace_from_last_send(&self) -> bool {
+        true
+    }
+
+    fn pacing_rate_override(&self) -> Option<u64> {
+        // Keep Quinn's window-based ramp until BBR detects full bandwidth.
+        // Pacing from early samples slowed short transfers. The switch is
+        // one-way for this controller and includes the drain phase.
+        if !self.is_at_full_bandwidth {
+            return None;
+        }
+
+        // Xray v26.12.22 bbrSender.PacingRate and bandwidthForPacer.
+        // Quinn tracks bytes/s internally. Only the metrics API uses bits/s.
+        let rate = if self.pacing_rate == 0 {
+            let rtt = if self.min_rtt.is_zero() {
+                Duration::from_millis(100)
+            } else {
+                self.min_rtt
+            };
+            (self.init_cwnd as f64 * f64::from(self.high_gain) / rtt.as_secs_f64())
+                as u64
+        } else {
+            self.pacing_rate
+        };
+        Some(rate.max(64 * 1024))
+    }
+
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            // During the window-based ramp qlog retains the BBR model
+            // rate (possibly zero). It is not an enforced pacing limit yet.
+            pacing_rate: Some(
+                self.pacing_rate_override()
+                    .unwrap_or(self.pacing_rate)
+                    .saturating_mul(8),
+            ),
             bbr_bandwidth_bytes_per_second: Some(self.max_bandwidth.get_estimate()),
             bbr_mode: Some(match self.mode {
                 Mode::Startup => "startup",
@@ -613,13 +712,16 @@ impl AckAggregationState {
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
         // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
-            * now
-                .saturating_duration_since(
-                    self.aggregation_epoch_start_time.unwrap_or(now),
-                )
-                .as_micros() as u64
+        let elapsed = now.saturating_duration_since(
+            self.aggregation_epoch_start_time.unwrap_or(now),
+        );
+        // A high delivery rate multiplied by even a short idle interval
+        // in microseconds can overflow before converting to bytes.
+        let expected_bytes_acked = u128::from(max_bandwidth)
+            .saturating_mul(elapsed.as_micros())
             / 1_000_000;
+        let expected_bytes_acked =
+            expected_bytes_acked.min(u128::from(u64::MAX)) as u64;
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.

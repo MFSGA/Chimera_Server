@@ -928,9 +928,11 @@ async fn tls_xhttp_honors_xray_tls_version_settings() {
             generated.cert.der().to_vec(),
         ))
         .expect("trust test certificate");
-    let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS12,
-    ])
+    let client_config = rustls::ClientConfig::builder_with_provider(
+        std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .expect("test TLS versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
@@ -1830,4 +1832,26 @@ async fn stream_down_cleanup_guard_removes_connected_session() {
     assert!(!store.inner.read().unwrap().contains_key("session"));
     assert!(session.closed.is_cancelled());
     assert!(session.upload_queue.closed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn closed_xhttp_session_releases_ttl_cleanup_task_immediately() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let store = SessionStore::new(
+        Duration::from_secs(30),
+        30,
+        CancellationToken::new(),
+        runtime.data_plane(),
+    );
+    let session = store.get_or_create("session");
+    session.fully_connected.store(true, Ordering::Release);
+    wait_for_tracked_xhttp_tasks(&runtime, 1).await;
+
+    drop(SessionCleanupGuard {
+        sessions: store.clone(),
+        session_id: "session".to_string(),
+        session,
+    });
+
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
 }
