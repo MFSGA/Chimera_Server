@@ -21,7 +21,7 @@ use crate::handler::vless_handler::CompiledVlessUsers;
 use crate::wireguard::WireGuardPeerStore;
 use crate::{
     beginning::start_bound_servers, config::server_config::ServerConfig,
-    runtime::RuntimeState,
+    runtime::DataPlaneRuntime,
 };
 #[cfg(feature = "vmess")]
 use crate::{
@@ -308,7 +308,7 @@ impl InboundManager {
 
     pub(crate) async fn add_started(
         self: &Arc<Self>,
-        runtime: RuntimeState,
+        runtime: DataPlaneRuntime,
         config: ServerConfig,
     ) -> Result<(), AddInboundError> {
         let tag = config.tag.clone();
@@ -372,11 +372,11 @@ impl InboundManager {
     }
 
     pub(crate) async fn start_configured_inbounds(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         skip_tag: Option<&str>,
     ) -> io::Result<usize> {
-        let manager = runtime.inbound_manager();
+        let manager = Arc::clone(self);
         let identities = {
             let state = self.state.read().expect("inbound manager lock poisoned");
             let mut tagged = HashSet::new();
@@ -522,8 +522,8 @@ impl InboundManager {
 
     #[cfg(not(feature = "vless"))]
     pub(crate) async fn alter_started<E, F>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update: F,
     ) -> Result<(), AlterInboundError<E>>
@@ -537,8 +537,8 @@ impl InboundManager {
 
     #[cfg(feature = "vless")]
     pub(crate) async fn alter_users<E, F, U>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update_config: F,
         update_vless_users: U,
@@ -546,22 +546,29 @@ impl InboundManager {
     where
         E: Send,
         F: FnOnce(&ServerConfig) -> Result<ServerConfig, E> + Send,
-        U: FnOnce(&mut Vec<VlessUser>) -> Result<bool, E> + Send,
+        U: FnOnce(&mut Vec<VlessUser>, bool) -> Result<bool, E> + Send,
     {
         let _operation_guard = self.operation_lock(tag).lock().await;
-        let vless_store = {
+        let (vless_store, supports_vision) = {
             let state = self.state.read().expect("inbound manager lock poisoned");
             let Some(entry) =
                 state.configs.iter().find(|entry| entry.config.tag == tag)
             else {
                 return Err(AlterInboundError::NotFound);
             };
-            entry.vless_users.clone()
+            // Take the capability and store from the same generation under the
+            // operation guard. A separate lookup can race with replacement.
+            (
+                entry.vless_users.clone(),
+                crate::config::server_config::vless_inbound::supports_vision(
+                    &entry.config,
+                ),
+            )
         };
 
         if let Some(store) = vless_store {
             let update_in_place = store
-                .update(update_vless_users)
+                .update(|users| update_vless_users(users, supports_vision))
                 .map_err(AlterInboundError::Update)?;
             if update_in_place {
                 return Ok(());
@@ -573,8 +580,8 @@ impl InboundManager {
 
     #[cfg(feature = "vmess")]
     pub(crate) async fn alter_vmess_users<E, F, U>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update_config: F,
         update_vmess_users: U,
@@ -607,8 +614,8 @@ impl InboundManager {
 
     #[cfg(feature = "trojan")]
     pub(crate) async fn alter_trojan_users<E, F, U>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update_config: F,
         update_trojan_users: U,
@@ -640,8 +647,8 @@ impl InboundManager {
 
     #[cfg(feature = "hysteria")]
     pub(crate) async fn alter_hysteria_users<E, F, U>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update_config: F,
         update_hysteria_users: U,
@@ -673,8 +680,8 @@ impl InboundManager {
 
     #[cfg(feature = "shadowsocks")]
     pub(crate) async fn alter_shadowsocks_users<E, F, U>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update_config: F,
         update_shadowsocks_users: U,
@@ -738,8 +745,8 @@ impl InboundManager {
     }
 
     async fn alter_started_locked<E, F>(
-        &self,
-        runtime: RuntimeState,
+        self: &Arc<Self>,
+        runtime: DataPlaneRuntime,
         tag: &str,
         update: F,
     ) -> Result<(), AlterInboundError<E>>
@@ -787,7 +794,7 @@ impl InboundManager {
         };
 
         let mut recovery = AlterRecoveryGuard::new(
-            runtime.inbound_manager(),
+            Arc::clone(self),
             runtime.clone(),
             tag.to_string(),
             generation,

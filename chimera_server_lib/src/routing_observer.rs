@@ -389,7 +389,7 @@ async fn probe_tagged_http(
                     "no native CA certificates were available for observatory TLS",
                 ));
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let mut client_config =
                 rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()

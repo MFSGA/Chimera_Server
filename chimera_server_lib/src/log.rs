@@ -1,9 +1,8 @@
-use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tracing_subscriber::{
     EnvFilter, Registry,
@@ -20,6 +19,10 @@ use tracing_subscriber::{
 
 use crate::Error;
 
+pub use crate::config::LogConfig;
+#[allow(unused_imports)]
+pub use crate::config::LogLevel;
+
 type FormatLayer = fmt::Layer<Registry, DefaultFields, Format, BoxMakeWriter>;
 type FormatReloadLayer = reload::Layer<FormatLayer, Registry>;
 type FormatSubscriber = Layered<FormatReloadLayer, Registry>;
@@ -28,51 +31,16 @@ type FilterReloadHandle = reload::Handle<EnvFilter, FormatSubscriber>;
 static LOG_FORMAT_RELOAD: OnceLock<reload::Handle<FormatLayer, Registry>> =
     OnceLock::new();
 static LOG_FILTER_RELOAD: OnceLock<FilterReloadHandle> = OnceLock::new();
-static LOG_STATE: OnceLock<RwLock<LogState>> = OnceLock::new();
+// Startup and management reloads share one process-wide subscriber. Serialize
+// the initial try_init with publication of both reload handles and its config.
+// Writing a log event never takes this lock.
+static LOG_STATE: Mutex<Option<LogState>> = Mutex::new(None);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct LogConfig {
-    pub access: Option<String>,
-    pub dns_log: bool,
-    pub error: Option<String>,
-    // default value is Debug
-    pub loglevel: LogLevel,
-}
-
-impl Default for LogConfig {
-    fn default() -> Self {
-        Self {
-            access: Some("none".to_string()),
-            dns_log: false,
-            error: None,
-            loglevel: Default::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[derive(Default)]
-pub enum LogLevel {
-    #[default]
-    Debug,
-    Info,
-    Warning,
-    Error,
-    None,
-}
-
-impl LogLevel {
-    fn as_directive(self) -> &'static str {
-        match self {
-            LogLevel::Debug => "debug",
-            LogLevel::Info => "info",
-            LogLevel::Warning => "warn",
-            LogLevel::Error => "error",
-            LogLevel::None => "off",
-        }
-    }
+fn logger_state() -> Result<std::sync::MutexGuard<'static, Option<LogState>>, Error>
+{
+    LOG_STATE
+        .lock()
+        .map_err(|_| Error::InvalidConfig("logger state lock poisoned".into()))
 }
 
 pub fn init(
@@ -81,11 +49,25 @@ pub fn init(
     override_error_target: Option<&str>,
 ) -> Result<(), Error> {
     let log_cfg = cfg.cloned().unwrap_or_default();
-    LogState::store(log_cfg.clone(), cwd, override_error_target);
-    log_cfg.install(cwd, override_error_target)
+    let mut state = logger_state()?;
+    log_cfg.install(cwd, override_error_target)?;
+    *state = Some(LogState {
+        cfg: log_cfg,
+        cwd: cwd.map(str::to_owned),
+        override_error_target: override_error_target.map(str::to_owned),
+    });
+    Ok(())
 }
 
-impl LogConfig {
+trait LogConfigInstall {
+    fn install(
+        &self,
+        cwd: Option<&str>,
+        override_error_target: Option<&str>,
+    ) -> Result<(), Error>;
+}
+
+impl LogConfigInstall for LogConfig {
     fn install(
         &self,
         cwd: Option<&str>,
@@ -149,7 +131,6 @@ impl LogConfig {
     }
 }
 
-#[derive(Clone, Debug)]
 #[allow(dead_code)] // Restart state is an optional management-plane capability.
 struct LogState {
     cfg: LogConfig,
@@ -157,32 +138,15 @@ struct LogState {
     override_error_target: Option<String>,
 }
 
-impl LogState {
-    fn store(
-        cfg: LogConfig,
-        cwd: Option<&str>,
-        override_error_target: Option<&str>,
-    ) {
-        let state = LogState {
-            cfg,
-            cwd: cwd.map(|value| value.to_string()),
-            override_error_target: override_error_target
-                .map(|value| value.to_string()),
-        };
-        let lock = LOG_STATE.get_or_init(|| RwLock::new(state.clone()));
-        *lock.write().expect("log state poisoned") = state;
-    }
-}
-
 #[allow(dead_code)] // Called by the optional logger management service.
 pub fn restart() -> Result<(), Error> {
-    let state = LOG_STATE
-        .get()
+    let guard = logger_state()?;
+    let state = guard
+        .as_ref()
         .ok_or_else(|| Error::InvalidConfig("logger not initialized".into()))?;
-    let guard = state.read().expect("log state poisoned");
-    guard
+    state
         .cfg
-        .install(guard.cwd.as_deref(), guard.override_error_target.as_deref())
+        .install(state.cwd.as_deref(), state.override_error_target.as_deref())
 }
 
 fn parse_destination(
@@ -269,5 +233,25 @@ impl Write for SharedFileWriter {
     fn flush(&mut self) -> io::Result<()> {
         let mut guard = self.inner.lock().unwrap();
         guard.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Run this test alone to exercise simultaneous first-time installation.
+    #[test]
+    fn concurrent_logger_installation_and_restart() {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    init(None, None, None).expect("initialize shared logger");
+                    restart().expect("reload installed logger");
+                });
+            }
+        });
     }
 }

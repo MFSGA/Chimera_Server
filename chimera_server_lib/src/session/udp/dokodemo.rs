@@ -28,9 +28,10 @@ use crate::{
     address::{Address, NetLocation},
     config::server_config::DokodemoDoorConfig,
     outbound::USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
+    resolver::Resolver,
     routing_process::enrich_routing_input,
     routing_state::RoutingInput,
-    runtime::{DataPlaneRuntime, OutboundSummary},
+    runtime::{DataPlaneRuntime, OutboundRoutingRuntime, OutboundSummary},
     traffic::{TrafficContext, record_transfer, record_transfer_ref},
     user_domain::UserDomainAccessAuditContext,
 };
@@ -809,8 +810,11 @@ async fn relay_dokodemo_udp_datagram(
     let outbound_action = match relay_state.active_route(&flow_key).await {
         Some(action) => action,
         None => {
+            let outbound_routing = runtime.outbound_routing();
+            let resolver = runtime.resolver();
             select_udp_outbound(
-                &runtime,
+                &outbound_routing,
+                &resolver,
                 &inbound_tag,
                 client_addr,
                 relay_state.reply_sink.local_addr_for(client_addr),
@@ -825,7 +829,9 @@ async fn relay_dokodemo_udp_datagram(
         .with_inbound_tag(inbound_tag)
         .with_client_ip(client_addr.ip())
         .with_user_level(user_level);
-    runtime.apply_traffic_stats_policy(&mut traffic_context);
+    runtime
+        .traffic_policy()
+        .apply_traffic_stats_policy(&mut traffic_context);
 
     match outbound_action {
         UdpOutboundAction::Blackhole { tag } => {
@@ -1098,7 +1104,7 @@ async fn run_vless_udp_session(
     };
     let mut response = vec![0u8; UDP_BUFFER_SIZE];
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         tokio::select! {
@@ -1269,7 +1275,7 @@ async fn run_reverse_udp_session(
         target_location: target.clone(),
     };
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
     let send_failure = loop {
         tokio::select! {
             _ = idle.as_mut() => break None,
@@ -1459,7 +1465,7 @@ async fn run_trojan_dokodemo_udp_session(
     let outbound_tag = key.outbound_tag.clone();
     let mut response_buf = vec![0u8; UDP_BUFFER_SIZE];
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         tokio::select! {
@@ -1637,7 +1643,7 @@ async fn run_freedom_udp_session(
     let route_identity = UdpOutboundIdentity::Freedom(outbound_tag.clone());
     let outbound_label = outbound_tag.as_deref().unwrap_or("implicit-freedom");
     let session_idle_timeout = relay_state.session_idle_timeout;
-    let mut idle = Box::pin(sleep(session_idle_timeout));
+    let mut idle = std::pin::pin!(sleep(session_idle_timeout));
 
     loop {
         let mut response_buf = vec![0u8; UDP_BUFFER_SIZE];
@@ -1744,7 +1750,8 @@ async fn run_freedom_udp_session(
 }
 
 pub(crate) async fn select_udp_outbound(
-    runtime: &DataPlaneRuntime,
+    outbound_routing: &OutboundRoutingRuntime,
+    resolver: &Arc<dyn Resolver>,
     inbound_tag: &str,
     client_addr: SocketAddr,
     local_addr: Option<SocketAddr>,
@@ -1773,7 +1780,7 @@ pub(crate) async fn select_udp_outbound(
         target: &target_summary,
         routing_user: &route_input.user,
     };
-    if !runtime.allows_user_domain_access_with_context(
+    if !outbound_routing.allows_user_domain_access_with_context(
         &route_input.user,
         &route_input.target_domain,
         audit_context,
@@ -1782,16 +1789,15 @@ pub(crate) async fn select_udp_outbound(
             tag: USER_DOMAIN_ACCESS_BLACKHOLE_TAG.to_string(),
         });
     }
-    if runtime.routing_needs_process_lookup(&route_input) {
+    if outbound_routing.routing_needs_process_lookup(&route_input) {
         enrich_routing_input(&mut route_input).await;
     }
 
-    let selected =
-        runtime
-            .select_outbound_checked(&route_input)
-            .map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
-            })?;
+    let selected = outbound_routing
+        .select_outbound_checked(&route_input)
+        .map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+        })?;
 
     let Some(outbound) = selected else {
         return Ok(UdpOutboundAction::Freedom { tag: None });
@@ -1800,18 +1806,20 @@ pub(crate) async fn select_udp_outbound(
     match outbound.protocol.trim().to_ascii_lowercase().as_str() {
         "freedom" => {
             let needs_ip_check = crate::outbound::freedom_requires_target_ip_check(
+                outbound_routing,
                 Some(&outbound),
                 Some("dokodemo-door"),
             )?;
             let mut candidates = vec![target_addr];
             if needs_ip_check && target_location.address().hostname().is_some() {
-                let resolved = runtime
-                    .resolver()
+                let resolved = resolver
                     .resolve_location(target_location)
                     .await
-                    .inspect_err(|_| runtime.record_user_domain_dns_failure())?;
+                    .inspect_err(|_| {
+                        outbound_routing.record_user_domain_dns_failure()
+                    })?;
                 if resolved.is_empty() {
-                    runtime.record_user_domain_dns_failure();
+                    outbound_routing.record_user_domain_dns_failure();
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "DNS lookup returned no addresses for Freedom finalRules",
@@ -1820,6 +1828,7 @@ pub(crate) async fn select_udp_outbound(
                 candidates.extend(resolved);
             }
             if !crate::outbound::freedom_allows_targets(
+                outbound_routing,
                 Some(&outbound),
                 Some("dokodemo-door"),
                 3,
@@ -1946,7 +1955,8 @@ mod tests {
             outbound_tag: Some("vless-out".into()),
         };
         let (sender, receiver) = mpsc::channel(2);
-        let (proxy_stream, mut peer_stream) = tokio::io::duplex(16 * 1024);
+        let (proxy_stream, mut peer_stream) =
+            crate::async_stream::test_support::duplex(16 * 1024);
         let proxy = crate::outbound::VlessUdpOutboundStream::new(
             Box::new(proxy_stream),
             target.clone(),

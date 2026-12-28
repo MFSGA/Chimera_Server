@@ -257,9 +257,13 @@ fn tls_client_config(cert_path: &Path) -> ClientConfig {
             .add(certificate.expect("parse raw XHTTP/2 certificate"))
             .expect("add raw XHTTP/2 certificate root");
     }
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("default TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     config
 }
@@ -267,7 +271,7 @@ fn tls_client_config(cert_path: &Path) -> ClientConfig {
 fn install_rustls_provider() {
     RUSTLS_PROVIDER.call_once(|| {
         let _ = CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         );
     });
 }

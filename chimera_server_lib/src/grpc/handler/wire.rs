@@ -1,6 +1,4 @@
 use prost::Message;
-#[cfg(feature = "vless")]
-use tonic::Status;
 
 use super::super::proto;
 
@@ -419,6 +417,20 @@ pub(super) struct XhttpConfigPayload {
 pub(super) struct VlessInboundConfigPayload {
     #[prost(message, repeated, tag = "1")]
     pub(super) clients: Vec<proto::xray::common::protocol::User>,
+    // Xray proxy/vless/inbound/config.proto. Keep opaque fallback bytes only
+    // to reject unsupported rules instead of silently discarding them.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub(super) fallbacks: Vec<Vec<u8>>,
+    #[prost(string, tag = "3")]
+    pub(super) decryption: String,
+    #[prost(uint32, tag = "4")]
+    pub(super) xor_mode: u32,
+    #[prost(int64, tag = "5")]
+    pub(super) seconds_from: i64,
+    #[prost(int64, tag = "6")]
+    pub(super) seconds_to: i64,
+    #[prost(string, tag = "7")]
+    pub(super) padding: String,
 }
 
 #[cfg(feature = "vless")]
@@ -450,8 +462,18 @@ pub(super) struct VlessAccountWirePayload {
     pub(super) id: String,
     #[prost(string, tag = "2")]
     pub(super) flow: String,
+    #[prost(string, tag = "3")]
+    pub(super) encryption: String,
+    #[prost(uint32, tag = "4")]
+    pub(super) xor_mode: u32,
+    #[prost(uint32, tag = "5")]
+    pub(super) seconds: u32,
+    #[prost(string, tag = "6")]
+    pub(super) padding: String,
     #[prost(message, optional, tag = "7")]
     pub(super) reverse: Option<VlessReversePayload>,
+    #[prost(uint32, repeated, tag = "9")]
+    pub(super) testseed: Vec<u32>,
 }
 
 #[cfg(feature = "vmess")]
@@ -495,16 +517,6 @@ pub(super) struct ShadowsocksAccountPayload {
 pub(super) struct Shadowsocks2022AccountPayload {
     #[prost(string, tag = "1")]
     pub(super) key: String,
-}
-
-#[cfg(feature = "vless")]
-pub(super) fn validate_vless_flow(flow: &str) -> Result<(), Status> {
-    match flow {
-        "" | "xtls-rprx-vision" => Ok(()),
-        unsupported => Err(Status::invalid_argument(format!(
-            "vless clients.flow doesn't support {unsupported}"
-        ))),
-    }
 }
 
 #[cfg(feature = "trojan")]

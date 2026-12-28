@@ -12,10 +12,8 @@ use tracing::{debug, error};
 
 use crate::{
     address::NetLocation,
-    outbound::{
-        DirectOutboundAction, connection_routing_input, select_direct_outbound,
-    },
-    resolver::{Resolver, resolve_single_address},
+    outbound::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext},
+    resolver::Resolver,
     traffic::{
         ConnectionGuard, TrafficContext, record_transfer, register_connection,
     },
@@ -31,9 +29,7 @@ use super::{
 mod codec;
 
 pub(super) use codec::serialize_socket_addr;
-use codec::{
-    FragmentAssembler, ParsedDatagram, parse_datagram, validate_fragment_header,
-};
+use codec::{FragmentAssembler, ParsedDatagram, parse_datagram};
 
 pub(super) type UdpSessionMap = Arc<DashMap<u16, UdpSession>>;
 
@@ -44,8 +40,7 @@ struct TuicUdpTaskScope<'a> {
 
 pub(super) struct UdpSession {
     pub(super) send_socket: Arc<UdpSocket>,
-    pub(super) last_location: NetLocation,
-    pub(super) last_socket_addr: SocketAddr,
+    target: Arc<ResolvedUdpTarget>,
     pub(super) last_activity: Instant,
     pub(super) cancel_token: CancellationToken,
     pub(super) base_context: TrafficContext,
@@ -58,8 +53,7 @@ impl UdpSession {
         assoc_id: u16,
         send_stream: quinn::SendStream,
         client_socket: Arc<UdpSocket>,
-        initial_location: NetLocation,
-        initial_socket_addr: SocketAddr,
+        target: Arc<ResolvedUdpTarget>,
         base_context: TrafficContext,
         task_scope: TuicUdpTaskScope<'_>,
     ) -> std::io::Result<Self> {
@@ -69,8 +63,7 @@ impl UdpSession {
 
         let session = UdpSession {
             send_socket: client_socket.clone(),
-            last_location: initial_location,
-            last_socket_addr: initial_socket_addr,
+            target,
             last_activity: Instant::now(),
             cancel_token: session_cancel_token.clone(),
             base_context: base_context.clone(),
@@ -105,8 +98,7 @@ impl UdpSession {
         assoc_id: u16,
         connection: quinn::Connection,
         client_socket: Arc<UdpSocket>,
-        initial_location: NetLocation,
-        initial_socket_addr: SocketAddr,
+        target: Arc<ResolvedUdpTarget>,
         base_context: TrafficContext,
         task_scope: TuicUdpTaskScope<'_>,
     ) -> std::io::Result<Self> {
@@ -116,8 +108,7 @@ impl UdpSession {
 
         let session = UdpSession {
             send_socket: client_socket.clone(),
-            last_location: initial_location,
-            last_socket_addr: initial_socket_addr,
+            target,
             last_activity: Instant::now(),
             cancel_token: session_cancel_token.clone(),
             base_context: base_context.clone(),
@@ -146,28 +137,6 @@ impl UdpSession {
         }
 
         Ok(session)
-    }
-
-    async fn resolve_address(
-        &self,
-        location: &NetLocation,
-        resolver: &Arc<dyn Resolver>,
-    ) -> std::io::Result<(SocketAddr, bool)> {
-        if location == &self.last_location {
-            Ok((self.last_socket_addr, false))
-        } else {
-            let updated_address = resolve_single_address(resolver, location).await?;
-            Ok((updated_address, true))
-        }
-    }
-
-    fn update_last_location(
-        &mut self,
-        location: NetLocation,
-        socket_addr: SocketAddr,
-    ) {
-        self.last_location = location;
-        self.last_socket_addr = socket_addr;
     }
 }
 
@@ -533,68 +502,8 @@ async fn process_udp_packet(
     context: &TuicFlowContext,
     child_tasks: &TuicConnectionTaskOwner,
 ) -> std::io::Result<()> {
-    validate_fragment_header(frag_total, frag_id)?;
-
-    let session = match udp_session_map.get(&assoc_id) {
-        Some(s) => s,
-        None => {
-            if remote_location.is_none() {
-                return Err(std::io::Error::other(
-                    "ignoring packet with unknown session and empty address",
-                ));
-            }
-
-            let remote_location = remote_location
-                .clone()
-                .ok_or_else(|| std::io::Error::other("missing initial address"))?;
-            let resolved_address =
-                resolve_single_address(resolver, &remote_location).await?;
-
-            let bind_addr: SocketAddr = if resolved_address.is_ipv6() {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            };
-            let socket = new_udp_socket(bind_addr, None)?;
-            let base_context = context.traffic_context();
-
-            let session = if is_uni_stream {
-                let send_stream =
-                    connection.open_uni().await.map_err(std::io::Error::other)?;
-                UdpSession::start_with_send_stream(
-                    assoc_id,
-                    send_stream,
-                    Arc::new(socket),
-                    remote_location,
-                    resolved_address,
-                    base_context.clone(),
-                    TuicUdpTaskScope {
-                        parent_cancel_token: cancel_token,
-                        child_tasks,
-                    },
-                )?
-            } else {
-                UdpSession::start_with_datagram(
-                    assoc_id,
-                    connection.clone(),
-                    Arc::new(socket),
-                    remote_location,
-                    resolved_address,
-                    base_context,
-                    TuicUdpTaskScope {
-                        parent_cancel_token: cancel_token,
-                        child_tasks,
-                    },
-                )?
-            };
-
-            udp_session_map.insert(assoc_id, session);
-            udp_session_map
-                .get(&assoc_id)
-                .expect("udp session should exist")
-        }
-    };
-
+    // FragmentAssembler validates headers. Do not resolve a fragment or
+    // start a response task until the complete datagram is authorized.
     let Some((remote_location, complete_payload)) = fragments.assemble(
         assoc_id,
         packet_id,
@@ -607,101 +516,179 @@ async fn process_udp_packet(
         return Ok(());
     };
 
-    let (socket_addr, is_updated) =
-        session.resolve_address(&remote_location, resolver).await?;
-    let keep_session = forward_udp_payload(
-        &session,
+    // Snapshot the original socket before a possible DNS await. A reused
+    // association ID does not imply that the new session owns this datagram.
+    let (original_socket, cached, base_context) =
+        match udp_session_map.get(&assoc_id) {
+            Some(session) => (
+                Some(Arc::clone(&session.send_socket)),
+                (session.target.location() == &remote_location)
+                    .then(|| Arc::clone(&session.target)),
+                session.base_context.clone(),
+            ),
+            None => (None, None, context.traffic_context()),
+        };
+    let target = match cached {
+        Some(target) => target,
+        None => {
+            let routing = context.connection.runtime.outbound_routing();
+            Arc::new(
+                ResolvedUdpTarget::resolve(resolver, remote_location, &routing)
+                    .await?,
+            )
+        }
+    };
+    let Some((socket_addr, traffic_context)) = route_udp_payload(
+        &target,
         context,
+        &base_context,
         assoc_id,
-        &remote_location,
+        complete_payload.len(),
+    )?
+    else {
+        return Ok(());
+    };
+
+    let socket = if let Some(socket) = original_socket {
+        socket
+    } else {
+        let bind_addr: SocketAddr = if socket_addr.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let socket = new_udp_socket(bind_addr, None)?;
+
+        let session = if is_uni_stream {
+            let send_stream =
+                connection.open_uni().await.map_err(std::io::Error::other)?;
+            UdpSession::start_with_send_stream(
+                assoc_id,
+                send_stream,
+                Arc::new(socket),
+                Arc::clone(&target),
+                base_context.clone(),
+                TuicUdpTaskScope {
+                    parent_cancel_token: cancel_token,
+                    child_tasks,
+                },
+            )?
+        } else {
+            UdpSession::start_with_datagram(
+                assoc_id,
+                connection.clone(),
+                Arc::new(socket),
+                Arc::clone(&target),
+                base_context,
+                TuicUdpTaskScope {
+                    parent_cancel_token: cancel_token,
+                    child_tasks,
+                },
+            )?
+        };
+
+        // A concurrent first datagram may have established the same association.
+        match udp_session_map.entry(assoc_id) {
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                Arc::clone(&entry.insert(session).send_socket)
+            }
+            dashmap::mapref::entry::Entry::Occupied(entry) => {
+                session.cancel_token.cancel();
+                Arc::clone(&entry.get().send_socket)
+            }
+        }
+    };
+
+    // Never hold a map guard over socket I/O, or let a late failure
+    // remove an association created after DISSOCIATE.
+    let responses = {
+        let Some(mut session) = udp_session_map.get_mut(&assoc_id) else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(&session.send_socket, &socket) {
+            return Ok(());
+        }
+        session.last_activity = Instant::now();
+        session.target = target;
+        Arc::clone(&session.response_contexts)
+    };
+    if !forward_udp_payload(
+        &socket,
+        &responses,
+        assoc_id,
         socket_addr,
+        traffic_context,
         &complete_payload,
     )
-    .await?;
-
-    drop(session);
-    if !keep_session {
-        udp_session_map.remove(&assoc_id);
-        return Ok(());
+    .await
+        && let Some((_, session)) = udp_session_map
+            .remove_if(&assoc_id, |_, session| {
+                Arc::ptr_eq(&session.send_socket, &socket)
+            })
+    {
+        session.cancel_token.cancel();
     }
-    if let Some(mut session) = udp_session_map.get_mut(&assoc_id) {
-        session.last_activity = Instant::now();
-        if is_updated {
-            session.update_last_location(remote_location, socket_addr);
-        }
-    }
-
     Ok(())
 }
 
-pub(super) async fn forward_udp_payload(
-    session: &UdpSession,
+pub(super) fn route_udp_payload(
+    target: &ResolvedUdpTarget,
     context: &TuicFlowContext,
+    base_context: &TrafficContext,
     assoc_id: u16,
-    remote_location: &NetLocation,
-    socket_addr: SocketAddr,
-    payload: &[u8],
-) -> std::io::Result<bool> {
-    let mut route_input = connection_routing_input(
-        context.connection.inbound_tag.as_str(),
-        context.connection.identity.as_str(),
-        3,
-        context.peer_addr,
-        socket_addr,
-        remote_location,
-    );
-    route_input.protocol = "tuic".to_string();
-    let action =
-        select_direct_outbound(&context.connection.runtime, &route_input, "udp")?;
-    let mut traffic_context = session.base_context.clone();
-
+    payload_len: usize,
+) -> std::io::Result<Option<(SocketAddr, TrafficContext)>> {
+    let action = target.route(
+        &context.connection.runtime.outbound_routing(),
+        UdpRoutingContext {
+            inbound_tag: &context.connection.inbound_tag,
+            user: &context.connection.identity,
+            source_addr: context.peer_addr,
+            protocol: "tuic",
+            vless_route: 0,
+            policy_identities: &[],
+        },
+    )?;
     match action {
-        DirectOutboundAction::Blackhole { tag } => {
-            traffic_context = traffic_context.with_outbound_tag(tag.clone());
-            record_transfer(Some(traffic_context), payload.len() as u64, 0);
+        UdpRoute::Blackhole { tag } => {
             debug!(
                 "TUIC UDP payload for session {} dropped by blackhole outbound {}",
                 assoc_id, tag
             );
-            return Ok(true);
+            record_transfer(
+                Some(base_context.clone().with_outbound_tag(tag)),
+                payload_len as u64,
+                0,
+            );
+            Ok(None)
         }
-        DirectOutboundAction::Freedom { tag: Some(tag), .. } => {
-            traffic_context = traffic_context.with_outbound_tag(tag);
-        }
-        DirectOutboundAction::Freedom { tag: None, .. } => {}
-        DirectOutboundAction::Socks { outbound }
-        | DirectOutboundAction::Vless { outbound }
-        | DirectOutboundAction::Trojan { outbound } => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "proxy outbound {} is not supported for TUIC UDP sessions",
-                    outbound.tag
-                ),
-            ));
-        }
-        #[cfg(feature = "vless-reverse")]
-        DirectOutboundAction::VlessReverse { tag } => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "VLESS Reverse outbound {tag} is not supported for TUIC UDP sessions"
-                ),
-            ));
+        UdpRoute::Forward { address, tag } => {
+            let mut traffic = base_context.clone();
+            if let Some(tag) = tag {
+                traffic = traffic.with_outbound_tag(tag);
+            }
+            Ok(Some((address, traffic)))
         }
     }
+}
 
-    session
-        .response_contexts
-        .insert(socket_addr, traffic_context.clone());
-    match session.send_socket.send_to(payload, socket_addr).await {
+pub(super) async fn forward_udp_payload(
+    socket: &UdpSocket,
+    responses: &DashMap<SocketAddr, TrafficContext>,
+    assoc_id: u16,
+    socket_addr: SocketAddr,
+    traffic_context: TrafficContext,
+    payload: &[u8],
+) -> bool {
+    responses.insert(socket_addr, traffic_context.clone());
+    match socket.send_to(payload, socket_addr).await {
         Ok(sent) => {
             record_transfer(Some(traffic_context), sent as u64, 0);
-            Ok(true)
+            true
         }
         Err(err) => {
             error!("Failed to forward UDP payload for session {assoc_id}: {err}");
-            Ok(false)
+            false
         }
     }
 }

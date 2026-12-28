@@ -187,6 +187,8 @@ chimera_server_lib/src/
 
 这是责任地图，不是本次 mkdir/rename 清单。高度内聚的域可以暂用单个 `.rs`，不为目录形式添加空文件。后期 WireGuard/TUN 不在此提前规定内部文件树。
 
+当前配置输入边界已有 `chimera_server_config` crate，负责 LiteralConfig、schema、routing 输入类型与格式解析；`chimera_server_lib::config` 保留兼容 facade、来源加载和服务端编译器。schema crate 不依赖 server lib，server feature 显式转发其协议字段 gates。嗅探排除与路由共用的域名/IP 匹配和 geodata 展开位于 `routing_matcher`，Shadowsocks 用户密钥解析位于 `shadowsocks_credentials`；配置编译不再反向依赖活跃 routing state 或协议 handler。它们仍在 server lib 内，且 geodata 展开仍有既有文件读取行为；不因此宣称编译器已独立成 crate。后续只有在资源读取和协议能力边界稳定并完成兼容验证后，再评估是否迁移整个编译器。
+
 ### 6.2 既有代码的迁移归属
 
 | 现有位置 | 目标 | 需要先验证的边界 |
@@ -199,10 +201,18 @@ chimera_server_lib/src/
 | handler/ws、httpupgrade、proxy_protocol | transport | 包装边界和安全上下文 |
 | handler/tls、reality | security 与传输装配 | fallback、Vision、底层能力 |
 | handler 中代理协议 | protocol | 认证、codec、Outcome |
-| xudp frame/stream 与 registry | protocol/xudp 与 session | framing 与跨连接生命周期分别归属 |
+| xudp metadata frame | `chimera_xudp_wire` | 纯字节格式，不持有消息流或生命周期 |
+| VLESS Reverse Mux metadata 与 frame I/O | `chimera_reverse_mux_wire` | wire codec 与异步帧边界；session ID tracker 和 worker owner 留在 server |
+| PROXY protocol v1/v2 parser 与 header encoding | `chimera_proxy_protocol` | codec 可独立复用；accept policy、timeout 和 peer override 留在 transport adapter |
+| VLESS 请求头、地址与 addon 解析 | `chimera_vless_wire` | 只负责 wire 解析；认证、fallback、flow 授权和 session 留在 server |
+| gRPC transport Hunk/MultiHunk 帧 | `chimera_grpc_wire` | 入站与出站共享编解码；连接、状态码映射和任务归各自 owner |
+| Trojan UDP 地址与包编解码 | `chimera_trojan_udp_wire` | 只负责 wire；入站与出站共用的流、队列、任务与会话仍归 server |
+| xudp message stream 与 registry | protocol/xudp 与 session | server 消息/策略类型与跨连接生命周期归属 |
 | gRPC 服务文件 | control/grpc | 编解码保留，业务事务移交已有 manager |
+| MCP WebSocket/JSON-RPC | `chimera_mcp` | 注入连接数读取，server 负责装配和 owner；gRPC 后端仍需能力与失败语义设计 |
 | user_domain | policy | 访问规则而非通用用户存储 |
-| socket util、prefixed stream | transport 或 io | 只移动真实共享原语 |
+| socket 创建及平台选项原语 | `chimera_socket` | 配置、listener 生命周期与自定义选项解释仍归 server |
+| prefixed stream | `chimera_stream` | 保留原 server facade，只移动真实共享原语 |
 
 消除 `beginning` 和含义过宽的 `handler` 是长期归位方向；目录消失不是功能正确或架构完成的充分证据。
 
@@ -402,22 +412,35 @@ WireGuard 和 TUN 可能复用包处理接口、网络栈适配代码或地址�
 
 模块职责清晰是前提；feature 是构建选择工具，不能代替所有权设计，也不能精确证明线上故障来自哪个模块。
 
+**部署注意**  原有 app 预设保留两项 Freedom 保护。直接使用 library 的 `--no-default-features` 或专用服务的同名选项时，两项保护都需要显式加回。未启用 `freedom-default-policy` 时常规入站可能访问私网和回环地址。部署前按包检查最终依赖图，例如 `cargo tree -p chimera_server_app --no-default-features --features full-core -e normal --depth 1 -f '{p} {f}'`。同时构建其他包可能通过 Cargo feature 合并重新开启能力。
+
 ### 13.2 当前可用的构建入口
 
-以下名称已核对当前 Cargo manifest；这里只说明配置入口，本次文档维护没有执行这些构建。
+以下名称已核对当前 Cargo manifest。`minimal-hysteria` 已完成独立 release 构建和本机 HY2 吞吐验证；其他入口仍只说明 feature 转发，不代表已完成互通或性能测试。
 
 | 入口 | 当前意义 |
 | --- | --- |
-| app 默认 feature | 启用 `full`，转发到 library 的 `full` |
-| app `minimal-vless` | 转发 library `vless` |
-| app `minimal-vless-tls` | 转发 library `vless`、`tls` |
+| app 默认 feature | `full` 包含协议、管理 API、统计、自定义 Freedom 规则与默认私网保护 |
+| app `full-core` | 保留默认私网保护、协议、管理 API 和统计，不能配置自定义规则 |
+| app `full-performance` | 等同 `protocols`，保留全套常规代理协议和传输，仅使用本地或标准输入配置。默认不带统计、管理、监控和两项 Freedom 保护 |
+| app / library `protocols` | 与 `full` 相同的协议集合。还可单独加回 `api`、`traffic`、`monitoring`、`remote-config`、`freedom-firewall`、`freedom-default-policy`。后两项可合写为 `freedom-protection` |
+| `monitoring` | MCP、进程指标、主动探测与路由 Webhook。配置 MCP 监听或用户计数还需要 `traffic`。不改变路由所需的被动出站观测 |
+| `remote-config` | 支持 HTTP(S) 和平台支持的 HTTP over Unix socket 配置源。未启用时仅允许本地文件与 `stdin:` |
+| app `minimal-vless-core` / `minimal-hysteria-core` | 仅选择相应协议，保留 app 共用的 mKCP。保护、统计、监控和远程配置需显式添加 |
+| app `minimal-hysteria` | 编译 Hysteria2、两项 Freedom 保护与生产流量计量，不启用其他可选协议或 library gRPC `api` feature；MCP 是否运行仍由配置决定。本机结果见[精简 HY2 基线](bench/chimera_perf/MINIMAL_HYSTERIA_LOCAL_BASELINE_2026-11-28.md) |
+| `chimera_hysteria2_server` | 独立 HY2 性能测试入口，默认启用 library `hysteria`、`traffic` 及两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产实现；不启动控制面，不替代 `chimera_perf` 负载发生器 |
+| `chimera_tcp_reality_server` | 专用 TCP REALITY / Vision 入口，默认启用统计和两项 Freedom 保护，显式编译计划、准备 runtime、启动并监督 listener，复用生产配置和生命周期；不启动控制面 |
+| app `minimal-vless` | 转发 library `vless` 及两项 Freedom 保护，无统计 |
+| app `minimal-vless-tls` | 在 `minimal-vless` 基础上增加 `tls` |
 | library `grpc_transport` | gRPC 入站传输能力 |
 | library `api` | 管理 API 相关能力，与 `grpc_transport` 分开 |
 | `brutal-ack-batch-trace`、`brutal-pacing-trace` | 现有诊断 feature；不等同于默认 full 功能集合 |
 
+升级前核对 `full-performance` 的调用方。旧档位可用 `full-performance,traffic,api,monitoring,remote-config` 复现。只选择 `protocols` 或任一 `minimal-*-core` 的构建也不再默认带监控与远程配置。两个专用服务保留远程配置和路由 Webhook，仍拒绝额外的控制面监听。
+
 不能据此推断所有依赖都被彻底裁掉。可选依赖、默认依赖 feature、workspace feature unification、构建目标和 dev-dependencies 均须实际检查。
 
-常见 app 构建入口包括 `minimal-vless`、`minimal-vless-tls`、`minimal-vless-reality`、
+常见 app 构建入口包括 `minimal-hysteria`、`minimal-vless`、`minimal-vless-tls`、`minimal-vless-reality`、
 `vless-reverse`、`vless-reverse-tls`、`vless-reverse-reality`、`wireguard`、`tun-gateway` 和
 `xray-tun`；app 默认 `full` 转发 library `full`，但不因此启用所有单独 opt-in 的 TUN feature。
 library 的 `grpc_transport` 与管理 API `api` 分开。该列表用于导航而非穷举；实际依赖和 feature

@@ -76,9 +76,9 @@ impl Drop for BoundInboundTasks {
 
 pub(crate) async fn start_bound_servers(
     config: ServerConfig,
-    runtime: RuntimeState,
+    runtime: DataPlaneRuntime,
 ) -> std::io::Result<BoundInboundTasks> {
-    start_server_tasks(config, runtime.data_plane())
+    start_server_tasks(config, runtime)
         .await
         .map(BoundInboundTasks::new)
 }
@@ -88,13 +88,24 @@ pub async fn start_servers(
     config: ServerConfig,
     runtime: RuntimeState,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
-    Ok(start_bound_servers(config, runtime).await?.into_handles())
+    Ok(start_bound_servers(config, runtime.data_plane())
+        .await?
+        .into_handles())
 }
 
 async fn start_server_tasks(
     config: ServerConfig,
     runtime: DataPlaneRuntime,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
+    // Reject an unavailable transport before dispatching protocol wrappers:
+    // XHTTP, gRPC and WireGuard can otherwise return before the transport match.
+    #[cfg(not(feature = "mkcp"))]
+    if matches!(&config.transport, Transport::Mkcp(_)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "mKCP transport requires the mkcp feature",
+        ));
+    }
     register_configured_identities(&config.protocol, &runtime);
     #[cfg(feature = "wireguard")]
     if matches!(config.protocol, ServerProxyConfig::WireGuard { .. }) {
@@ -164,6 +175,7 @@ async fn start_server_tasks(
             }
         }
         Transport::Mkcp(mkcp) => {
+            #[cfg(feature = "mkcp")]
             match crate::transport::mkcp::server::start_mkcp_server(
                 config.clone(),
                 runtime,
@@ -174,6 +186,14 @@ async fn start_server_tasks(
                 Ok(Some(handle)) => join_handles.push(handle),
                 Ok(None) => {}
                 Err(error) => return Err(error),
+            }
+            #[cfg(not(feature = "mkcp"))]
+            {
+                let _ = mkcp;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "mKCP transport requires the mkcp feature",
+                ));
             }
         }
         // UDP listeners need runtime state for routing/outbound selection.
@@ -208,7 +228,7 @@ fn register_stats_identity(
     if identity.is_empty() {
         return;
     }
-    let policy = runtime.policy_user_stats(level);
+    let policy = runtime.traffic_policy().policy_user_stats(level);
     if policy.uplink || policy.downlink {
         register_identity(identity);
     }

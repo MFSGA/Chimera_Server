@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
@@ -40,6 +40,53 @@ fn auth_request(auth: &str, uri: &str) -> Request<()> {
         .header(AUTH_HEADER, auth)
         .body(())
         .expect("valid Hysteria2 auth request")
+}
+
+#[tokio::test(start_paused = true)]
+async fn quic_diag_log_slots_are_fifo_and_rate_limited() {
+    let limiter = Arc::new(tokio::sync::Mutex::new(None));
+    wait_for_quic_diag_log_slot_with(&limiter).await;
+    let started = tokio::time::Instant::now();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = Vec::new();
+
+    for connection_number in 0_u64..3 {
+        let limiter = Arc::clone(&limiter);
+        let sender = sender.clone();
+        tasks.push(tokio::spawn(async move {
+            wait_for_quic_diag_log_slot_with(&limiter).await;
+            sender
+                .send((connection_number, tokio::time::Instant::now()))
+                .expect("diagnostic test receiver stays open");
+        }));
+        tokio::task::yield_now().await;
+    }
+    drop(sender);
+
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert!(receiver.try_recv().is_err());
+
+    for expected_connection in 0_u64..3 {
+        let advance = if expected_connection == 0 {
+            Duration::from_millis(1)
+        } else {
+            QUIC_DIAG_MIN_LOG_INTERVAL
+        };
+        tokio::time::advance(advance).await;
+        let (connection_number, emitted_at) = receiver
+            .recv()
+            .await
+            .expect("queued diagnostic request gets a log slot");
+        assert_eq!(connection_number, expected_connection);
+        assert_eq!(
+            emitted_at.duration_since(started),
+            Duration::from_millis(250 * (expected_connection + 1)),
+        );
+    }
+
+    for task in tasks {
+        task.await.expect("diagnostic limiter task completes");
+    }
 }
 
 struct DropFlag(Arc<AtomicBool>);
@@ -82,7 +129,7 @@ fn traffic_context_applies_client_level_and_stats_policy() {
         &client,
         "hysteria-policy",
         "127.0.0.1:12345".parse().unwrap(),
-        &runtime.data_plane(),
+        &runtime.data_plane().traffic_policy(),
     );
 
     assert_eq!(context.user_level, 7);
@@ -208,11 +255,19 @@ fn tcp_request_timeout_uses_xray_user_level_policy_only() {
 
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     assert_eq!(
-        configured_tcp_request_timeout(true, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(60))
     );
     assert_eq!(
-        configured_tcp_request_timeout(false, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            false,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         None
     );
 
@@ -229,11 +284,19 @@ fn tcp_request_timeout_uses_xray_user_level_policy_only() {
         ..PolicyConfig::default()
     }));
     assert_eq!(
-        configured_tcp_request_timeout(true, 7, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            7,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(2))
     );
     assert_eq!(
-        configured_tcp_request_timeout(true, 8, &runtime.data_plane()),
+        configured_tcp_request_timeout(
+            true,
+            8,
+            &runtime.data_plane().traffic_policy(),
+        ),
         Some(Duration::from_secs(60))
     );
 }
@@ -252,7 +315,7 @@ fn hysteria2_udp_domain_policy_rejects_target_before_resolution() {
         .expect("valid Hysteria2 UDP target");
 
     assert!(!allows_hysteria2_domain(
-        &runtime.data_plane(),
+        &runtime.data_plane().outbound_routing(),
         &policy_identities,
         "hysteria-secret",
         "hysteria-in",

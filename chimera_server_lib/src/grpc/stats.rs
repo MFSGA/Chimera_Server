@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, RwLock},
-    time::{Instant, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tonic::{Request, Response, Status};
 
@@ -30,9 +30,13 @@ impl StatsReset {
             .baselines
             .write()
             .expect("stats reset baselines poisoned");
-        let base = guard.get(name).copied().unwrap_or(0);
-        guard.insert(name.to_string(), value);
-        value.saturating_sub(base)
+        let base = guard.entry(name.to_string()).or_default();
+        // QueryStats snapshots are collected before their baselines are
+        // updated. A concurrent newer reset can therefore overtake this
+        // snapshot; never move a cumulative traffic baseline backwards.
+        let delta = value.saturating_sub(*base).max(0);
+        *base = (*base).max(value);
+        delta
     }
 }
 
@@ -90,60 +94,22 @@ impl StatsServiceImpl {
             ..Self::new()
         }
     }
-    fn current_stats(&self) -> HashMap<String, i64> {
-        let snapshot = traffic::snapshot();
-        let mut stats = HashMap::new();
-
-        for identity in snapshot.known_identities {
-            stats
-                .entry(format!("user>>>{identity}>>>traffic>>>uplink"))
-                .or_insert(0);
-            stats
-                .entry(format!("user>>>{identity}>>>traffic>>>downlink"))
-                .or_insert(0);
-        }
-
-        for (tag, totals) in snapshot.per_inbound {
-            stats.insert(
-                format!("inbound>>>{}>>>traffic>>>uplink", tag),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("inbound>>>{}>>>traffic>>>downlink", tag),
-                totals.download_bytes as i64,
-            );
-        }
-        for (tag, totals) in snapshot.per_outbound {
-            stats.insert(
-                format!("outbound>>>{}>>>traffic>>>uplink", tag),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("outbound>>>{}>>>traffic>>>downlink", tag),
-                totals.download_bytes as i64,
-            );
-        }
-        let mut user_totals: HashMap<String, traffic::TransferTotals> =
-            HashMap::new();
-        for ((_, identity), totals) in snapshot.per_inbound_user {
-            let entry = user_totals.entry(identity).or_default();
-            entry.upload_bytes =
-                entry.upload_bytes.saturating_add(totals.upload_bytes);
-            entry.download_bytes =
-                entry.download_bytes.saturating_add(totals.download_bytes);
-        }
-        for (identity, totals) in user_totals {
-            stats.insert(
-                format!("user>>>{}>>>traffic>>>uplink", identity),
-                totals.upload_bytes as i64,
-            );
-            stats.insert(
-                format!("user>>>{}>>>traffic>>>downlink", identity),
-                totals.download_bytes as i64,
-            );
-        }
-
-        stats
+    fn current_stats(&self) -> impl Iterator<Item = (String, i64)> {
+        let snapshot = traffic::counter_snapshot();
+        [
+            ("user", snapshot.users),
+            ("inbound", snapshot.inbounds),
+            ("outbound", snapshot.outbounds),
+        ]
+        .into_iter()
+        .flat_map(|(scope, counters)| {
+            counters.into_iter().flat_map(move |(key, (up, down))| {
+                [
+                    (format!("{scope}>>>{key}>>>traffic>>>uplink"), up as i64),
+                    (format!("{scope}>>>{key}>>>traffic>>>downlink"), down as i64),
+                ]
+            })
+        })
     }
 
     fn get_stat_value(&self, name: &str, reset: bool) -> Option<i64> {
@@ -163,105 +129,41 @@ impl StatsServiceImpl {
             Some(self.reset.reset(name, value))
         } else {
             let base = self.reset.read(name);
-            Some(value.saturating_sub(base))
+            Some(value.saturating_sub(base).max(0))
         }
     }
 
     fn online_stats(&self, name: &str) -> Option<i64> {
-        let entries = traffic::active_connections();
-        let online = parse_online_name(name)?;
         let mut ips = HashSet::new();
-        match online {
-            OnlineKey::Inbound(tag) => {
-                for entry in entries {
-                    if entry.inbound_tag.as_deref() == Some(&tag)
-                        && let Some(ip) = entry.client_ip
-                    {
-                        if is_ignored_online_ip(ip) {
-                            continue;
-                        }
-                        ips.insert(ip.to_string());
-                    }
-                }
-            }
-            OnlineKey::User(identity) => {
-                for entry in entries {
-                    if entry.identity.as_deref() == Some(&identity)
-                        && let Some(ip) = entry.client_ip
-                    {
-                        if is_ignored_online_ip(ip) {
-                            continue;
-                        }
-                        ips.insert(ip.to_string());
-                    }
-                }
-            }
-        }
-        if ips.is_empty() {
-            None
-        } else {
-            Some(ips.len() as i64)
-        }
+        parse_online_name(name)?.visit_ips(|ip, _| {
+            ips.insert(ip);
+        });
+        (!ips.is_empty()).then_some(ips.len() as i64)
     }
 
     fn online_ip_list(&self, name: &str) -> Option<HashMap<String, i64>> {
-        let entries = traffic::active_connections();
-        let online = parse_online_name(name)?;
         let mut ips = HashMap::new();
-
-        for entry in entries {
-            let matches = match &online {
-                OnlineKey::Inbound(tag) => {
-                    entry.inbound_tag.as_deref() == Some(tag.as_str())
-                }
-                OnlineKey::User(identity) => {
-                    entry.identity.as_deref() == Some(identity.as_str())
-                }
-            };
-
-            if !matches {
-                continue;
-            }
-
-            let Some(ip) = entry.client_ip else { continue };
-            if is_ignored_online_ip(ip) {
-                continue;
-            }
-            let timestamp = entry
-                .started_at
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let entry_ts = ips.entry(ip.to_string()).or_insert(timestamp);
-            if timestamp > *entry_ts {
-                *entry_ts = timestamp;
-            }
-        }
-
-        if ips.is_empty() { None } else { Some(ips) }
+        parse_online_name(name)?.visit_ips(|ip, started_at| {
+            let timestamp = online_timestamp(started_at);
+            let latest = ips.entry(ip.to_string()).or_insert(timestamp);
+            *latest = (*latest).max(timestamp);
+        });
+        (!ips.is_empty()).then_some(ips)
     }
 
     fn collect_user_stats(&self) -> HashMap<String, UserStatsEntry> {
         let mut users = HashMap::new();
-        for entry in traffic::active_connections() {
-            let Some(identity) = entry.identity.as_ref() else {
-                continue;
+        // GetUsersStats, unlike the online-only APIs, includes loopback IPs.
+        traffic::visit_online_connections(None, None, |identity, ip, started_at| {
+            let Some(identity) = identity else { return };
+            let user = match users.get_mut(identity) {
+                Some(user) => user,
+                None => users
+                    .entry(identity.to_owned())
+                    .or_insert_with(|| UserStatsEntry::new(identity.to_owned())),
             };
-            let Some(ip) = entry.client_ip else {
-                continue;
-            };
-
-            let last_seen = entry
-                .started_at
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-
-            users
-                .entry(identity.clone())
-                .or_insert_with(|| UserStatsEntry::new(identity.clone()))
-                .add_ip(ip.to_string(), last_seen);
-        }
+            user.add_ip(ip.to_string(), online_timestamp(started_at));
+        });
         users
     }
 
@@ -285,7 +187,7 @@ impl StatsServiceImpl {
         if reset {
             self.reset.reset(&name, value)
         } else {
-            value.saturating_sub(self.reset.read(&name))
+            value.saturating_sub(self.reset.read(&name)).max(0)
         }
     }
 
@@ -379,7 +281,7 @@ impl proto::xray::app::stats::command::stats_service_server::StatsService
                 self.reset.reset(&name, value)
             } else {
                 let base = self.reset.read(&name);
-                value.saturating_sub(base)
+                value.saturating_sub(base).max(0)
             };
             stats.push(proto::xray::app::stats::command::Stat {
                 name,
@@ -457,23 +359,18 @@ impl proto::xray::app::stats::command::stats_service_server::StatsService
         Response<proto::xray::app::stats::command::GetAllOnlineUsersResponse>,
         Status,
     > {
-        let entries = traffic::active_connections();
         let mut users = HashSet::new();
-        for entry in entries {
-            let Some(identity) = entry.identity.as_ref() else {
-                continue;
-            };
-            let Some(ip) = entry.client_ip else {
-                continue;
-            };
-            if is_ignored_online_ip(ip) {
-                continue;
+        traffic::visit_online_connections(None, None, |identity, ip, _| {
+            if let Some(identity) = identity
+                && !is_ignored_online_ip(ip)
+                && !users.contains(identity)
+            {
+                users.insert(identity.to_owned());
             }
-            users.insert(user_online_name(identity));
-        }
+        });
         Ok(Response::new(
             proto::xray::app::stats::command::GetAllOnlineUsersResponse {
-                users: users.into_iter().collect(),
+                users: users.iter().map(|id| user_online_name(id)).collect(),
             },
         ))
     }
@@ -557,9 +454,30 @@ struct SysStatsSnapshot {
     uptime: u32,
 }
 
-enum OnlineKey {
-    Inbound(String),
-    User(String),
+enum OnlineKey<'a> {
+    Inbound(&'a str),
+    User(&'a str),
+}
+
+impl OnlineKey<'_> {
+    fn visit_ips(self, mut visit: impl FnMut(IpAddr, SystemTime)) {
+        let (user, inbound) = match self {
+            Self::Inbound(tag) => (None, Some(tag)),
+            Self::User(identity) => (Some(identity), None),
+        };
+        traffic::visit_online_connections(user, inbound, |_, ip, started_at| {
+            if !is_ignored_online_ip(ip) {
+                visit(ip, started_at);
+            }
+        });
+    }
+}
+
+fn online_timestamp(started_at: SystemTime) -> i64 {
+    started_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 struct UserStatsEntry {
@@ -583,7 +501,7 @@ impl UserStatsEntry {
     }
 }
 
-fn parse_online_name(name: &str) -> Option<OnlineKey> {
+fn parse_online_name(name: &str) -> Option<OnlineKey<'_>> {
     let mut parts = name.split(">>>");
     let head = parts.next()?;
     let tag = parts.next()?;
@@ -595,8 +513,8 @@ fn parse_online_name(name: &str) -> Option<OnlineKey> {
         return None;
     }
     match head {
-        "inbound" => Some(OnlineKey::Inbound(tag.to_string())),
-        "user" => Some(OnlineKey::User(tag.to_string())),
+        "inbound" => Some(OnlineKey::Inbound(tag)),
+        "user" => Some(OnlineKey::User(tag)),
         _ => None,
     }
 }
