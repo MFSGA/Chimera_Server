@@ -12,6 +12,10 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use chimera_grpc_wire::{
+    GrpcCompressedMessage, GrpcInvalidProtobuf, GrpcMessageTooLarge,
+    GrpcUnexpectedPayloadFormat, decode_grpc_message_view, encode_grpc_message,
+};
 use futures::StreamExt;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
@@ -35,19 +39,6 @@ use crate::{
     runtime::DataPlaneRuntime,
     session::dispatcher::process_stream_with_sniffing_and_local_addr,
 };
-
-mod wire;
-
-pub(super) use wire::decode_grpc_message_view;
-use wire::{
-    GrpcCompressedMessage, GrpcInvalidProtobuf, GrpcMessageTooLarge,
-    GrpcUnexpectedPayloadFormat,
-};
-#[cfg(test)]
-pub(super) use wire::{
-    PROTOBUF_MAX_FIELD_NUMBER, decode_grpc_message, encode_varint,
-};
-pub(crate) use wire::{decode_grpc_message_payloads, encode_grpc_message};
 
 const GRPC_PIPE_CAPACITY: usize = 64 * 1024;
 pub(super) type ResponseBody = UnsyncBoxBody<Bytes, h2::Error>;

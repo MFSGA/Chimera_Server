@@ -120,7 +120,11 @@ pub(crate) fn parse_vless_users(users: &[VlessUser]) -> CompiledVlessUsers {
     let parsed_users = users
         .iter()
         .map(|user| ParsedVlessUser {
-            user_id_bytes: parse_hex(&user.user_id),
+            // Use the same UUID and short-ID rules as config validation.
+            // Invalid programmatic entries must not enter the 16-byte index.
+            user_id_bytes: crate::outbound::parse_xray_uuid(&user.user_id)
+                .map(Box::<[u8]>::from)
+                .unwrap_or_default(),
             user_id: user.user_id.clone(),
             user_label: user.user_label.clone(),
             flow: user.flow.clone(),
@@ -397,6 +401,7 @@ fn validate_request_flow(
     Ok(())
 }
 
+#[cfg(test)]
 fn parse_hex(hex_asm: &str) -> Box<[u8]> {
     let mut hex_bytes = hex_asm
         .as_bytes()
@@ -631,6 +636,26 @@ mod tests {
 
     fn plain_vless_handler(user_id: &str, user_label: &str) -> VlessTcpHandler {
         plain_vless_handler_with_level(user_id, user_label, 0)
+    }
+
+    #[test]
+    fn compiled_user_index_matches_xray_short_id_and_rejects_malformed_uuid() {
+        let users = ["chimera-test-user", "+ac9b383-75a1-431c-8184-106c80eb2273"]
+            .map(|id| VlessUser {
+                user_id: id.into(),
+                user_label: "test".into(),
+                user_level: 0,
+                flow: String::new(),
+                reverse: None,
+            });
+        let compiled = parse_vless_users(&users);
+        let short_id = parse_hex("eadb2bd0-5967-597a-847e-7f79a437ac35");
+        assert_eq!(
+            compiled.find(&short_id).unwrap().user_id,
+            "chimera-test-user"
+        );
+        let invalid_alias = parse_hex("0ac9b383-75a1-431c-8184-106c80eb2273");
+        assert!(compiled.find(&invalid_alias).is_none());
     }
 
     #[test]
@@ -970,7 +995,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: added_user_id.into(),
                         user_label: "added-user".into(),
@@ -1017,7 +1042,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.retain(|user| user.user_id != original_user_id);
                     Ok(true)
                 },
@@ -1081,7 +1106,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.push(VlessUser {
                         user_id: user_id.into(),
                         user_label: "dynamic-reverse-user".into(),
@@ -1133,7 +1158,7 @@ mod tests {
                 |_| -> Result<ServerConfig, ()> {
                     panic!("managed VLESS update must not rebuild the config")
                 },
-                |users| {
+                |users, _| {
                     users.retain(|user| user.user_id != user_id);
                     Ok(true)
                 },
@@ -1516,6 +1541,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+        ignore = "loopback success requires an explicit Freedom allow rule in this build"
+    )]
     async fn udp_request_roundtrips_through_runtime() {
         let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -1651,25 +1680,15 @@ mod tests {
         else {
             panic!("fragmented VLESS MUX returned a non-session result");
         };
-        let mut payload = [0u8; 16];
-        let (message, length) = poll_fn(|cx| {
-            let mut read_buffer = ReadBuf::new(&mut payload);
-            match Pin::new(&mut *stream)
-                .poll_read_session_message(cx, &mut read_buffer)
-            {
-                Poll::Ready(Ok(message)) => {
-                    Poll::Ready(Ok((message, read_buffer.filled().len())))
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Pending => Poll::Pending,
-            }
-        })
-        .await
-        .expect("read first fragmented VLESS XUDP message");
+        let message =
+            poll_fn(|cx| Pin::new(&mut *stream).poll_read_session_message(cx))
+                .await
+                .expect("read first fragmented VLESS XUDP message");
 
         let crate::async_stream::SessionMessage::Data {
             session_id,
             target: actual_target,
+            payload,
             global_id,
             is_new,
         } = message
@@ -1683,13 +1702,17 @@ mod tests {
         );
         assert_eq!(global_id, None);
         assert!(is_new);
-        assert_eq!(&payload[..length], b"ping");
+        assert_eq!(payload.as_slice(), b"ping");
         let context = traffic_context.expect("fragmented VLESS XUDP context");
         assert_eq!(context.identity.as_deref(), Some("fragmented-xudp-user"));
         writer.await.expect("fragmented VLESS MUX writer task");
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+        ignore = "loopback success requires an explicit Freedom allow rule in this build"
+    )]
     async fn mux_request_roundtrips_xudp_through_runtime() {
         let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .await

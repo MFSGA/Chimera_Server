@@ -10,7 +10,11 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+mod registered_fd;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use super::registered_fd::register_owned_fd;
     use std::{
         io,
         net::{TcpListener, TcpStream},
@@ -1046,9 +1050,10 @@ mod linux {
                 stream.set_nonblocking(true)?;
             }
 
-            let source =
-                Arc::new(AsyncFd::new(duplicate_fd(relay_source.as_raw_fd())?)?);
-            let destination = Arc::new(AsyncFd::new(duplicate_fd(
+            let source = Arc::new(register_owned_fd(duplicate_fd(
+                relay_source.as_raw_fd(),
+            )?)?);
+            let destination = Arc::new(register_owned_fd(duplicate_fd(
                 relay_destination.as_raw_fd(),
             )?)?);
             if !args.unpaced {

@@ -1,0 +1,337 @@
+{
+  "schema_version": 1,
+  "description": "Sanitized raw measurements for the Q1/Q4 loopback comparison. Host, target address, and local paths are intentionally omitted.",
+  "settings": {
+    "transport": "HY2 over TLS/H3 to local Server; SOCKS TCP streams to TLS target",
+    "concurrency": 512,
+    "download_bytes_per_connection": 8388608,
+    "tcp_nodelay": true,
+    "full_verify": false,
+    "runs_per_cell": 5,
+    "warmups_per_cell": 2,
+    "cooldown_seconds_per_cell": 2,
+    "only_client_setting_changed": "QUIC connection pool: Q1 versus Q4",
+    "download_gib_per_measured_cell": 20,
+    "download_gib_per_warmup_cell": 8
+  },
+  "raw_measurements": [
+    {
+      "setting": "Q1",
+      "cell": "cell1",
+      "source_basename": "q1-cell1.jsonl",
+      "source_sha256": "adc09df6b6cad56a10d39106cd644800cca56ce5788a2ad582046ad724f640bd",
+      "measured_download_mbps": [
+        1209.186,
+        1173.11,
+        1184.712,
+        1190.838,
+        1187.221
+      ],
+      "cell_median_mbps": 1187.221
+    },
+    {
+      "setting": "Q1",
+      "cell": "cell2",
+      "source_basename": "q1-cell2.jsonl",
+      "source_sha256": "1fea8a9bac34ec91bfcf1914048310493fa8433a3ffa03bf46b72b685c32bb6f",
+      "measured_download_mbps": [
+        1149.769,
+        1172.135,
+        1152.956,
+        1141.19,
+        1158.804
+      ],
+      "cell_median_mbps": 1152.956
+    },
+    {
+      "setting": "Q4",
+      "cell": "cell1",
+      "source_basename": "q4-cell1.jsonl",
+      "source_sha256": "2709bf73ecde16dc780ac6f7533f451b0191f751c9429c2dc0772f32aa8ca964",
+      "measured_download_mbps": [
+        6539.481,
+        6612.719,
+        6597.143,
+        6621.522,
+        6613.26
+      ],
+      "cell_median_mbps": 6612.719
+    },
+    {
+      "setting": "Q4",
+      "cell": "cell2",
+      "source_basename": "q4-cell2.jsonl",
+      "source_sha256": "75ed724555f8c31f02bc1bda1787fd4cb8c286e19b67286d5538f97cbb9fa5eb",
+      "measured_download_mbps": [
+        6749.304,
+        6520.938,
+        6668.792,
+        6679.167,
+        6747.355
+      ],
+      "cell_median_mbps": 6679.167
+    }
+  ],
+  "server_cpu_measurements": {
+    "source_basename": "pool-cpu.txt",
+    "source_sha256": "54d059c638ebde32e87cdad172b78b6b54050caf02753d32442831d52751a00e",
+    "server_cpu_seconds_by_cell": {
+      "Q1_cell1": 750.9,
+      "Q4_cell1": 93.25,
+      "Q4_cell2": 91.64,
+      "Q1_cell2": 781.26
+    },
+    "window_includes": "two warmups, five measurements, and the 2 second cell cooldown",
+    "total_transferred_gib_per_setting_including_warmups": 56
+  },
+  "derived_results": {
+    "Q1": {
+      "pooled_median_mbps": 1172.6225,
+      "population_cv_percent": 1.730321904752001,
+      "server_cpu_seconds": 1532.16,
+      "server_cpu_seconds_per_gib": 27.36
+    },
+    "Q4": {
+      "pooled_median_mbps": 6617.391,
+      "population_cv_percent": 1.1023925625249296,
+      "server_cpu_seconds": 184.89,
+      "server_cpu_seconds_per_gib": 3.301607142857143
+    },
+    "Q4_over_Q1_goodput_ratio": 5.643240684875141,
+    "Q4_goodput_increase_percent": 464.3240684875141,
+    "Q4_server_cpu_per_gib_reduction_percent": 87.93
+  },
+  "artifacts": {
+    "server_source_revision": "7ebe671 (implementation matches parent 2995751)",
+    "server_release_binary_sha256": "3f9d3faccd587b6832b62154fab50c4e42b62c1e82c17b573b941e89e13b6730",
+    "client_source_revision": "155b379 (Chimera_Client master)",
+    "minimal_client_release_binary_sha256": "a9dfcc34f355d6e9a605e140ae52cba9cb00495c3da85693aa35bcb12c25a468",
+    "streaming_target_sha256": "60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b",
+    "generator_sha256": "a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25"
+  },
+  "separate_product_chunks_series": {
+    "status": "not part of the Q1/Q4 table; artifact identity and execution settings are not aligned",
+    "per_connection_download_mib": 16,
+    "measured_runs_per_jsonl": 1,
+    "warmups_per_jsonl": 0,
+    "cooldown_seconds_per_jsonl": 0,
+    "batches": [
+      {
+        "name": "initial",
+        "Q1_records": 2,
+        "Q1_min_mbps": 1464.398,
+        "Q1_max_mbps": 1517.831,
+        "Q4_records": 3,
+        "Q4_min_mbps": 9926.765,
+        "Q4_max_mbps": 10153.957
+      },
+      {
+        "name": "repeat",
+        "Q1_records": 6,
+        "Q1_min_mbps": 1404.219,
+        "Q1_max_mbps": 1490.181,
+        "Q4_records": 6,
+        "Q4_min_mbps": 9754.836,
+        "Q4_max_mbps": 10130.654
+      }
+    ],
+    "source_records": [
+      {
+        "batch": "initial",
+        "setting": "Q1",
+        "source_basename": "q1-c512-01-owned-chunks.jsonl",
+        "source_sha256": "87bf904bac823a82227c138ea630e0e8e0e106eada1c8999015043c518066980",
+        "download_mbps": 1517.831,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "initial",
+        "setting": "Q1",
+        "source_basename": "q1-c512-06-owned-chunks.jsonl",
+        "source_sha256": "8637c3454661e2caa5020b191dca967a537176dd1aad1c295841c864ddf8d575",
+        "download_mbps": 1464.398,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "initial",
+        "setting": "Q4",
+        "source_basename": "q4-c512-02-owned-chunks.jsonl",
+        "source_sha256": "d31deaed732398e048a1b06e864ffa06e8d037c9c4a44b7f043e5b21b7af0013",
+        "download_mbps": 10080.337,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "initial",
+        "setting": "Q4",
+        "source_basename": "q4-c512-05-owned-chunks.jsonl",
+        "source_sha256": "ab3aa9b264aebd87f73d79fe31d0591617eb76c0ad2ce655515e1c4877763fc9",
+        "download_mbps": 10153.957,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "initial",
+        "setting": "Q4",
+        "source_basename": "q4-c512-07-owned-chunks.jsonl",
+        "source_sha256": "457ea1e0b971034fc674a5edbfa6164db915bf366bace47b1c41748f1a3bdebd",
+        "download_mbps": 9926.765,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-01-owned-chunks.jsonl",
+        "source_sha256": "1501fc9d90d765eed7cb7272ce7e288c03635175d5589bfa33a8815e5aa981e2",
+        "download_mbps": 1490.181,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-06-owned-chunks.jsonl",
+        "source_sha256": "a0912ad024ff2e71d4a75cc60b814c032b2eb157b0ffda634a3ec2b4a28cb0bb",
+        "download_mbps": 1404.219,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-09-owned-chunks.jsonl",
+        "source_sha256": "f6d4e65d2625fc6bf7acb5bf8e2fe317d90fb0cd6c003687880608d46e773081",
+        "download_mbps": 1472.321,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-10-owned-chunks.jsonl",
+        "source_sha256": "2e2ecb99e3a8c27c2fa04c2885315d76c93fa5ddcddfca08a430960f002b8d0e",
+        "download_mbps": 1459.542,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-14-owned-chunks.jsonl",
+        "source_sha256": "a5065a260fca623a256a863e4d8819cb96a6aea3dc35ddc5ff3c14041c853986",
+        "download_mbps": 1458.686,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q1",
+        "source_basename": "q1-c512-17-owned-chunks.jsonl",
+        "source_sha256": "d6ffd63a41e9fe24f4e3f3307d7e2b4d07ed88516c3e10c80398e738ab81a8be",
+        "download_mbps": 1439.693,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-02-owned-chunks.jsonl",
+        "source_sha256": "b6c4d288fa32d80889acff40205eb96716ffc56209357aa58fa0f97929e45ac1",
+        "download_mbps": 10081.936,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-05-owned-chunks.jsonl",
+        "source_sha256": "499495bb8abfbf7860be771c61503719b955c34c36e1a2ba489388908d1ec457",
+        "download_mbps": 9987.192,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-07-owned-chunks.jsonl",
+        "source_sha256": "c10bd4f08b8ca2cb2899df3f279f15793af32f4e091ca414f12b6df71f1da712",
+        "download_mbps": 9754.836,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-12-owned-chunks.jsonl",
+        "source_sha256": "e1943a1f14738118e6500d6858a8d1a69e671ab2564b2af6e7ee8498b9da4164",
+        "download_mbps": 10130.654,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-15-owned-chunks.jsonl",
+        "source_sha256": "ac292c8e33fad68a597bc8485a557c01d122b943e9aef3425708dbca85195cc7",
+        "download_mbps": 10118.419,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      },
+      {
+        "batch": "repeat",
+        "setting": "Q4",
+        "source_basename": "q4-c512-16-owned-chunks.jsonl",
+        "source_sha256": "40141953689bd12cf136ddaec917b04900e0c4b70920087992e66950ba565434",
+        "download_mbps": 10019.642,
+        "per_connection_download_bytes": 16777216,
+        "measured_runs": 1,
+        "warmup_runs": 0,
+        "cooldown_seconds": 0
+      }
+    ]
+  },
+  "profile_source": {
+    "source_basename": "current-master-server.perf.data",
+    "sha256": "6505c6f92aaef46ad3fa736c5195052633ce6e3eb1cd55bdaada9a065cc508f8",
+    "bytes": 1807764,
+    "tool_version": "perf 7.3.8",
+    "user_space_cpu_cycle_samples": 10520,
+    "lost_samples": 0,
+    "review_note": "perf was not on PATH; the independent reviewer used Nix-store perf 7.3.8 to verify top-symbol shares from the local raw profile. The perf report header rounds the sample count to 10K, so the exact count 10,520 was not independently recounted."
+  }
+}

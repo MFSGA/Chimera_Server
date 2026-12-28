@@ -1,13 +1,13 @@
-use super::{RuntimeLifecycleState, RuntimeState};
+use super::{OutboundSummary, RuntimeLifecycleState, RuntimeState};
 use crate::{
     address::{BindLocation, NetLocation},
     config::{
         Transport,
         def::{PolicyConfig, PolicyLevelConfig, SystemPolicyConfig},
-        rule::BalancerConfig,
+        rule::{BalancerConfig, RoutingConfig, RuleConfig},
         server_config::{ServerConfig, ServerProxyConfig, SocksUserStore},
     },
-    routing_state::{OutboundObservation, RoutingState},
+    routing_state::{OutboundObservation, RoutingInput, RoutingState},
 };
 use std::{
     collections::HashMap,
@@ -124,14 +124,19 @@ async fn stopping_inbound_tasks_releases_listener_before_return() {
 fn data_plane_capability_observes_live_policy_updates() {
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     let data_plane = runtime.data_plane();
+    let traffic_policy = data_plane.traffic_policy();
     let handshake = data_plane.inbound_handshake_runtime();
     assert_eq!(
-        data_plane.xray_handshake_timeout_for_level(7),
+        traffic_policy.xray_handshake_timeout_for_level(7),
         Duration::from_secs(60)
     );
     assert_eq!(
         handshake.xray_handshake_timeout_for_level(7),
         Duration::from_secs(60)
+    );
+    assert_eq!(
+        traffic_policy.xray_connection_idle_timeout_for_level(7),
+        Duration::from_secs(300)
     );
 
     let mut levels = HashMap::new();
@@ -139,6 +144,8 @@ fn data_plane_capability_observes_live_policy_updates() {
         7,
         Some(PolicyLevelConfig {
             handshake: Some(5),
+            connection_idle: Some(11),
+            stats_user_uplink: true,
             ..PolicyLevelConfig::default()
         }),
     );
@@ -148,12 +155,66 @@ fn data_plane_capability_observes_live_policy_updates() {
     }));
 
     assert_eq!(
-        data_plane.xray_handshake_timeout_for_level(7),
+        traffic_policy.xray_handshake_timeout_for_level(7),
         Duration::from_secs(5)
     );
     assert_eq!(
         handshake.xray_handshake_timeout_for_level(7),
         Duration::from_secs(5)
+    );
+    assert_eq!(
+        traffic_policy.xray_connection_idle_timeout_for_level(7),
+        Duration::from_secs(11)
+    );
+    assert!(traffic_policy.policy_user_stats(7).uplink);
+}
+
+#[test]
+fn outbound_routing_capability_observes_live_route_publication() {
+    let outbound = |tag: &str| OutboundSummary {
+        tag: tag.to_string(),
+        protocol: "freedom".to_string(),
+        proxy_settings_type: None,
+        proxy_settings_value: None,
+        sender_settings_type: None,
+        sender_settings_value: None,
+    };
+    let runtime =
+        RuntimeState::new(Vec::new(), vec![outbound("direct"), outbound("blocked")]);
+    let routing = runtime.data_plane().outbound_routing();
+    let input = RoutingInput {
+        inbound_tag: "route-me".to_string(),
+        ..RoutingInput::default()
+    };
+
+    assert_eq!(
+        routing
+            .select_outbound_checked(&input)
+            .expect("default outbound should be selected")
+            .expect("runtime has an outbound")
+            .tag,
+        "direct"
+    );
+
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![RuleConfig {
+                inbound_tag: vec!["route-me".to_string()],
+                outbound_tag: Some("blocked".to_string()),
+                ..RuleConfig::default()
+            }],
+            ..RoutingConfig::default()
+        }))
+        .expect("route config should compile"),
+    );
+
+    assert_eq!(
+        routing
+            .select_outbound_checked(&input)
+            .expect("published route should resolve")
+            .expect("route should select an outbound")
+            .tag,
+        "blocked"
     );
 }
 

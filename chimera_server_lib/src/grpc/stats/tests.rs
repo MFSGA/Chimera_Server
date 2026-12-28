@@ -64,6 +64,29 @@ fn parse_traffic_counter_preserves_scope_key_and_terminal_direction() {
     assert!(parse_traffic_counter("unknown>>>edge>>>traffic>>>uplink").is_none());
 }
 
+#[test]
+fn stale_counter_reset_snapshot_cannot_move_baseline_backwards() {
+    let reset = StatsReset::default();
+
+    assert_eq!(reset.reset("user>>>alice>>>traffic>>>uplink", 100), 100);
+    assert_eq!(reset.reset("user>>>alice>>>traffic>>>uplink", 150), 50);
+    assert_eq!(reset.reset("user>>>alice>>>traffic>>>uplink", 100), 0);
+    assert_eq!(reset.read("user>>>alice>>>traffic>>>uplink"), 150);
+    assert_eq!(reset.reset("user>>>alice>>>traffic>>>uplink", 150), 0);
+}
+
+#[test]
+fn user_stats_read_clamps_stale_counter_snapshot_to_zero() {
+    let service = StatsServiceImpl::new();
+    let user = unique_tag("user");
+    let name = format!("user>>>{user}>>>traffic>>>uplink");
+    assert_eq!(service.reset.reset(&name, 150), 150);
+
+    let totals = HashMap::from([(user.clone(), (100, 60))]);
+    assert_eq!(service.user_traffic_value(&totals, &user, true, false), 0);
+    assert_eq!(service.reset.read(&name), 150);
+}
+
 #[tokio::test]
 async fn registered_identity_is_visible_before_first_transfer() {
     let service = StatsServiceImpl::new();
@@ -293,7 +316,10 @@ fn stats_single_counter_query_probe() {
         "user>>>{}>>>traffic>>>uplink",
         users.last().expect("at least one probe user")
     );
-    assert_eq!(service.current_stats()[&counter_name], INBOUND_COUNT as i64);
+    assert_eq!(
+        service.current_stats().collect::<HashMap<_, _>>()[&counter_name],
+        INBOUND_COUNT as i64
+    );
     assert_eq!(
         service.get_stat_value(&counter_name, false),
         Some(INBOUND_COUNT as i64)
@@ -301,7 +327,7 @@ fn stats_single_counter_query_probe() {
 
     let started = Instant::now();
     for _ in 0..ITERATIONS {
-        let current_stats = service.current_stats();
+        let current_stats = service.current_stats().collect::<HashMap<_, _>>();
         let value = current_stats
             .get(&counter_name)
             .copied()
@@ -968,7 +994,7 @@ async fn get_users_stats_without_traffic_probe() {
     for _ in 0..ITERATIONS {
         // This recreates the unconditional full-snapshot work performed by
         // the previous GetUsersStats implementation when traffic was omitted.
-        black_box(service.current_stats());
+        black_box(service.current_stats().collect::<HashMap<_, _>>());
         let response = service
             .get_users_stats(request())
             .await
@@ -1003,7 +1029,7 @@ async fn get_users_stats_without_traffic_probe() {
 
     let started = Instant::now();
     for _ in 0..ITERATIONS {
-        black_box(service.current_stats());
+        black_box(service.current_stats().collect::<HashMap<_, _>>());
     }
     let full_snapshot_elapsed = started.elapsed();
 

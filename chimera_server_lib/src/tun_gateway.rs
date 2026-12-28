@@ -9,7 +9,7 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -27,27 +27,33 @@ use crate::{
         tcp::tcp_handler::{TcpServerConnectionContext, TcpServerHandler},
     },
     runtime::DataPlaneRuntime,
+    server::ServiceFailureNotifier,
     session::dispatcher::process_stream_with_context,
+};
+#[cfg(feature = "xray-tun")]
+use chimera_tun_linux::TunInterfaceAddress;
+use chimera_tun_linux::{
+    IpPrefix, ManagedTunAddresses, ManagedTunRouting, ManagedTunSystemRoutes,
+    TunNetlinkError,
+};
+#[cfg(any(feature = "tun-gateway", test))]
+use chimera_tun_linux::{
+    configure_ipv6_tun_address, install_tun_routing_until_cancelled,
+};
+#[cfg(feature = "xray-tun")]
+use chimera_tun_linux::{
+    install_xray_tun_addresses_until_cancelled,
+    install_xray_tun_system_routes_until_cancelled,
 };
 #[cfg(feature = "xray-tun")]
 use rand::RngExt as _;
 use tokio::task::JoinHandle;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Semaphore,
+    sync::{Semaphore, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 use watfaq_netstack::{NetStack, Packet, TcpStream};
-
-mod system;
-
-use system::{ManagedTunAddresses, ManagedTunRouting, ManagedTunSystemRoutes};
-#[cfg(any(feature = "tun-gateway", test))]
-use system::{
-    TunIpv6AddressConfigureError, configure_ipv6_tun_address, install_tun_routing,
-};
-#[cfg(feature = "xray-tun")]
-use system::{install_xray_tun_addresses, install_xray_tun_system_routes};
 
 #[cfg(test)]
 const NETSTACK_MTU: usize = 1500;
@@ -67,37 +73,6 @@ const MAX_MANAGED_TUN_PREFIXES: usize = 128;
 const DEFAULT_TUN_ROUTE_TABLE: u32 = 10_001;
 #[cfg(any(feature = "tun-gateway", test))]
 const DEFAULT_TUN_ROUTE_RULE_PRIORITY: u32 = 10_001;
-
-#[cfg(any(feature = "tun-gateway", feature = "xray-tun", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum IpPrefix {
-    V4(Ipv4Addr, u8),
-    V6(Ipv6Addr, u8),
-}
-
-#[cfg(any(feature = "tun-gateway", test))]
-impl IpPrefix {
-    fn contains(self, address: IpAddr) -> bool {
-        match (self, address) {
-            (Self::V4(network, prefix), IpAddr::V4(address)) => {
-                let mask = u32::MAX << (32 - prefix);
-                u32::from(network) == u32::from(address) & mask
-            }
-            (Self::V6(network, prefix), IpAddr::V6(address)) => {
-                let mask = u128::MAX << (128 - prefix);
-                u128::from(network) == u128::from(address) & mask
-            }
-            _ => false,
-        }
-    }
-
-    fn family(self) -> u8 {
-        match self {
-            Self::V4(..) => 4,
-            Self::V6(..) => 6,
-        }
-    }
-}
 
 #[cfg(any(feature = "tun-gateway", test))]
 fn parse_managed_prefix(value: &str, field: &str) -> Result<IpPrefix, String> {
@@ -184,6 +159,57 @@ impl std::error::Error for TunDeviceCreateError {
 }
 
 #[cfg(any(feature = "tun-gateway", test))]
+#[derive(Debug)]
+struct TunIpv6AddressConfigureError {
+    device_name: String,
+    address: Ipv6Addr,
+    prefix_len: u8,
+    source: std::io::Error,
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl TunIpv6AddressConfigureError {
+    fn new(
+        device_name: String,
+        address: Ipv6Addr,
+        prefix_len: u8,
+        source: std::io::Error,
+    ) -> Self {
+        Self {
+            device_name,
+            address,
+            prefix_len,
+            source,
+        }
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl std::fmt::Display for TunIpv6AddressConfigureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "failed to configure tunGateway IPv6 address {}/{} on {}: {}",
+            self.address, self.prefix_len, self.device_name, self.source
+        )
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+impl std::error::Error for TunIpv6AddressConfigureError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn map_tun_netlink_error(error: TunNetlinkError) -> Error {
+    match error {
+        TunNetlinkError::InvalidConfig(message) => Error::InvalidConfig(message),
+        TunNetlinkError::Io(error) => Error::Io(error),
+    }
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
 #[derive(Debug, Clone)]
 pub(crate) struct TunGatewayPlan {
     name: String,
@@ -207,12 +233,6 @@ use crate::{
     config::def::{InboudItem, XrayTunConfig},
     config::server_config::collect_sniffing_config,
 };
-
-#[derive(Debug, Clone, Copy)]
-struct TunInterfaceAddress {
-    address: IpAddr,
-    prefix_len: u8,
-}
 
 #[cfg(feature = "xray-tun")]
 #[derive(Debug, Clone)]
@@ -676,66 +696,178 @@ fn parse_ipv6_interface_address(value: &str) -> Result<(Ipv6Addr, u8), String> {
     Ok((address, prefix_len))
 }
 
+#[derive(Default)]
+struct TunManagedResources {
+    routing: Option<ManagedTunRouting>,
+    addresses: Option<ManagedTunAddresses>,
+    system_routes: Option<ManagedTunSystemRoutes>,
+    failure_notifier: Option<ServiceFailureNotifier>,
+    #[cfg(test)]
+    cleanup_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
 pub(crate) struct TunGatewayTask {
-    pub(crate) task: JoinHandle<Result<(), Error>>,
+    pub(crate) task: JoinHandle<Result<TunOwnerExit, Error>>,
     pub(crate) cancellation: CancellationToken,
+    pub(crate) readiness: oneshot::Receiver<Result<(), Error>>,
+    pub(crate) label: String,
+    pub(crate) completion: Arc<Mutex<bool>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunOwnerExit {
+    // The packet loop observed its cancellation token before cleanup.
+    Cancelled,
+    // The startup error was already delivered to the readiness receiver.
+    StartupFailed,
+}
+
+struct TunOwnerCompletionGuard(Arc<Mutex<bool>>);
+
+impl Drop for TunOwnerCompletionGuard {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    }
+}
+
+pub(crate) fn spawn_tun_owner<F, Fut>(
+    build: F,
+) -> (JoinHandle<Result<TunOwnerExit, Error>>, Arc<Mutex<bool>>)
+where
+    F: FnOnce(Arc<Mutex<bool>>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<TunOwnerExit, Error>> + Send + 'static,
+{
+    let completion = Arc::new(Mutex::new(false));
+    let owner_completion = completion.clone();
+    let task = tokio::spawn(async move {
+        let _guard = TunOwnerCompletionGuard(owner_completion.clone());
+        build(owner_completion).await
+    });
+    (task, completion)
+}
+
+fn report_tun_startup_failure(
+    readiness: oneshot::Sender<Result<(), Error>>,
+    error: Error,
+) -> Result<TunOwnerExit, Error> {
+    match readiness.send(Err(error)) {
+        Ok(()) => Ok(TunOwnerExit::StartupFailed),
+        Err(Err(error)) => {
+            tracing::error!(%error, "TUN startup failed after its readiness receiver closed");
+            Err(error)
+        }
+        Err(Ok(())) => unreachable!("only an error is sent here"),
+    }
 }
 
 #[cfg(any(feature = "tun-gateway", test))]
-pub(crate) async fn start_server(
+pub(crate) fn start_server(
     plan: TunGatewayPlan,
     runtime: DataPlaneRuntime,
-) -> Result<TunGatewayTask, Error> {
-    let mut config = tun::Configuration::default();
-    config
-        .tun_name(&plan.name)
-        .address(plan.address)
-        .netmask(prefix_netmask(plan.prefix_len))
-        .mtu(plan.mtu as u16)
-        .layer(tun::Layer::L3)
-        .up();
-    config.platform_config(|platform| {
-        platform.ensure_root_privileges(true);
+    notifier: ServiceFailureNotifier,
+) -> TunGatewayTask {
+    let label = format!("tunGateway {}", plan.name);
+    let cancellation = CancellationToken::new();
+    let (sender, readiness) = oneshot::channel();
+    let owner_cancellation = cancellation.clone();
+    let (task, completion) = spawn_tun_owner(move |completion| {
+        run_gateway_owner(
+            plan,
+            runtime,
+            owner_cancellation,
+            sender,
+            completion,
+            notifier,
+        )
     });
-
-    let device = tun::create_as_async(&config).map_err(|error| {
-        let error = std::io::Error::from(error);
-        let error_kind = error.kind();
-        tracing::error!(
-            tun_name = %plan.name,
-            error_kind = ?error_kind,
-            raw_os_error = ?error.raw_os_error(),
-            %error,
-            "failed to create Linux site-to-site TUN device"
-        );
-        Error::Io(std::io::Error::new(
-            error_kind,
-            TunDeviceCreateError {
-                device_kind: "tunGateway",
-                device_name: plan.name.clone(),
-                source: error,
-            },
-        ))
-    })?;
-    if let Some((address, prefix_len)) = plan.ipv6_address {
-        configure_ipv6_tun_address(&plan.name, address, prefix_len)
-            .await
-            .map_err(|source| {
-                tracing::error!(
-                    tun_name = %plan.name,
-                    ipv6_address = %format_args!("{address}/{prefix_len}"),
-                    %source,
-                    "failed to configure Linux site-to-site TUN IPv6 address"
-                );
-                Error::Io(std::io::Error::other(TunIpv6AddressConfigureError::new(
-                    plan.name.clone(),
-                    address,
-                    prefix_len,
-                    source,
-                )))
-            })?;
+    TunGatewayTask {
+        task,
+        cancellation,
+        readiness,
+        label,
+        completion,
     }
-    let managed_routing = install_tun_routing(&plan).await?;
+}
+
+#[cfg(any(feature = "tun-gateway", test))]
+async fn run_gateway_owner(
+    plan: TunGatewayPlan,
+    runtime: DataPlaneRuntime,
+    cancellation: CancellationToken,
+    readiness: oneshot::Sender<Result<(), Error>>,
+    completion: Arc<Mutex<bool>>,
+    notifier: ServiceFailureNotifier,
+) -> Result<TunOwnerExit, Error> {
+    let setup: Result<_, Error> = async {
+        let mut config = tun::Configuration::default();
+        config
+            .tun_name(&plan.name)
+            .address(plan.address)
+            .netmask(prefix_netmask(plan.prefix_len))
+            .mtu(plan.mtu as u16)
+            .layer(tun::Layer::L3)
+            .up();
+        config.platform_config(|platform| {
+            platform.ensure_root_privileges(true);
+        });
+
+        let device = tun::create_as_async(&config).map_err(|error| {
+            let error = std::io::Error::from(error);
+            let error_kind = error.kind();
+            tracing::error!(
+                tun_name = %plan.name,
+                error_kind = ?error_kind,
+                raw_os_error = ?error.raw_os_error(),
+                %error,
+                "failed to create Linux site-to-site TUN device"
+            );
+            Error::Io(std::io::Error::new(
+                error_kind,
+                TunDeviceCreateError {
+                    device_kind: "tunGateway",
+                    device_name: plan.name.clone(),
+                    source: error,
+                },
+            ))
+        })?;
+        if let Some((address, prefix_len)) = plan.ipv6_address {
+            configure_ipv6_tun_address(&plan.name, address, prefix_len)
+                .await
+                .map_err(|source| {
+                    tracing::error!(
+                        tun_name = %plan.name,
+                        ipv6_address = %format_args!("{address}/{prefix_len}"),
+                        %source,
+                        "failed to configure Linux site-to-site TUN IPv6 address"
+                    );
+                    Error::Io(std::io::Error::other(
+                        TunIpv6AddressConfigureError::new(
+                            plan.name.clone(),
+                            address,
+                            prefix_len,
+                            source,
+                        ),
+                    ))
+                })?;
+        }
+        let managed_routing = install_tun_routing_until_cancelled(
+            &plan.name,
+            plan.route_input_interface.as_deref(),
+            &plan.routes,
+            &plan.route_from,
+            plan.route_table,
+            plan.route_rule_priority,
+            &cancellation,
+        )
+        .await
+        .map_err(map_tun_netlink_error)?;
+        Ok((device, managed_routing))
+    }
+    .await;
+    let (device, managed_routing) = match setup {
+        Ok(result) => result,
+        Err(error) => return report_tun_startup_failure(readiness, error),
+    };
     tracing::info!(
         tun_name = %plan.name,
         address = %format_args!("{}/{}", plan.address, plan.prefix_len),
@@ -751,24 +883,61 @@ pub(crate) async fn start_server(
         route_rule_priority = plan.route_rule_priority,
         "starting Linux site-to-site TUN gateway"
     );
-    let cancellation = CancellationToken::new();
-    let task = tokio::spawn(run_server_with_routing(
+    run_server_with_routing(
         device,
         plan.forwarding_plan(),
         runtime,
-        cancellation.clone(),
-        managed_routing,
-        None,
-        None,
-    ));
-    Ok(TunGatewayTask { task, cancellation })
+        cancellation,
+        TunManagedResources {
+            routing: managed_routing,
+            failure_notifier: Some(notifier),
+            ..Default::default()
+        },
+        Some(readiness),
+        Some(completion),
+    )
+    .await
 }
 
 #[cfg(feature = "xray-tun")]
-pub(crate) async fn start_xray_tun_server(
+pub(crate) fn start_xray_tun_server(
     plan: XrayTunPlan,
     runtime: DataPlaneRuntime,
-) -> Result<TunGatewayTask, Error> {
+    notifier: ServiceFailureNotifier,
+) -> TunGatewayTask {
+    let label = format!("Xray TUN {}", plan.name);
+    let cancellation = CancellationToken::new();
+    let (sender, readiness) = oneshot::channel();
+    let owner_cancellation = cancellation.clone();
+    let (task, completion) = spawn_tun_owner(move |completion| {
+        run_xray_tun_owner(
+            plan,
+            runtime,
+            owner_cancellation,
+            sender,
+            completion,
+            notifier,
+        )
+    });
+    TunGatewayTask {
+        task,
+        cancellation,
+        readiness,
+        label,
+        completion,
+    }
+}
+
+#[cfg(feature = "xray-tun")]
+async fn run_xray_tun_owner(
+    plan: XrayTunPlan,
+    runtime: DataPlaneRuntime,
+    cancellation: CancellationToken,
+    readiness: oneshot::Sender<Result<(), Error>>,
+    completion: Arc<Mutex<bool>>,
+    notifier: ServiceFailureNotifier,
+) -> Result<TunOwnerExit, Error> {
+    let setup: Result<_, Error> = async {
     if plan
         .system_routes
         .iter()
@@ -809,17 +978,38 @@ pub(crate) async fn start_xray_tun_server(
             },
         ))
     })?;
-    let addresses = install_xray_tun_addresses(&plan).await?;
-    let system_routes = match install_xray_tun_system_routes(&plan).await {
+    let addresses = install_xray_tun_addresses_until_cancelled(
+        &plan.name, &plan.gateway, &cancellation,
+    )
+        .await
+        .map_err(map_tun_netlink_error)?;
+    let system_routes = match install_xray_tun_system_routes_until_cancelled(
+        &plan.name,
+        &plan.system_routes,
+        &cancellation,
+    )
+    .await
+    {
         Ok(routes) => routes,
         Err(error) => {
+                let error = map_tun_netlink_error(error);
             if let Some(addresses) = addresses
                 && let Err(cleanup_error) = addresses.remove().await
             {
                 tracing::error!(%cleanup_error, "failed to roll back Xray TUN addresses after route setup error");
+                    return Err(combine_tun_cleanup_failure(
+                        error,
+                        Error::Io(cleanup_error),
+                    ));
             }
-            return Err(error);
+                return Err(error);
         }
+    };
+        Ok((device, addresses, system_routes))
+    }.await;
+    let (device, addresses, system_routes) = match setup {
+        Ok(result) => result,
+        Err(error) => return report_tun_startup_failure(readiness, error),
     };
     tracing::info!(
         tun_name = %plan.name,
@@ -830,17 +1020,21 @@ pub(crate) async fn start_xray_tun_server(
         "starting Linux Xray TUN inbound"
     );
 
-    let cancellation = CancellationToken::new();
-    let task = tokio::spawn(run_server_with_routing(
+    run_server_with_routing(
         device,
         plan.forwarding_plan(),
         runtime,
-        cancellation.clone(),
-        None,
-        addresses,
-        system_routes,
-    ));
-    Ok(TunGatewayTask { task, cancellation })
+        cancellation,
+        TunManagedResources {
+            addresses,
+            system_routes,
+            failure_notifier: Some(notifier),
+            ..Default::default()
+        },
+        Some(readiness),
+        Some(completion),
+    )
+    .await
 }
 
 #[cfg(any(feature = "tun-gateway", test))]
@@ -860,11 +1054,12 @@ async fn run_server<D: PacketDevice + 'static>(
         plan.forwarding_plan(),
         runtime,
         cancellation,
-        None,
+        TunManagedResources::default(),
         None,
         None,
     )
     .await
+    .map(|_| ())
 }
 
 #[cfg(all(test, feature = "xray-tun"))]
@@ -874,8 +1069,17 @@ async fn run_forwarding_server<D: PacketDevice + 'static>(
     runtime: DataPlaneRuntime,
     cancellation: CancellationToken,
 ) -> Result<(), Error> {
-    run_server_with_routing(device, plan, runtime, cancellation, None, None, None)
-        .await
+    run_server_with_routing(
+        device,
+        plan,
+        runtime,
+        cancellation,
+        TunManagedResources::default(),
+        None,
+        None,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn run_server_with_routing<D: PacketDevice + 'static>(
@@ -883,19 +1087,37 @@ async fn run_server_with_routing<D: PacketDevice + 'static>(
     plan: TunForwardingPlan,
     runtime: DataPlaneRuntime,
     cancellation: CancellationToken,
-    managed_routing: Option<ManagedTunRouting>,
-    managed_addresses: Option<ManagedTunAddresses>,
-    managed_system_routes: Option<ManagedTunSystemRoutes>,
-) -> Result<(), Error> {
+    mut resources: TunManagedResources,
+    readiness: Option<oneshot::Sender<Result<(), Error>>>,
+    completion: Option<Arc<Mutex<bool>>>,
+) -> Result<TunOwnerExit, Error> {
     use futures::{SinkExt, StreamExt};
 
-    let (stack, mut tcp_listener, udp_socket) =
-        if plan.accept_invalid_ipv4_icmp_echo_checksum {
-            NetStack::new_with_mtu_xray_tun_compat(plan.mtu)
-        } else {
-            NetStack::new_with_mtu(plan.mtu)
+    let stack = if plan.accept_invalid_ipv4_icmp_echo_checksum {
+        NetStack::new_with_mtu_xray_tun_compat(plan.mtu)
+    } else {
+        NetStack::new_with_mtu(plan.mtu)
+    };
+    let (stack, mut tcp_listener, udp_socket) = match stack {
+        Ok(stack) => stack,
+        Err(error) => {
+            let result = cleanup_managed_tun_resources(
+                &plan.inbound_tag,
+                resources,
+                Some(Error::Io(error)),
+            )
+            .await;
+            return match (readiness, result) {
+                (Some(readiness), Err(error)) => {
+                    report_tun_startup_failure(readiness, error)
+                }
+                (None, Err(error)) => Err(error),
+                (_, Ok(())) => Err(Error::Io(std::io::Error::other(
+                    "TUN initialization failure was unexpectedly lost",
+                ))),
+            };
         }
-        .map_err(Error::Io)?;
+    };
     let (mut packet_sink, mut packet_stream) = stack.split();
     let (mut udp_reader, udp_writer) = udp_socket.split();
     let udp_reply: NetstackUdpReply =
@@ -935,6 +1157,16 @@ async fn run_server_with_routing<D: PacketDevice + 'static>(
     let udp_failures = AtomicUsize::new(0);
     let mut packet_buffer = vec![0; plan.mtu];
     let mut first_tcp_payload_packet_logged = false;
+
+    // Publication happens only after the packet engine and forwarding state
+    // exist. A dropped startup receiver leaves this owner responsible for cleanup.
+    if let Some(readiness) = readiness {
+        if cancellation.is_cancelled() {
+            drop(readiness);
+        } else if readiness.send(Ok(())).is_err() {
+            cancellation.cancel();
+        }
+    }
 
     let mut terminal_error = loop {
         tokio::select! {
@@ -1099,6 +1331,23 @@ async fn run_server_with_routing<D: PacketDevice + 'static>(
         }
     };
 
+    // A terminal forwarding failure makes the owner unavailable immediately,
+    // even if draining its packet engine or netlink resources takes time.
+    if let Some(error) = &terminal_error {
+        if let Some(completion) = completion {
+            *completion.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        }
+        if let Some(mut notifier) = resources.failure_notifier.take() {
+            notifier.notify(error);
+        }
+    }
+
+    #[cfg(test)]
+    if let Some((entered, release)) = resources.cleanup_gate.take() {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+
     // Stop the QUIC SNI timeout workers before draining forwarding state.
     udp_forwarder.shutdown().await;
 
@@ -1109,48 +1358,69 @@ async fn run_server_with_routing<D: PacketDevice + 'static>(
             %error,
             "TUN TCP packet engine failed to shut down cleanly"
         );
-        if terminal_error.is_none() {
-            terminal_error = Some(Error::Io(error));
-        }
+        record_tun_cleanup_error(&mut terminal_error, Error::Io(error));
     }
 
+    cleanup_managed_tun_resources(&plan.inbound_tag, resources, terminal_error)
+        .await
+        .map(|()| TunOwnerExit::Cancelled)
+}
+
+fn combine_tun_cleanup_failure(primary: Error, cleanup: Error) -> Error {
+    Error::Io(std::io::Error::other(format!(
+        "{primary}; TUN resource cleanup failed: {cleanup}"
+    )))
+}
+
+fn record_tun_cleanup_error(terminal_error: &mut Option<Error>, cleanup: Error) {
+    *terminal_error = Some(match terminal_error.take() {
+        Some(primary) => combine_tun_cleanup_failure(primary, cleanup),
+        None => cleanup,
+    });
+}
+
+async fn cleanup_managed_tun_resources(
+    inbound_tag: &str,
+    resources: TunManagedResources,
+    mut terminal_error: Option<Error>,
+) -> Result<(), Error> {
+    let TunManagedResources {
+        routing: managed_routing,
+        addresses: managed_addresses,
+        system_routes: managed_system_routes,
+        ..
+    } = resources;
     if let Some(managed_system_routes) = managed_system_routes
         && let Err(error) = managed_system_routes.remove().await
     {
         tracing::error!(
-            inbound_tag = %plan.inbound_tag,
+            inbound_tag = %inbound_tag,
             %error,
-            "failed to remove Xray TUN system routes during shutdown"
+            "failed to remove Xray TUN system routes during cleanup"
         );
-        if terminal_error.is_none() {
-            terminal_error = Some(Error::Io(error));
-        }
+        record_tun_cleanup_error(&mut terminal_error, Error::Io(error));
     }
 
     if let Some(managed_routing) = managed_routing
         && let Err(error) = managed_routing.remove().await
     {
         tracing::error!(
-            inbound_tag = %plan.inbound_tag,
+            inbound_tag = %inbound_tag,
             %error,
-            "failed to remove managed TUN routes during shutdown"
+            "failed to remove managed TUN routes during cleanup"
         );
-        if terminal_error.is_none() {
-            terminal_error = Some(Error::Io(error));
-        }
+        record_tun_cleanup_error(&mut terminal_error, Error::Io(error));
     }
 
     if let Some(managed_addresses) = managed_addresses
         && let Err(error) = managed_addresses.remove().await
     {
         tracing::error!(
-            inbound_tag = %plan.inbound_tag,
+            inbound_tag = %inbound_tag,
             %error,
-            "failed to remove Xray TUN gateway addresses during shutdown"
+            "failed to remove Xray TUN gateway addresses during cleanup"
         );
-        if terminal_error.is_none() {
-            terminal_error = Some(Error::Io(error));
-        }
+        record_tun_cleanup_error(&mut terminal_error, Error::Io(error));
     }
 
     terminal_error.map_or(Ok(()), Err)
@@ -1483,40 +1753,6 @@ mod tests {
         assert_eq!(plan.mtu, 1500);
         assert!(plan.gateway.is_empty());
         assert_eq!(plan.user_level, 0);
-    }
-
-    #[cfg(feature = "xray-tun")]
-    #[test]
-    fn xray_tun_auto_routes_use_main_table_and_xray_metric() {
-        use rtnetlink::packet_route::{AddressFamily, route::RouteAttribute};
-
-        let route = system::build_xray_system_route(
-            IpPrefix::V4("192.0.2.0".parse().unwrap(), 24),
-            42,
-        );
-        assert_eq!(route.header.address_family, AddressFamily::Inet);
-        assert_eq!(route.header.table, 254);
-        assert_eq!(route.header.destination_prefix_length, 24);
-        assert!(route.attributes.contains(&RouteAttribute::Destination(
-            rtnetlink::packet_route::route::RouteAddress::Inet(
-                "192.0.2.0".parse().unwrap()
-            )
-        )));
-        assert!(route.attributes.contains(&RouteAttribute::Oif(42)));
-        assert!(route.attributes.contains(&RouteAttribute::Priority(1)));
-
-        let default_route = system::build_xray_system_route(
-            IpPrefix::V6(Ipv6Addr::UNSPECIFIED, 0),
-            43,
-        );
-        assert_eq!(default_route.header.address_family, AddressFamily::Inet6);
-        assert_eq!(default_route.header.destination_prefix_length, 0);
-        assert!(default_route.attributes.contains(&RouteAttribute::Oif(43)));
-        assert!(
-            default_route
-                .attributes
-                .contains(&RouteAttribute::Priority(1))
-        );
     }
 
     #[cfg(feature = "xray-tun")]
@@ -1935,6 +2171,26 @@ mod tests {
         }
     }
 
+    struct GatedFailTun {
+        fail: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PacketDevice for GatedFailTun {
+        async fn recv(&self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            let fail = self.fail.lock().await.take().unwrap();
+            fail.await.unwrap();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "injected TUN device read failure",
+            ))
+        }
+
+        async fn send(&self, _buffer: &[u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
     struct DropAwareTun {
         started: Mutex<Option<oneshot::Sender<()>>>,
         dropped: Option<oneshot::Sender<()>>,
@@ -1993,6 +2249,403 @@ mod tests {
             .await
             .expect("TUN device was not dropped after task shutdown")
             .expect("TUN drop notification sender was lost");
+    }
+
+    #[test]
+    fn tun_cleanup_error_retains_existing_terminal_failure() {
+        let mut error = Some(Error::Io(std::io::Error::other(
+            "injected TUN device read failure",
+        )));
+        record_tun_cleanup_error(
+            &mut error,
+            Error::Io(std::io::Error::other(
+                "injected packet engine shutdown failure",
+            )),
+        );
+        let message = error.expect("both failures must be returned").to_string();
+        assert!(message.contains("injected TUN device read failure"));
+        assert!(message.contains("injected packet engine shutdown failure"));
+    }
+
+    #[tokio::test]
+    async fn failed_packet_device_blocks_startup_publication_during_cleanup() {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (cleanup_tx, cleanup_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        let forwarding_runtime = runtime.data_plane();
+        let plan = TunGatewayPlan::try_from(config())
+            .unwrap()
+            .forwarding_plan();
+        let cancellation = CancellationToken::new();
+        let owner_cancellation = cancellation.clone();
+        let (owner, completion) = spawn_tun_owner(move |completion| async move {
+            let result = run_server_with_routing(
+                FailingTun,
+                plan,
+                forwarding_runtime,
+                owner_cancellation,
+                TunManagedResources {
+                    cleanup_gate: Some((cleanup_tx, release_rx)),
+                    ..Default::default()
+                },
+                Some(ready_tx),
+                Some(completion),
+            )
+            .await;
+            let _ = finished_tx.send(());
+            result
+        });
+        ready_rx
+            .await
+            .unwrap()
+            .expect("packet stack starts before device failure");
+        cleanup_rx
+            .await
+            .expect("owner reached cleanup after device failure");
+        assert!(!crate::server::test_publish_tun_owner(
+            &runtime,
+            owner,
+            cancellation,
+            completion,
+        ));
+        assert_ne!(runtime.lifecycle_state().as_str(), "running");
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(1), finished_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_tun_failure_invalidates_readiness_before_cleanup_finishes() {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (fail_tx, fail_rx) = oneshot::channel();
+        let (cleanup_tx, cleanup_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        let forwarding_runtime = runtime.data_plane();
+        let (notifier, fault) = ServiceFailureNotifier::new(runtime.clone());
+        let plan = TunGatewayPlan::try_from(config())
+            .unwrap()
+            .forwarding_plan();
+        let cancellation = CancellationToken::new();
+        let (owner, _completion) = spawn_tun_owner(move |completion| async move {
+            run_server_with_routing(
+                GatedFailTun {
+                    fail: Mutex::new(Some(fail_rx)),
+                },
+                plan,
+                forwarding_runtime,
+                cancellation,
+                TunManagedResources {
+                    failure_notifier: Some(notifier),
+                    cleanup_gate: Some((cleanup_tx, release_rx)),
+                    ..Default::default()
+                },
+                Some(ready_tx),
+                Some(completion),
+            )
+            .await
+        });
+        ready_rx.await.unwrap().unwrap();
+        assert!(runtime.mark_running());
+        assert!(runtime.is_ready());
+        fail_tx.send(()).unwrap();
+        cleanup_rx.await.expect("owner entered cleanup");
+        assert!(
+            !runtime.is_ready(),
+            "fault must invalidate readiness before cleanup completes"
+        );
+        assert!(
+            fault
+                .await
+                .unwrap()
+                .contains("injected TUN device read failure")
+        );
+        assert!(
+            !owner.is_finished(),
+            "cleanup is still deliberately blocked"
+        );
+        release_tx.send(()).unwrap();
+        assert!(owner.await.unwrap().is_err());
+    }
+
+    #[cfg(feature = "xray-tun")]
+    #[tokio::test]
+    #[ignore = "requires unprivileged Linux user/network namespaces and iproute2"]
+    async fn netstack_initialization_failure_removes_managed_resources() {
+        use std::{os::unix::fs::MetadataExt, process::Command};
+
+        if std::env::var("CHIMERA_TUN_ISOLATED_NETNS_TEST").as_deref() != Ok("1") {
+            let parent_namespace = std::fs::metadata("/proc/self/ns/net")
+                .expect("parent network namespace")
+                .ino();
+            let status = Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net"])
+                .arg(std::env::current_exe().expect("test executable"))
+                .args([
+                    "tun_gateway::tests::netstack_initialization_failure_removes_managed_resources",
+                    "--ignored", "--exact", "--nocapture",
+                ])
+                .env("CHIMERA_TUN_ISOLATED_NETNS_TEST", "1")
+                .env("CHIMERA_TUN_PARENT_NETNS_INODE", parent_namespace.to_string())
+                .status()
+                .expect("launch isolated user and network namespaces");
+            assert!(status.success(), "isolated TUN resource test failed");
+            return;
+        }
+        let uid_map = std::fs::read_to_string("/proc/self/uid_map")
+            .expect("read user namespace mapping");
+        let mapping = uid_map.split_whitespace().collect::<Vec<_>>();
+        assert!(
+            mapping.len() == 3
+                && mapping[0] == "0"
+                && mapping[1] != "0"
+                && mapping[2] == "1",
+            "test requires a fresh unprivileged single-user namespace"
+        );
+        let current_namespace = std::fs::metadata("/proc/self/ns/net")
+            .expect("current network namespace")
+            .ino();
+        let parent_namespace = std::env::var("CHIMERA_TUN_PARENT_NETNS_INODE")
+            .expect("parent network namespace inode")
+            .parse::<u64>()
+            .expect("valid parent network namespace inode");
+        assert_ne!(
+            current_namespace, parent_namespace,
+            "network namespace must be isolated"
+        );
+
+        fn ip(args: &[&str]) -> String {
+            let output = Command::new("ip").args(args).output().expect("run ip");
+            assert!(output.status.success(), "ip {args:?} failed");
+            String::from_utf8(output.stdout).expect("ip output is UTF-8")
+        }
+
+        ip(&["link", "set", "lo", "up"]);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let error = install_xray_tun_addresses_until_cancelled(
+            "lo",
+            &[TunInterfaceAddress {
+                address: "198.18.231.5".parse().unwrap(),
+                prefix_len: 32,
+            }],
+            &cancellation,
+        )
+        .await
+        .err()
+        .expect("cancelled address installation must stop");
+        assert!(
+            matches!(error, TunNetlinkError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        let error = install_xray_tun_system_routes_until_cancelled(
+            "lo",
+            &[IpPrefix::V4("198.18.232.0".parse().unwrap(), 24)],
+            &cancellation,
+        )
+        .await
+        .err()
+        .expect("cancelled system-route installation must stop");
+        assert!(
+            matches!(error, TunNetlinkError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        let error = install_tun_routing_until_cancelled(
+            "lo",
+            Some("lo"),
+            &[IpPrefix::V4("203.0.113.0".parse().unwrap(), 24)],
+            &[IpPrefix::V4("198.18.233.0".parse().unwrap(), 24)],
+            31234,
+            31234,
+            &cancellation,
+        )
+        .await
+        .err()
+        .expect("cancelled policy-route installation must stop");
+        assert!(
+            matches!(error, TunNetlinkError::Io(ref error) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        assert!(!ip(&["-4", "addr", "show", "dev", "lo"]).contains("198.18.231.5"));
+        assert!(
+            !ip(&["-4", "route", "show", "table", "all"])
+                .contains("198.18.232.0/24")
+        );
+        assert!(
+            !ip(&["-4", "route", "show", "table", "all"]).contains("203.0.113.0/24")
+        );
+        assert!(!ip(&["-4", "rule", "show"]).contains("31234:"));
+
+        let addresses = chimera_tun_linux::install_xray_tun_addresses(
+            "lo",
+            &[TunInterfaceAddress {
+                address: "198.18.231.5".parse().unwrap(),
+                prefix_len: 32,
+            }],
+        )
+        .await
+        .expect("install test address");
+        let system_routes = chimera_tun_linux::install_xray_tun_system_routes(
+            "lo",
+            &[IpPrefix::V4("198.18.232.0".parse().unwrap(), 24)],
+        )
+        .await
+        .expect("install test system route");
+        let routing = chimera_tun_linux::install_tun_routing(
+            "lo",
+            Some("lo"),
+            &[IpPrefix::V4("203.0.113.0".parse().unwrap(), 24)],
+            &[IpPrefix::V4("198.18.233.0".parse().unwrap(), 24)],
+            31234,
+            31234,
+        )
+        .await
+        .expect("install test policy route and rule");
+
+        assert!(ip(&["-4", "addr", "show", "dev", "lo"]).contains("198.18.231.5"));
+        assert!(
+            ip(&["-4", "route", "show", "table", "main"])
+                .contains("198.18.232.0/24")
+        );
+        assert!(
+            ip(&["-4", "route", "show", "table", "all"]).contains("203.0.113.0/24")
+        );
+        assert!(ip(&["-4", "rule", "show"]).contains("31234:"));
+
+        let mut plan = TunGatewayPlan::try_from(config())
+            .expect("valid gateway plan")
+            .forwarding_plan();
+        // Inject an internal failure after the netlink operations have succeeded.
+        // Normal configuration validation rejects this MTU before startup.
+        plan.mtu = 0;
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        let (readiness_tx, readiness_rx) = oneshot::channel();
+        let result = run_server_with_routing(
+            FailingTun,
+            plan,
+            runtime.data_plane(),
+            CancellationToken::new(),
+            TunManagedResources {
+                routing,
+                addresses,
+                system_routes,
+                ..Default::default()
+            },
+            Some(readiness_tx),
+            None,
+        )
+        .await;
+        let startup_error = readiness_rx
+            .await
+            .expect("startup result")
+            .expect_err("netstack initialization must not publish readiness");
+        assert!(startup_error.to_string().contains("MTU"));
+        assert!(matches!(result, Ok(TunOwnerExit::StartupFailed)));
+
+        assert!(!ip(&["-4", "addr", "show", "dev", "lo"]).contains("198.18.231.5"));
+        assert!(
+            !ip(&["-4", "route", "show", "table", "main"])
+                .contains("198.18.232.0/24")
+        );
+        assert!(
+            !ip(&["-4", "route", "show", "table", "all"]).contains("203.0.113.0/24")
+        );
+        assert!(!ip(&["-4", "rule", "show"]).contains("31234:"));
+
+        // Remove owned objects externally to make each subsequent netlink
+        // delete fail. The owner must report every failure and keep trying.
+        let addresses = chimera_tun_linux::install_xray_tun_addresses(
+            "lo",
+            &[
+                TunInterfaceAddress {
+                    address: "198.18.240.1".parse().unwrap(),
+                    prefix_len: 32,
+                },
+                TunInterfaceAddress {
+                    address: "198.18.240.2".parse().unwrap(),
+                    prefix_len: 32,
+                },
+            ],
+        )
+        .await
+        .expect("install addresses")
+        .expect("address owner");
+        ip(&["-4", "addr", "del", "198.18.240.1/32", "dev", "lo"]);
+        ip(&["-4", "addr", "del", "198.18.240.2/32", "dev", "lo"]);
+        let error = addresses
+            .remove()
+            .await
+            .expect_err("both deletes should fail")
+            .to_string();
+        assert!(error.contains("198.18.240.1/32"));
+        assert!(error.contains("198.18.240.2/32"));
+
+        let routes = chimera_tun_linux::install_xray_tun_system_routes(
+            "lo",
+            &[
+                IpPrefix::V4("198.18.241.0".parse().unwrap(), 24),
+                IpPrefix::V4("198.18.242.0".parse().unwrap(), 24),
+            ],
+        )
+        .await
+        .expect("install system routes")
+        .expect("route owner");
+        ip(&[
+            "-4",
+            "route",
+            "del",
+            "198.18.241.0/24",
+            "dev",
+            "lo",
+            "metric",
+            "1",
+        ]);
+        ip(&[
+            "-4",
+            "route",
+            "del",
+            "198.18.242.0/24",
+            "dev",
+            "lo",
+            "metric",
+            "1",
+        ]);
+        let error = routes
+            .remove()
+            .await
+            .expect_err("both deletes should fail")
+            .to_string();
+        assert_eq!(error.matches("system route ").count(), 2, "{error}");
+
+        let routing = chimera_tun_linux::install_tun_routing(
+            "lo",
+            Some("lo"),
+            &[
+                IpPrefix::V4("198.18.243.0".parse().unwrap(), 24),
+                IpPrefix::V4("198.18.244.0".parse().unwrap(), 24),
+            ],
+            &[
+                IpPrefix::V4("198.18.245.0".parse().unwrap(), 24),
+                IpPrefix::V4("198.18.246.0".parse().unwrap(), 24),
+            ],
+            31235,
+            31235,
+        )
+        .await
+        .expect("install policy routing")
+        .expect("routing owner");
+        ip(&["-4", "rule", "del", "priority", "31235"]);
+        ip(&["-4", "rule", "del", "priority", "31235"]);
+        ip(&["-4", "route", "del", "198.18.243.0/24", "table", "31235"]);
+        ip(&["-4", "route", "del", "198.18.244.0/24", "table", "31235"]);
+        let error = routing
+            .remove()
+            .await
+            .expect_err("all deletes should fail")
+            .to_string();
+        assert_eq!(error.matches("source rule ").count(), 2, "{error}");
+        assert_eq!(error.matches("route RouteMessage").count(), 2, "{error}");
     }
 
     #[tokio::test]

@@ -18,9 +18,9 @@ use crate::{
     resolver::Resolver,
     runtime::DataPlaneRuntime,
     session::{
-        policy_stream::copy_bidirectional_with_timeouts,
+        policy_stream::copy_bidirectional_with_timeouts_and_accounting,
         sniff::{SniffedRoutePlan, build_sniffed_route_plan, sniff_stream_protocol},
-        tcp_relay::copy_bidirectional,
+        tcp_relay::{self, RelayTrafficAccounting},
         udp::{
             run_bidirectional_udp, run_multi_directional_udp, run_session_based_udp,
         },
@@ -33,7 +33,7 @@ use crate::{
     util::prefixed_stream::PrefixedStream,
 };
 
-use tracing::info;
+use tracing::{info, warn};
 
 fn normalize_tcp_fallback(
     setup_outcome: TcpServerSetupOutcome,
@@ -177,6 +177,7 @@ pub(crate) async fn process_stream_with_context<AS>(
 where
     AS: AsyncStream + 'static,
 {
+    let traffic_policy = runtime.traffic_policy();
     let local_addr = connection_context.local_addr;
     let handler_manages_handshake_timeout =
         server_handler.manages_handshake_timeout();
@@ -234,7 +235,7 @@ where
         let mut traffic_context =
             traffic_context.map(|context| context.with_client_ip(peer_addr.ip()));
         if let Some(context) = traffic_context.as_mut() {
-            runtime.apply_traffic_stats_policy(context);
+            traffic_policy.apply_traffic_stats_policy(context);
         }
         let (inbound_tag, user) = routing_identity(traffic_context.as_ref());
         let (client_stream, outbound_tag) = match timeout(
@@ -292,6 +293,10 @@ where
                 traffic_context.map(|context| context.with_outbound_tag(tag));
         }
         let _connection_guard = register_connection(traffic_context.as_ref());
+        #[cfg(not(feature = "traffic"))]
+        {
+            traffic_context = None;
+        }
         let mut client_stream = MeteredStream::new(
             client_stream,
             traffic_context.clone(),
@@ -362,7 +367,7 @@ where
             let mut traffic_context = traffic_context
                 .map(|context| context.with_client_ip(peer_addr.ip()));
             if let Some(context) = traffic_context.as_mut() {
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             let (sniffed_stream, sniffed_metadata) =
                 sniff_stream_protocol(server_stream, sniffing.as_ref()).await?;
@@ -437,7 +442,12 @@ where
                 .as_ref()
                 .map_or(0, |context| context.user_level);
             let _connection_guard = register_connection(traffic_context.as_ref());
-            let relay_traffic_context = traffic_context.clone();
+            #[cfg(not(feature = "traffic"))]
+            {
+                traffic_context = None;
+            }
+            let relay_accounting =
+                RelayTrafficAccounting::new(traffic_context.clone());
             let mut server_stream = MeteredStream::new(
                 server_stream,
                 traffic_context.clone(),
@@ -453,26 +463,49 @@ where
                 server_stream.write_all(&data).await?;
             }
 
-            let relay_timeouts = runtime.policy_relay_timeouts(user_level);
+            let relay_timeouts = traffic_policy.policy_relay_timeouts(user_level);
             let copy_result = if relay_timeouts.is_empty() {
-                copy_bidirectional(&mut server_stream, &mut client_stream).await
+                tcp_relay::copy_bidirectional_with_accounting(
+                    &mut server_stream,
+                    &mut client_stream,
+                    relay_accounting.clone(),
+                )
+                .await
             } else {
-                copy_bidirectional_with_timeouts(
+                copy_bidirectional_with_timeouts_and_accounting(
                     &mut server_stream,
                     &mut client_stream,
                     relay_timeouts,
+                    relay_accounting.clone(),
                 )
                 .await
             };
 
             let (_, _) =
                 futures::join!(server_stream.shutdown(), client_stream.shutdown());
-            let copy_result = copy_result?;
-            record_transfer(
-                relay_traffic_context,
-                copy_result.bypassed_left_to_right,
-                copy_result.bypassed_right_to_left,
-            );
+            let copy_result = match copy_result {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(partial) =
+                        tcp_relay::partial_result_from_error(&error)
+                    {
+                        warn!(
+                            relay_backend = partial.configured_backend(),
+                            relay_path = partial.effective_path(),
+                            relay_fallback = partial
+                                .fallback_reason()
+                                .unwrap_or("none"),
+                            bypassed_upload = partial.bypassed_left_to_right,
+                            bypassed_download = partial.bypassed_right_to_left,
+                            %error,
+                            "tcp forward stopped after relay error: client->remote {} bytes, remote->client {} bytes",
+                            partial.left_to_right,
+                            partial.right_to_left,
+                        );
+                    }
+                    return Err(error);
+                }
+            };
 
             info!(
                 relay_backend = copy_result.configured_backend(),
@@ -505,7 +538,7 @@ where
             let mut traffic_context = traffic_context
                 .map(|context| context.with_client_ip(peer_addr.ip()));
             if let Some(context) = traffic_context.as_mut() {
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             let resolver = runtime.resolver();
             run_udp_relay_with_expected_client(
@@ -525,7 +558,7 @@ where
             mut traffic_context,
         } => {
             if let Some(context) = traffic_context.as_mut() {
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             run_bidirectional_udp(
                 stream,
@@ -543,7 +576,7 @@ where
             mut traffic_context,
         } => {
             if let Some(context) = traffic_context.as_mut() {
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             run_multi_directional_udp(
                 stream,
@@ -560,7 +593,7 @@ where
             mut traffic_context,
         } => {
             if let Some(context) = traffic_context.as_mut() {
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             run_session_based_udp(
                 stream,
@@ -580,7 +613,7 @@ where
         } => {
             if let Some(context) = traffic_context.as_mut() {
                 context.client_ip = Some(peer_addr.ip());
-                runtime.apply_traffic_stats_policy(context);
+                traffic_policy.apply_traffic_stats_policy(context);
             }
             runtime.ensure_reverse_portal(&reverse_tag)?;
             let _connection_guard = register_connection(traffic_context.as_ref());

@@ -10,7 +10,7 @@ This standalone Rust crate measures streaming TCP proxy throughput without buffe
 4. The target returns a fixed-size upload ACK.
 5. Connections synchronize on a download barrier.
 6. The generator sends `DOWNLOAD_READY`; only then does the target stream the response.
-7. Each warmup and measured run is emitted as JSON, followed by a summary record.
+7. Each warmup and measured run is emitted as JSON, followed by a summary record. Run records include upload and download per-connection throughput P10/P50/P99 in Mbps; P10 helps expose slower-flow behavior, and these are throughput percentiles rather than latency percentiles.
 
 The explicit download-ready barrier prevents response bytes coalesced with the ACK from escaping the download timer.
 
@@ -22,6 +22,35 @@ cargo build --release --manifest-path bench/chimera_perf/Cargo.toml
 ```
 
 The ignored `user_domain::tests::policy_check_contention_probe` unit probe measures policy-decision throughput across thread counts. It is separate from this streaming TCP harness; see [the recorded results and limitations](USER_DOMAIN_POLICY_CONTENTION.md).
+
+## Hysteria2 QUIC runtime diagnostics
+
+Set `CHIMERA_HY2_QUIC_DIAG=1` in the Chimera Server process environment to enable per-connection QUIC throughput diagnostics during authenticated forwarding. The setting is opt-in; any other value leaves diagnostics disabled. For example:
+
+```bash
+CHIMERA_HY2_QUIC_DIAG=1 cargo run -p chimera_server_app -- --config /path/to/server-config.json
+```
+
+Each connection requests a sample every 5 seconds. A process-wide fair FIFO limiter spaces emitted records by at least 250 ms, for a maximum of four diagnostic records per second across all connections. When several connections request a sample together, their records wait in queue; rates cover the full elapsed interval through emission, and delayed records do not block forwarding. This keeps diagnostic log volume bounded during concurrent runs without changing congestion control or pacing behavior. The warning-level records include an opaque process-local diagnostic ID and transport counters, not authentication credentials or peer addresses.
+
+Use these logs to locate transport-level stalls and pacing changes. They are diagnostic observations, not a substitute for payload-integrity checks or repeatable throughput measurements.
+
+The local Quinn GSO transmit-segment cap comparison and its scope limits are recorded in [the Hysteria 2 cap 10 vs 16 result](results/MINIMAL_HYSTERIA_QUINN_GSO_CAP_2026-11-30.md). The result is specific to verified loopback downloads with a concurrent API probe; it is not a WAN performance claim.
+
+The controlled HY2 Q1/Q4 loopback comparison and current-main Server CPU profile are recorded in [the Q1/Q4 server scaling result](results/HY2_SERVER_QPOOL_AND_PROFILE_2026-12-09.md). It covers 512-stream download throughput only and does not select the Client's production default.
+
+The 1,000-stream Q4/Q8 extension is recorded in [the 1,000-flow pool comparison](results/HY2_SERVER_QPOOL_C1000_Q4_Q8_2026-12-09.md). It compares the download-only loopback ceiling with closed-loop, fixed-arrival, and direct-control API probes; it does not choose a product default.
+
+The latest 1,000-flow CPU profiles and the Server 32 KiB versus 64 KiB relay-buffer A/B are recorded in [the HY2 profile and buffer result](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.md), with a [sanitized machine-readable record](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.json). The profile is diagnostic; the unprofiled A/B found no reason to change the 32 KiB default.
+
+Five-pair Hysteria 2 Q4 Server A/B summary JSON can be checked with
+`python3 bench/chimera_perf/validate_paired_q4.py <summary.json>`. The validator enforces
+10 interleaved cells, five samples per Server, full-content warm-up checks, complete API results,
+and recorded binary hashes; `--self-test` checks that incomplete or failed summaries are rejected.
+The [Quinn sent-packet history A/B](results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md) records the
+local Q4 result and its measurement limits.
+The [product Client Q4/Q8 mixed-direction comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_CONCURRENT_MIXED_C1000_2026-12-11.md) records the 1,000-flow loopback follow-up, API impact and its full-duplex measurement limit.
+The [product Client Q4/Q8 fixed-work bidirectional comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_IPERF3_BIDIR_C128_2026-12-11.md) records 128 streams per direction, a concurrent API probe and the raw TCP loopback reference, including the actual iperf3 measurement-window caveat.
 
 ## Raw TCP baseline
 
@@ -1023,6 +1052,123 @@ whole-server throughput. It shows a small per-packet cost for sub-1200-byte
 traffic and a measured CPU/throughput benefit for larger packets in this
 channel/ack path; the aggregate production effect depends on the deployment's
 packet-size mix and still needs an end-to-end workload measurement.
+
+## Global XUDP multi-session probe
+
+For a release-server, real-Xray-client loopback load test that exercises the
+VLESS/XUDP framing and SOCKS UDP path, see [XUDP_E2E.md](XUDP_E2E.md).
+
+`global_xudp_probe` measures the current Global XUDP worker path across multiple
+simultaneous GlobalIDs. Each simulated GlobalID owns one unconnected Tokio UDP
+socket, one bounded request channel, one attachment with a token and traffic
+context, and one worker task. Its session producer sends one request at a time
+and waits for that request's oneshot completion, matching the current
+`SessionUdpSender::Global::send_to` call shape. The worker checks the attachment
+token, sends to a real loopback UDP echo target, validates the response source,
+and forwards the response through a bounded per-session channel. The probe
+also uses the real `chimera_server_lib::traffic::record_transfer_ref` and
+`user_traffic` APIs when accounting is enabled, and validates the exact
+per-user upload/download totals after each run. A configurable per-session
+in-flight window (default 16) limits outstanding echo responses so local kernel
+UDP queues do not turn an unrelated receive-buffer overflow into a hung sample.
+The probe reads the effective `SO_RCVBUF` after requesting 8 MiB and rejects a
+configuration if the estimated in-flight queue charge exceeds half the
+smallest effective receive buffer. The estimate adds 2 KiB per datagram for
+Linux packet metadata, then reserves half the reported buffer for estimation
+error and scheduling bursts. This is a conservative heuristic, not an exact
+kernel accounting model; the JSON summary reports the effective minimum, which
+Linux may clamp, so check it when comparing hosts.
+
+The `--accounting disabled` mode holds the socket, channel, completion,
+attachment, and response path constant while skipping only TrafficRecorder
+calls. It is a component-cost comparison, not an alternative production mode.
+The probe also mirrors the production 1200-byte `Vec`/`Bytes` retry-buffer
+threshold. Its sessions represent independent active GlobalIDs; a single
+GlobalID has one current attachment at a time, so this does not model concurrent
+attachments to the same ID.
+
+For an experimental direct-worker comparison, `--recycle-payload` returns the
+request's original buffer through the existing per-packet oneshot completion
+instead of keeping a retry copy. The simulated request also returns its owned
+buffer with an error when dropped. This flag models a candidate ownership
+change; it does not mean the production server has adopted it or verify the
+production worker's cancellation paths.
+
+Build and run on Linux with the CPU pinned. Compare accounting modes using the
+same host, session count, packet size, run order, and packet count. The reported
+CV should be at most 3% before treating differences as stable:
+
+```bash
+cargo build --release --manifest-path bench/chimera_perf/Cargo.toml \
+  --bin global_xudp_probe
+for sessions in 16 64; do
+  packets_per_session=$((262144 / sessions))
+  for pair in $(seq 0 9); do
+    if (( pair % 2 == 0 )); then
+      accounting_modes=(enabled disabled)
+    else
+      accounting_modes=(disabled enabled)
+    fi
+    for accounting in "${accounting_modes[@]}"; do
+      taskset -c 0-7 bench/chimera_perf/target/release/global_xudp_probe \
+        --worker-threads 8 --sessions "$sessions" \
+        --packets-per-session "$packets_per_session" \
+        --datagram-size 1200 --channel-capacity 64 \
+        --inflight-window 16 --accounting "$accounting" \
+        --warmup 1 --runs 1
+    done
+  done
+done | tee global-xudp-paired.jsonl
+```
+
+This is an in-process loopback mechanism probe, not an end-to-end XUDP client
+benchmark. It excludes XUDP framing and stream parsing, listener work, routing
+and DNS, remote network latency, and NIC queueing. Its response consumer uses a
+bounded channel but does not serialize and flush responses to a client stream;
+it therefore omits the production `SessionUdpEvent` write/flush cost, stale
+session-generation checks, detached/reconnected attachment handling, and
+pending-response retry path. The probe isolates the worker queue/socket/ack
+path and accounting calls under controlled local conditions; use a real-client
+end-to-end workload before drawing conclusions about deployed throughput.
+
+### Initial local sample
+
+On Linux 6.18.35, an AMD Ryzen 7 5800, Rust 1.98.0, CPUs 0–7 pinned,
+8 worker threads, a 1,200-byte datagram, a 64-entry request queue, a 16-packet
+in-flight window, and an effective 8 MiB `SO_RCVBUF`, each measured invocation
+sent 262,144 roundtrips after one warmup. Ten enabled/disabled pairs were run
+in alternating order:
+
+| GlobalIDs | Accounting | Median roundtrips/s | Across-invocation CV |
+| ---: | --- | ---: | ---: |
+| 16 | enabled | 166,875 | 2.12% |
+| 16 | disabled | 168,261 | 1.76% |
+| 64 | enabled | 168,244 | 7.30% |
+| 64 | disabled | 159,870 | 6.26% |
+
+For 16 GlobalIDs, the median paired throughput difference (enabled relative to
+disabled) was -0.04%, with individual pairs ranging from -5.78% to +3.20%.
+The per-mode CV passed the 3% screen, but pair-to-pair spread remains wider
+than the median difference; this sample does not resolve a measurable
+TrafficRecorder throughput cost. At 64 GlobalIDs, both CVs exceed 3%, so those
+throughput medians are inconclusive. This loopback sample is a baseline for
+future comparisons, not evidence that accounting has zero cost or that the
+observed rates predict production throughput.
+
+### Retry-buffer recycling candidate sample
+
+On the same host and CPU pinning, eight alternating pairs compared the current
+clone path with `--recycle-payload` at 64 GlobalIDs, 512-byte payloads, 131,072
+roundtrips per invocation, one warmup invocation, and accounting disabled. The
+current path measured a median 177,723 roundtrips/s (3.25% across-invocation
+CV); recycling measured 178,446 roundtrips/s (1.24% CV). The median paired
+throughput change was +0.41%, ranging from -0.67% to +8.45%. CPU seconds per
+million roundtrips changed by a median -1.61%, with paired changes ranging
+from -7.35% to +3.25%; the current and recycling path CVs were 3.96% and 2.52%.
+The noisy baseline and broad paired spread do not establish a repeatable gain,
+so this remains a probe-only candidate and does not justify a production-path
+change. The loopback probe is mechanism-level evidence, not an end-to-end
+Xray-client result.
 
 ## UDP shared response socket probe
 

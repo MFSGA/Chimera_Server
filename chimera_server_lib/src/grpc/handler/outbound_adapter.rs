@@ -318,13 +318,17 @@ impl HandlerServiceImpl {
                                         sniffing: None,
                                     }
                                 }),
+                                ..Default::default()
                             },
                         )),
                     })
                     .collect();
                 Some(Self::typed_message(
                     TYPE_PROXY_VLESS_INBOUND_CONFIG,
-                    VlessInboundConfigPayload { clients },
+                    VlessInboundConfigPayload {
+                        clients,
+                        ..Default::default()
+                    },
                 ))
             }
             #[cfg(feature = "vmess")]
