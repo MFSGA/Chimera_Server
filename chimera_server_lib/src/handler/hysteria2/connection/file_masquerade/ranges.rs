@@ -179,7 +179,7 @@ pub(in super::super) fn xray_parse_http_date_with_format(
     value: &str,
     format: &str,
 ) -> Option<std::time::SystemTime> {
-    let format = time::format_description::parse(format).ok()?;
+    let format = time::format_description::parse_borrowed::<1>(format).ok()?;
     let parsed = time::PrimitiveDateTime::parse(value, &format).ok()?;
     let seconds = parsed.assume_utc().unix_timestamp();
     if seconds >= 0 {
