@@ -1,0 +1,19 @@
+name: Dependabot PR state
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft, closed]
+  pull_request_review:
+    types: [dismissed, edited, submitted]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'master'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Recheck the live PR and its CI on the default branch"
