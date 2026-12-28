@@ -548,18 +548,14 @@ mod request;
 use request::{GrpcPeerContext, handle_request};
 #[cfg(test)]
 use request::{
-    GrpcStreamTaskGuard, PROTOBUF_MAX_FIELD_NUMBER, decode_grpc_message,
-    decode_grpc_message_view, encode_varint, grpc_content_type,
-    grpc_content_type_is_valid, grpc_deadline_exceeded_response,
-    grpc_duplicate_host_error, grpc_duplicate_host_response, grpc_encode_message,
-    grpc_invalid_base64_offset, grpc_invalid_content_type_response,
-    grpc_logical_addrs, grpc_logical_peer_addr, grpc_malformed_binary_metadata,
-    grpc_malformed_binary_metadata_response, grpc_malformed_timeout_response,
-    grpc_method_not_allowed_response, grpc_stream_response, grpc_timeout_duration,
-    grpc_unimplemented_path_response, grpc_unsupported_encoding,
-    grpc_upload_status_from_error,
+    GrpcStreamTaskGuard, grpc_content_type, grpc_content_type_is_valid,
+    grpc_deadline_exceeded_response, grpc_duplicate_host_error,
+    grpc_duplicate_host_response, grpc_encode_message, grpc_invalid_base64_offset,
+    grpc_invalid_content_type_response, grpc_logical_addrs, grpc_logical_peer_addr,
+    grpc_malformed_binary_metadata, grpc_malformed_binary_metadata_response,
+    grpc_malformed_timeout_response, grpc_method_not_allowed_response,
+    grpc_stream_response, grpc_timeout_duration, grpc_unimplemented_path_response,
+    grpc_unsupported_encoding, grpc_upload_status_from_error,
 };
-pub(crate) use request::{decode_grpc_message_payloads, encode_grpc_message};
-
 #[cfg(test)]
 mod tests;

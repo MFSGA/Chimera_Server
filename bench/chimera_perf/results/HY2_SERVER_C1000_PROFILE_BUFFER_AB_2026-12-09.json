@@ -1,0 +1,750 @@
+{
+  "date": "2026-12-09",
+  "decision": {
+    "reason": "64 KiB showed no repeatable goodput gain, higher loaded API tails, and about 23% higher Server HWM",
+    "retain_32_kib_default": true
+  },
+  "environment": {
+    "perf": "7.3.8",
+    "platform": "Linux loopback host",
+    "process_affinity": "0-7",
+    "rustc": "1.98.0 (88d9e12ae 2026-08-18)"
+  },
+  "profile": {
+    "binaries": {
+      "client_sha256": "3a1f4f163c7191d39f87aee19435af19f4a482b4590bed885be716cfddce623b",
+      "generator_sha256": "a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25",
+      "perf_sha256": "3c760f82b6a8806af9d2d22e07adf465db5d12cdf23e51ec5a5255926a04aa9e",
+      "server_sha256": "e3a70a0375d32862a93b544547aa142ad1df5e547b1752545b0d18cf5a90bbf8",
+      "target_sha256": "60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b"
+    },
+    "cells": [
+      {
+        "cell": "q4-c1000-profile-cell1",
+        "client_quic_connections": 4,
+        "roles": {
+          "client": {
+            "lost_samples": 0,
+            "profile_sha256": "bdb6eb1aee7d4e0c6a38c0bd78cb21f5f36d8764edb6490c398e24165fb993c1",
+            "profile_size_bytes": 1973468,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1515,
+                "self_percent": 19.05
+              },
+              {
+                "name": "_aesni_ctr32_ghash_6x",
+                "samples": 1076,
+                "self_percent": 13.44
+              },
+              {
+                "name": "aws_lc_0_47_0_aes_hw_encrypt",
+                "samples": 242,
+                "self_percent": 3.07
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::process_payload",
+                "samples": 240,
+                "self_percent": 2.98
+              },
+              {
+                "name": "<alloc::collections::binary_heap::BinaryHeap<quinn_proto::connection::assembler::Buffer>>::sift_up",
+                "samples": 189,
+                "self_percent": 2.25
+              }
+            ]
+          },
+          "server": {
+            "lost_samples": 0,
+            "profile_sha256": "375e51fdb69281b810737bd6f0339218383fb878216524b351ea9f4b79d10032",
+            "profile_size_bytes": 1526028,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1551,
+                "self_percent": 18.31
+              },
+              {
+                "name": "ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2",
+                "samples": 848,
+                "self_percent": 9.89
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::populate_packet",
+                "samples": 603,
+                "self_percent": 7.13
+              },
+              {
+                "name": "<h3_quinn::RecvStream as h3::quic::RecvStream>::poll_data::{closure#0}",
+                "samples": 418,
+                "self_percent": 4.75
+              },
+              {
+                "name": "<quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track",
+                "samples": 296,
+                "self_percent": 3.43
+              },
+              {
+                "name": "ring::aead::aes_gcm::seal",
+                "samples": 258,
+                "self_percent": 3.11
+              },
+              {
+                "name": "<quinn::send_stream::SendStream>::poll_write",
+                "samples": 210,
+                "self_percent": 2.49
+              },
+              {
+                "name": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+                "samples": 205,
+                "self_percent": 2.41
+              }
+            ]
+          }
+        }
+      },
+      {
+        "cell": "q8-c1000-profile-cell2",
+        "client_quic_connections": 8,
+        "roles": {
+          "client": {
+            "lost_samples": 0,
+            "profile_sha256": "82d5b346b4051b5cc6cb7487f241c45d2421787946a89992b8cbffcfcda61e84",
+            "profile_size_bytes": 1959380,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1584,
+                "self_percent": 20.1
+              },
+              {
+                "name": "_aesni_ctr32_ghash_6x",
+                "samples": 1145,
+                "self_percent": 14.36
+              },
+              {
+                "name": "aws_lc_0_47_0_aes_hw_encrypt",
+                "samples": 229,
+                "self_percent": 2.91
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::process_payload",
+                "samples": 232,
+                "self_percent": 2.88
+              },
+              {
+                "name": "<alloc::collections::binary_heap::BinaryHeap<quinn_proto::connection::assembler::Buffer>>::sift_up",
+                "samples": 213,
+                "self_percent": 2.61
+              }
+            ]
+          },
+          "server": {
+            "lost_samples": 0,
+            "profile_sha256": "7b199ec8bf3de7777f40ba77dae9a30c9e9834df48a56bfa428ff47435541b2f",
+            "profile_size_bytes": 1669356,
+            "sample_header_rounded": "9K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1707,
+                "self_percent": 18.08
+              },
+              {
+                "name": "ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2",
+                "samples": 956,
+                "self_percent": 10.35
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::populate_packet",
+                "samples": 778,
+                "self_percent": 8.29
+              },
+              {
+                "name": "ring::aead::aes_gcm::seal",
+                "samples": 341,
+                "self_percent": 3.72
+              },
+              {
+                "name": "<h3_quinn::RecvStream as h3::quic::RecvStream>::poll_data::{closure#0}",
+                "samples": 347,
+                "self_percent": 3.64
+              },
+              {
+                "name": "<quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track",
+                "samples": 326,
+                "self_percent": 3.4
+              },
+              {
+                "name": "<alloc::collections::btree::map::BTreeMap<u64, u64>>::range::<u64, (core::ops::range::Bound<u64>, core::ops::range::Bound<u64>)>",
+                "samples": 290,
+                "self_percent": 3.08
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::detect_lost_packets",
+                "samples": 214,
+                "self_percent": 2.3
+              }
+            ]
+          }
+        }
+      },
+      {
+        "cell": "q8-c1000-profile-cell3",
+        "client_quic_connections": 8,
+        "roles": {
+          "client": {
+            "lost_samples": 0,
+            "profile_sha256": "27b9a28410ce42cb6349f104a35c608c9b2f1d342aad0854e8457b917151bd37",
+            "profile_size_bytes": 2027148,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1646,
+                "self_percent": 19.88
+              },
+              {
+                "name": "_aesni_ctr32_ghash_6x",
+                "samples": 1123,
+                "self_percent": 13.44
+              },
+              {
+                "name": "aws_lc_0_47_0_aes_hw_encrypt",
+                "samples": 270,
+                "self_percent": 3.32
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::process_payload",
+                "samples": 252,
+                "self_percent": 2.99
+              },
+              {
+                "name": "<alloc::collections::binary_heap::BinaryHeap<quinn_proto::connection::assembler::Buffer>>::sift_up",
+                "samples": 217,
+                "self_percent": 2.64
+              }
+            ]
+          },
+          "server": {
+            "lost_samples": 0,
+            "profile_sha256": "f32012e146553cb1bfbaf837101d7d8b6e5da92ddfae5afc6cf508aaedfb2656",
+            "profile_size_bytes": 1632500,
+            "sample_header_rounded": "9K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1795,
+                "self_percent": 19.7
+              },
+              {
+                "name": "ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2",
+                "samples": 937,
+                "self_percent": 10.4
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::populate_packet",
+                "samples": 769,
+                "self_percent": 8.63
+              },
+              {
+                "name": "<h3_quinn::RecvStream as h3::quic::RecvStream>::poll_data::{closure#0}",
+                "samples": 346,
+                "self_percent": 3.61
+              },
+              {
+                "name": "<quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track",
+                "samples": 337,
+                "self_percent": 3.57
+              },
+              {
+                "name": "ring::aead::aes_gcm::seal",
+                "samples": 292,
+                "self_percent": 3.16
+              },
+              {
+                "name": "<alloc::collections::btree::map::BTreeMap<u64, u64>>::range::<u64, (core::ops::range::Bound<u64>, core::ops::range::Bound<u64>)>",
+                "samples": 260,
+                "self_percent": 2.84
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::poll_transmit",
+                "samples": 206,
+                "self_percent": 2.2
+              }
+            ]
+          }
+        }
+      },
+      {
+        "cell": "q4-c1000-profile-cell4",
+        "client_quic_connections": 4,
+        "roles": {
+          "client": {
+            "lost_samples": 0,
+            "profile_sha256": "ff70f1be3d1690500d5d7f56ca74f472c5306e80bbbb201c13f76fc810ecb0e5",
+            "profile_size_bytes": 1997804,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1604,
+                "self_percent": 20.15
+              },
+              {
+                "name": "_aesni_ctr32_ghash_6x",
+                "samples": 1124,
+                "self_percent": 13.74
+              },
+              {
+                "name": "aws_lc_0_47_0_aes_hw_encrypt",
+                "samples": 249,
+                "self_percent": 3.1
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::process_payload",
+                "samples": 216,
+                "self_percent": 2.63
+              },
+              {
+                "name": "<alloc::collections::binary_heap::BinaryHeap<quinn_proto::connection::assembler::Buffer>>::sift_up",
+                "samples": 181,
+                "self_percent": 2.2
+              }
+            ]
+          },
+          "server": {
+            "lost_samples": 0,
+            "profile_sha256": "088bd85569ffa8b9b512372572bf71de9dc1c9cdb5de9bc4953e00da044e64a9",
+            "profile_size_bytes": 1520948,
+            "sample_header_rounded": "8K",
+            "top_symbols": [
+              {
+                "name": "__memmove_avx_unaligned_erms",
+                "samples": 1578,
+                "self_percent": 18.68
+              },
+              {
+                "name": "ring_core_0_17_14__aes_gcm_enc_update_vaes_avx2",
+                "samples": 797,
+                "self_percent": 9.28
+              },
+              {
+                "name": "<quinn_proto::connection::Connection>::populate_packet",
+                "samples": 585,
+                "self_percent": 6.89
+              },
+              {
+                "name": "<h3_quinn::RecvStream as h3::quic::RecvStream>::poll_data::{closure#0}",
+                "samples": 426,
+                "self_percent": 4.79
+              },
+              {
+                "name": "<quinn_proto::connection::packet_builder::PacketBuilder>::finish_and_track",
+                "samples": 307,
+                "self_percent": 3.67
+              },
+              {
+                "name": "<alloc::collections::btree::map::BTreeMap<u64, u64>>::range::<u64, (core::ops::range::Bound<u64>, core::ops::range::Bound<u64>)>",
+                "samples": 237,
+                "self_percent": 3.12
+              },
+              {
+                "name": "ring::aead::aes_gcm::seal",
+                "samples": 251,
+                "self_percent": 2.93
+              },
+              {
+                "name": "<std::sys::sync::mutex::futex::Mutex>::lock_contended",
+                "samples": 228,
+                "self_percent": 2.72
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "profiling": {
+      "call_graph": "frame pointers",
+      "event": "cycles:u",
+      "frequency_hz": 99,
+      "lost_samples_all_profiles": 0,
+      "ring_buffer_pages": 8
+    },
+    "purpose": "attribute CPU hotspots; profile-run throughput is not used as an unprofiled performance comparison",
+    "source_callchains": {
+      "client_memmove": "tokio::io::copy_bidirectional_with_sizes -> Hy2TcpStream::poll_read -> quinn::RecvStream::poll_read; additional memmove samples occur in Quinn endpoint receive-buffer processing",
+      "server_h3_send_adapter_memmove_percent_in_q4_profile": 3.17,
+      "server_packet_copy_source": "vendor/quinn-proto/src/connection/streams/state.rs copies retained stream-send slices into the packet buffer with buf.put_slice(data); packet assembly also applies QUIC packet protection",
+      "server_quinn_packet_copy_percent_in_q4_profile": 11.13
+    },
+    "workload": {
+      "api_arrival_rate_per_second": 40,
+      "api_workers": 64,
+      "client_quic_connections_order": [
+        4,
+        8,
+        8,
+        4
+      ],
+      "concurrent_tcp_flows": 1000,
+      "cpu_affinity": "0-7",
+      "download_bytes_per_flow": 8388608,
+      "measured_runs": 2,
+      "warmup_runs": 1
+    }
+  },
+  "schema_version": 1,
+  "server_buffer_ab": {
+    "binaries": {
+      "client_sha256": "a9dfcc34f355d6e9a605e140ae52cba9cb00495c3da85693aa35bcb12c25a468",
+      "generator_sha256": "a873f66b94465c0b61a0a8aa5babdbd047113ded4cff599dccbfb8b63f878b25",
+      "server_buf32_sha256": "3f9d3faccd587b6832b62154fab50c4e42b62c1e82c17b573b941e89e13b6730",
+      "server_buf64_sha256": "c175548a8887a77b1ebe1e236ecd4438ed735785f0fd06b6064e63ce2e9bf793",
+      "target_sha256": "60f3248d5502b17a73ac4c686acc83f0b85752b0ab519c8b52dd8554f871c11b"
+    },
+    "cells": [
+      {
+        "api_baseline": {
+          "completed": 400,
+          "errors": 0,
+          "scheduled": 400
+        },
+        "api_loaded": {
+          "completed": 1539,
+          "errors": 0,
+          "latency_ms": {
+            "p50": 48.324,
+            "p95": 539.053,
+            "p99": 839.249
+          },
+          "offered_rps": 40.01709293591934,
+          "queue_wait_ms": {
+            "p50": 0.157,
+            "p95": 1.393,
+            "p99": 3.242
+          },
+          "schedule_lateness_ms": {
+            "p50": 0.083,
+            "p95": 0.958,
+            "p99": 2.205
+          },
+          "scheduled": 1539
+        },
+        "api_sample_sha256": "f4d15b9f4cdaff1105a31ecf34a4fc93c1abb6abaf48645a6c5094f5694601fe",
+        "buffer_variant": "buf32",
+        "cell": "buf32-q4-c1000-openloop-cell1",
+        "client_quic_connections": 4,
+        "configured_tcp_to_h3_copy_buffer_bytes": 32768,
+        "download_cell_median_mbps": 5858.7775,
+        "download_run_mbps": [
+          5815.452,
+          5902.103
+        ],
+        "full_verify_smoke": {
+          "connections": 8,
+          "download_bytes": 8388608,
+          "full_verify": true,
+          "upload_bytes": 8388608
+        },
+        "generator_completed_connections": 2000,
+        "generator_total_download_bytes": 16777216000,
+        "process_during_bulk": {
+          "client": {
+            "cpu_seconds": 64.04,
+            "vm_hwm_kib_at_end": 255448
+          },
+          "server": {
+            "cpu_seconds": 75.26,
+            "vm_hwm_kib_at_end": 170284
+          },
+          "target": {
+            "cpu_seconds": 15.36,
+            "vm_hwm_kib_at_end": 203592
+          }
+        },
+        "sanitized_run_jsonl_sha256": "9c1a475bd66c05213fb486d154b7a57d9754eda9b3abc9c3d8c2a5f1fc4a044d",
+        "server_sha256": "3f9d3faccd587b6832b62154fab50c4e42b62c1e82c17b573b941e89e13b6730"
+      },
+      {
+        "api_baseline": {
+          "completed": 400,
+          "errors": 0,
+          "scheduled": 400
+        },
+        "api_loaded": {
+          "completed": 1600,
+          "errors": 0,
+          "latency_ms": {
+            "p50": 47.663,
+            "p95": 611.55,
+            "p99": 1179.417
+          },
+          "offered_rps": 40.00299236583958,
+          "queue_wait_ms": {
+            "p50": 0.151,
+            "p95": 1.438,
+            "p99": 3.448
+          },
+          "schedule_lateness_ms": {
+            "p50": 0.082,
+            "p95": 1.022,
+            "p99": 2.747
+          },
+          "scheduled": 1600
+        },
+        "api_sample_sha256": "cd5bf64c8769ad43aa20eb9f994563a5be60cec88244f92a9a9468bd3f415562",
+        "buffer_variant": "buf64",
+        "cell": "buf64-q4-c1000-openloop-cell2",
+        "client_quic_connections": 4,
+        "configured_tcp_to_h3_copy_buffer_bytes": 65536,
+        "download_cell_median_mbps": 5842.486000000001,
+        "download_run_mbps": [
+          5605.568,
+          6079.404
+        ],
+        "full_verify_smoke": {
+          "connections": 8,
+          "download_bytes": 8388608,
+          "full_verify": true,
+          "upload_bytes": 8388608
+        },
+        "generator_completed_connections": 2000,
+        "generator_total_download_bytes": 16777216000,
+        "process_during_bulk": {
+          "client": {
+            "cpu_seconds": 65.09,
+            "vm_hwm_kib_at_end": 271580
+          },
+          "server": {
+            "cpu_seconds": 75.33,
+            "vm_hwm_kib_at_end": 204824
+          },
+          "target": {
+            "cpu_seconds": 15.41,
+            "vm_hwm_kib_at_end": 202820
+          }
+        },
+        "sanitized_run_jsonl_sha256": "a9706ee1924bc7951ade9cd007f892ce56372305b1ca05779cb6a7a55763cb68",
+        "server_sha256": "c175548a8887a77b1ebe1e236ecd4438ed735785f0fd06b6064e63ce2e9bf793"
+      },
+      {
+        "api_baseline": {
+          "completed": 400,
+          "errors": 0,
+          "scheduled": 400
+        },
+        "api_loaded": {
+          "completed": 1496,
+          "errors": 0,
+          "latency_ms": {
+            "p50": 58.272,
+            "p95": 619.557,
+            "p99": 963.174
+          },
+          "offered_rps": 40.0004130705758,
+          "queue_wait_ms": {
+            "p50": 0.157,
+            "p95": 1.339,
+            "p99": 3.094
+          },
+          "schedule_lateness_ms": {
+            "p50": 0.085,
+            "p95": 0.921,
+            "p99": 2.537
+          },
+          "scheduled": 1496
+        },
+        "api_sample_sha256": "7ac337387d008fc0e8b3163ffade0f97693641ce50aaa7330d25c574c5f6b3a0",
+        "buffer_variant": "buf64",
+        "cell": "buf64-q4-c1000-openloop-cell3",
+        "client_quic_connections": 4,
+        "configured_tcp_to_h3_copy_buffer_bytes": 65536,
+        "download_cell_median_mbps": 5920.2474999999995,
+        "download_run_mbps": [
+          5790.119,
+          6050.376
+        ],
+        "full_verify_smoke": {
+          "connections": 8,
+          "download_bytes": 8388608,
+          "full_verify": true,
+          "upload_bytes": 8388608
+        },
+        "generator_completed_connections": 2000,
+        "generator_total_download_bytes": 16777216000,
+        "process_during_bulk": {
+          "client": {
+            "cpu_seconds": 63.36,
+            "vm_hwm_kib_at_end": 261408
+          },
+          "server": {
+            "cpu_seconds": 74.53,
+            "vm_hwm_kib_at_end": 203844
+          },
+          "target": {
+            "cpu_seconds": 15.04,
+            "vm_hwm_kib_at_end": 205384
+          }
+        },
+        "sanitized_run_jsonl_sha256": "14ba540792c4162927b41efeb89ec7ff8eef7e49df5c4d7467e4acc3571fdd98",
+        "server_sha256": "c175548a8887a77b1ebe1e236ecd4438ed735785f0fd06b6064e63ce2e9bf793"
+      },
+      {
+        "api_baseline": {
+          "completed": 400,
+          "errors": 0,
+          "scheduled": 400
+        },
+        "api_loaded": {
+          "completed": 1679,
+          "errors": 0,
+          "latency_ms": {
+            "p50": 26.513,
+            "p95": 530.776,
+            "p99": 919.057
+          },
+          "offered_rps": 40.009753200652355,
+          "queue_wait_ms": {
+            "p50": 0.161,
+            "p95": 1.288,
+            "p99": 3.173
+          },
+          "schedule_lateness_ms": {
+            "p50": 0.081,
+            "p95": 0.803,
+            "p99": 1.826
+          },
+          "scheduled": 1679
+        },
+        "api_sample_sha256": "056f5fdfd5ee40e0a9501491a8e6e59de0bf27aba8adb27e9527b0b05abc7cb6",
+        "buffer_variant": "buf32",
+        "cell": "buf32-q4-c1000-openloop-cell4",
+        "client_quic_connections": 4,
+        "configured_tcp_to_h3_copy_buffer_bytes": 32768,
+        "download_cell_median_mbps": 6018.27,
+        "download_run_mbps": [
+          6063.598,
+          5972.942
+        ],
+        "full_verify_smoke": {
+          "connections": 8,
+          "download_bytes": 8388608,
+          "full_verify": true,
+          "upload_bytes": 8388608
+        },
+        "generator_completed_connections": 2000,
+        "generator_total_download_bytes": 16777216000,
+        "process_during_bulk": {
+          "client": {
+            "cpu_seconds": 65.65,
+            "vm_hwm_kib_at_end": 267964
+          },
+          "server": {
+            "cpu_seconds": 75.26,
+            "vm_hwm_kib_at_end": 162644
+          },
+          "target": {
+            "cpu_seconds": 15.05,
+            "vm_hwm_kib_at_end": 195080
+          }
+        },
+        "sanitized_run_jsonl_sha256": "b8b05160f51a4305f0c526012c264e853a9486247ea62f2e408d8936cbb4a7f9",
+        "server_sha256": "3f9d3faccd587b6832b62154fab50c4e42b62c1e82c17b573b941e89e13b6730"
+      }
+    ],
+    "deltas_percent_vs_32k": {
+      "download_median_of_cell_medians": -0.96,
+      "loaded_api_p95": 15.08,
+      "loaded_api_p99": 21.86,
+      "server_cpu_seconds": -0.44,
+      "server_hwm": 22.75
+    },
+    "group_summary": {
+      "buf32": {
+        "baseline_api_requests_total": 800,
+        "cells": 2,
+        "client_cpu_seconds_median": 64.845,
+        "client_hwm_kib_median": 261706.0,
+        "download_cell_medians_mbps": [
+          5858.7775,
+          6018.27
+        ],
+        "download_median_of_cell_medians_mbps": 5938.52375,
+        "download_run_rate_median_mbps": 5937.5225,
+        "download_run_rate_range_mbps": [
+          5815.452,
+          6063.598
+        ],
+        "loaded_api_errors_total": 0,
+        "loaded_api_p95_median_ms": 534.9145,
+        "loaded_api_p99_median_ms": 879.153,
+        "loaded_api_requests_total": 3218,
+        "server_cpu_seconds_median": 75.26,
+        "server_hwm_kib_median": 166464.0,
+        "target_cpu_seconds_median": 15.205
+      },
+      "buf64": {
+        "baseline_api_requests_total": 800,
+        "cells": 2,
+        "client_cpu_seconds_median": 64.225,
+        "client_hwm_kib_median": 266494.0,
+        "download_cell_medians_mbps": [
+          5842.486000000001,
+          5920.2474999999995
+        ],
+        "download_median_of_cell_medians_mbps": 5881.36675,
+        "download_run_rate_median_mbps": 5920.2474999999995,
+        "download_run_rate_range_mbps": [
+          5605.568,
+          6079.404
+        ],
+        "loaded_api_errors_total": 0,
+        "loaded_api_p95_median_ms": 615.5535,
+        "loaded_api_p99_median_ms": 1071.2955,
+        "loaded_api_requests_total": 3096,
+        "server_cpu_seconds_median": 74.93,
+        "server_hwm_kib_median": 204334.0,
+        "target_cpu_seconds_median": 15.225
+      }
+    },
+    "order": [
+      "buf32",
+      "buf64",
+      "buf64",
+      "buf32"
+    ],
+    "purpose": "one-variable A/B of Server TCP-to-H3 relay read-buffer size",
+    "sources": {
+      "client_commit": "155b3797103ed42b4adde2bb07538f9c0e550916",
+      "server_commit": "def712c36689d7ba4a57c3a1c1bd346aaa87d244"
+    },
+    "workload": {
+      "api_mode": "open-loop fixed arrival",
+      "api_workers": 64,
+      "arrival_interval_ms": 25.0,
+      "baseline_seconds_per_cell": 10,
+      "bulk_concurrency": 1000,
+      "bulk_cpu_affinity": "0-7",
+      "client_quic_connections": 4,
+      "comparison": "32 KiB versus 64 KiB Server TCP-to-H3 copy buffer only",
+      "download_bytes_per_connection": 8388608,
+      "measured_runs": 2,
+      "server_tcp_to_h3_copy_buffer_bytes": {
+        "buf32": 32768,
+        "buf64": 65536
+      },
+      "target_arrival_rate_per_second": 40,
+      "upload_bytes_per_connection": 0,
+      "warmup_runs": 1
+    }
+  },
+  "sources": {
+    "client_master": "155b3797103ed42b4adde2bb07538f9c0e550916",
+    "server_current_master": "def712c36689d7ba4a57c3a1c1bd346aaa87d244"
+  }
+}

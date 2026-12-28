@@ -10,7 +10,7 @@ This standalone Rust crate measures streaming TCP proxy throughput without buffe
 4. The target returns a fixed-size upload ACK.
 5. Connections synchronize on a download barrier.
 6. The generator sends `DOWNLOAD_READY`; only then does the target stream the response.
-7. Each warmup and measured run is emitted as JSON, followed by a summary record.
+7. Each warmup and measured run is emitted as JSON, followed by a summary record. Run records include upload and download per-connection throughput P10/P50/P99 in Mbps; P10 helps expose slower-flow behavior, and these are throughput percentiles rather than latency percentiles.
 
 The explicit download-ready barrier prevents response bytes coalesced with the ACK from escaping the download timer.
 
@@ -34,6 +34,23 @@ CHIMERA_HY2_QUIC_DIAG=1 cargo run -p chimera_server_app -- --config /path/to/ser
 Each connection requests a sample every 5 seconds. A process-wide fair FIFO limiter spaces emitted records by at least 250 ms, for a maximum of four diagnostic records per second across all connections. When several connections request a sample together, their records wait in queue; rates cover the full elapsed interval through emission, and delayed records do not block forwarding. This keeps diagnostic log volume bounded during concurrent runs without changing congestion control or pacing behavior. The warning-level records include an opaque process-local diagnostic ID and transport counters, not authentication credentials or peer addresses.
 
 Use these logs to locate transport-level stalls and pacing changes. They are diagnostic observations, not a substitute for payload-integrity checks or repeatable throughput measurements.
+
+The local Quinn GSO transmit-segment cap comparison and its scope limits are recorded in [the Hysteria 2 cap 10 vs 16 result](results/MINIMAL_HYSTERIA_QUINN_GSO_CAP_2026-11-30.md). The result is specific to verified loopback downloads with a concurrent API probe; it is not a WAN performance claim.
+
+The controlled HY2 Q1/Q4 loopback comparison and current-main Server CPU profile are recorded in [the Q1/Q4 server scaling result](results/HY2_SERVER_QPOOL_AND_PROFILE_2026-12-09.md). It covers 512-stream download throughput only and does not select the Client's production default.
+
+The 1,000-stream Q4/Q8 extension is recorded in [the 1,000-flow pool comparison](results/HY2_SERVER_QPOOL_C1000_Q4_Q8_2026-12-09.md). It compares the download-only loopback ceiling with closed-loop, fixed-arrival, and direct-control API probes; it does not choose a product default.
+
+The latest 1,000-flow CPU profiles and the Server 32 KiB versus 64 KiB relay-buffer A/B are recorded in [the HY2 profile and buffer result](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.md), with a [sanitized machine-readable record](results/HY2_SERVER_C1000_PROFILE_BUFFER_AB_2026-12-09.json). The profile is diagnostic; the unprofiled A/B found no reason to change the 32 KiB default.
+
+Five-pair Hysteria 2 Q4 Server A/B summary JSON can be checked with
+`python3 bench/chimera_perf/validate_paired_q4.py <summary.json>`. The validator enforces
+10 interleaved cells, five samples per Server, full-content warm-up checks, complete API results,
+and recorded binary hashes; `--self-test` checks that incomplete or failed summaries are rejected.
+The [Quinn sent-packet history A/B](results/HY2_SENT_PACKET_HISTORY_Q4_2026-12-11.md) records the
+local Q4 result and its measurement limits.
+The [product Client Q4/Q8 mixed-direction comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_CONCURRENT_MIXED_C1000_2026-12-11.md) records the 1,000-flow loopback follow-up, API impact and its full-duplex measurement limit.
+The [product Client Q4/Q8 fixed-work bidirectional comparison](results/HY2_PRODUCT_CLIENT_Q4_Q8_IPERF3_BIDIR_C128_2026-12-11.md) records 128 streams per direction, a concurrent API probe and the raw TCP loopback reference, including the actual iperf3 measurement-window caveat.
 
 ## Raw TCP baseline
 

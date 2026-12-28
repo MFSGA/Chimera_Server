@@ -17,6 +17,7 @@ fn get_hysteria2_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     static INSTANCE: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     INSTANCE
         .get_or_init(|| {
+            #[expect(deprecated, reason = "HY2 retains Ring packet protection with AWS-LC hybrid KX below")]
             let mut provider = rustls::crypto::ring::default_provider();
             // Keep the AWS-LC hybrid group available for clients which only
             // offer X25519MLKEM768 without changing Ring's default preference.

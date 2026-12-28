@@ -5,19 +5,33 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+chimera_address = { workspace = true }
+chimera_stream = { workspace = true }
+chimera_user_domain = { workspace = true }
+chimera_traffic = { workspace = true }
+chimera_resolver = { workspace = true }
+chimera_server_config = { workspace = true }
+chimera_reality = { workspace = true, optional = true }
+chimera_geodata = { workspace = true }
+chimera_tls_wire = { workspace = true }
+chimera_mkcp = { workspace = true, optional = true, features = ["runtime"] }
+chimera_xudp_wire = { workspace = true, optional = true }
+chimera_reverse_mux_wire = { workspace = true, optional = true }
+chimera_proxy_protocol = { workspace = true }
+chimera_vless_wire = { workspace = true, optional = true }
+chimera_grpc_wire = { workspace = true, optional = true }
+chimera_trojan_udp_wire = { workspace = true, optional = true }
+chimera_socket = { workspace = true }
+chimera_mcp = { workspace = true, optional = true }
+chimera_server_proto = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true, optional = true }
-tonic-prost = { workspace = true, optional = true }
 prost = { workspace = true }
-prost-types = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 
 serde = { workspace = true }
-serde_path_to_error = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml = { workspace = true }
-json5 = { workspace = true }
 
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -38,7 +52,7 @@ rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-native-certs = { workspace = true }
 
-axum = { workspace = true }
+axum = { workspace = true, optional = true }
 http-body-util = { workspace = true }
 h2 = { workspace = true }
 hyper = { workspace = true }
@@ -46,16 +60,16 @@ mime_guess = { workspace = true }
 hyper-util = { workspace = true }
 tokio-util = { workspace = true }
 
-quinn = { workspace = true }
-quinn-proto = { workspace = true }
+quinn = { workspace = true, optional = true }
+quinn-proto = { workspace = true, optional = true }
 socket2 = { workspace = true }
 libc = { workspace = true }
 dashmap = { workspace = true, optional = true }
 lru = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
-h3-quinn = { workspace = true }
-h3 = { workspace = true }
+h3-quinn = { workspace = true, optional = true }
+h3 = { workspace = true, optional = true }
 bytes = { workspace = true }
 
 http = { workspace = true }
@@ -65,7 +79,7 @@ rand = { workspace = true }
 sha2 = { workspace = true }
 boringtun = { workspace = true, optional = true }
 tun = { workspace = true, optional = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 blake2 = { workspace = true, optional = true }
@@ -74,7 +88,6 @@ aes = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 shake = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
-rcgen = { workspace = true, optional = true }
 subtle = { workspace = true }
 x509-parser = { version = "0.18", optional = true }
 
@@ -82,45 +95,58 @@ x509-parser = { version = "0.18", optional = true }
 # implemented and packet-tested on Linux; widen after target-specific adapters
 # and packet/lifecycle checks exist for another maintained OS.
 [target.'cfg(target_os = "linux")'.dependencies]
+chimera_tun_linux = { workspace = true, optional = true }
 watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", package = "watfaq-netstack", optional = true }
-rtnetlink = { workspace = true, optional = true }
-
-[build-dependencies]
-tonic-build = { workspace = true }
-tonic-prost-build = { workspace = true }
-protoc-bin-vendored = { workspace = true }
 
 [dev-dependencies]
+hex = { workspace = true }
 rcgen = { workspace = true, features = ["aws_lc_rs"] }
 etherparse = "0.21.0"
+json5 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+# The shared QUIC listener-health test also compiles in no-feature lib tests.
+quinn = { workspace = true }
 
 [features]
 brutal-ack-batch-trace = []
 brutal-pacing-trace = []
-hysteria = ["uuid", "lru", "flate2", "blake2"]
+hysteria = ["dep:reqwest", "uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "chimera_server_config/hysteria"]
+# The main app and `full` enable mKCP; dedicated inbound builds can omit it.
+# Configurations requesting it are rejected explicitly when it is uncompiled.
+mkcp = ["dep:chimera_mkcp"]
 http = []
 mixed = ["http"]
-httpupgrade = []
-grpc_transport = []
-trojan = []
-ws = []
-tls = ["x509-parser"]
-reality = ["rcgen", "x509-parser"]
+httpupgrade = ["chimera_proxy_protocol/inbound", "chimera_server_config/httpupgrade"]
+grpc_transport = ["dep:chimera_grpc_wire", "chimera_server_config/grpc_transport"]
+trojan = ["dep:chimera_trojan_udp_wire", "chimera_server_config/trojan"]
+ws = ["chimera_proxy_protocol/inbound", "chimera_server_config/ws"]
+# TLS also supports the existing XHTTP/3 inbound and outbound paths.
+tls = ["x509-parser", "chimera_stream/tls", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
+reality = ["vless", "dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality", "chimera_server_config/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
-vless = []
-vless-reverse = ["vless"]
-vmess = ["md-5", "shake", "sha1"]
-wireguard = ["dep:boringtun", "dep:tun"]
-tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:rtnetlink"]
+vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire", "chimera_server_config/vless"]
+vless-reverse = ["vless", "dep:chimera_reverse_mux_wire"]
+vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire", "chimera_server_config/vmess"]
+wireguard = ["dep:boringtun", "dep:tun", "chimera_server_config/wireguard"]
+tun-runtime = ["dep:tun", "dep:watfaq-netstack", "dep:chimera_tun_linux"]
 tun-gateway = ["tun-runtime"]
-xray-tun = ["tun-runtime"]
-tuic = ["dashmap", "lru", "uuid"]
-traffic = []
-api = ["tonic", "tonic-prost", "prost-types", "tokio-stream"]
+xray-tun = ["tun-runtime", "chimera_server_config/xray-tun"]
+tuic = ["dashmap", "lru", "uuid", "dep:quinn", "dep:quinn-proto", "chimera_server_config/tuic"]
+# HY2 proxy masquerade keeps async HTTP and SOCKS proxy support. Standalone
+# monitoring services and remote configuration have separate owners.
+monitoring = ["dep:axum", "dep:chimera_mcp", "reqwest/blocking"]
+remote-config = ["reqwest/blocking"]
+traffic = ["chimera_traffic/traffic"]
+api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 
-full = [
+# Positive features keep the private-address policy independent of the
+# ordered Freedom rule compiler. Raw protocol selection opts into neither.
+freedom-firewall = []
+freedom-default-policy = []
+freedom-protection = ["freedom-firewall", "freedom-default-policy"]
+protocols = [
     "hysteria",
+    "mkcp",
     "http",
     "mixed",
     "httpupgrade",
@@ -135,8 +161,7 @@ full = [
     "vmess",
     "wireguard",
     "tuic",
-    "api",
-    "traffic",
 ]
+full = ["protocols", "api", "traffic", "monitoring", "remote-config", "freedom-protection"]
 
 default = ["full"]

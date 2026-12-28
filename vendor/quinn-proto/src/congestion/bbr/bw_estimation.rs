@@ -1,10 +1,12 @@
 use std::fmt::{Debug, Display, Formatter};
 
+use super::delivery::DeliverySampler;
 use super::min_max::MinMax;
 use crate::{Duration, Instant};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BandwidthEstimation {
+    pub(super) delivery: DeliverySampler,
     total_acked: u64,
     prev_total_acked: u64,
     acked_time: Option<Instant>,
@@ -25,6 +27,24 @@ impl BandwidthEstimation {
         self.sent_time = Some(now);
     }
 
+    pub(super) fn on_packet_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        space: crate::SpaceId,
+        number: u64,
+        bytes: u64,
+    ) {
+        // Even a missing sampling snapshot must not skip congestion accounting.
+        self.total_acked += bytes;
+        self.delivery.ack(now, sent, space, number, bytes);
+    }
+
+    pub(super) fn finish_batch(&mut self, round: u64) {
+        self.delivery.finish_batch(&mut self.max_filter, round);
+    }
+
+    // Compatibility path for callers without packet-number callbacks.
     pub(crate) fn on_ack(
         &mut self,
         now: Instant,
@@ -70,6 +90,8 @@ impl BandwidthEstimation {
     /// Reset sampling intervals after the connection moves to a new network path.
     /// Keep the learned maximum bandwidth while ensuring samples do not span two paths.
     pub(crate) fn on_path_migration(&mut self) {
+        self.delivery = DeliverySampler::default();
+        self.acked_at_last_window = self.total_acked;
         self.prev_total_sent = self.total_sent;
         self.prev_sent_time = None;
         self.sent_time = None;
@@ -95,9 +117,18 @@ impl BandwidthEstimation {
         if window_duration_ns == 0 {
             return None;
         }
-        let b_ns = bytes * 1_000_000_000;
-        let bytes_per_second = b_ns / (window_duration_ns as u64);
-        Some(bytes_per_second)
+        // A delivery interval can span a whole flight, not just one MTU.
+        if window_duration_ns <= u64::MAX as u128 {
+            if let Some(scaled) = bytes.checked_mul(1_000_000_000) {
+                return Some(scaled / window_duration_ns as u64);
+            }
+        }
+        let rate = (bytes as u128 * 1_000_000_000) / window_duration_ns;
+        Some(if rate > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            rate as u64
+        })
     }
 }
 

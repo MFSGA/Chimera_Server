@@ -2,6 +2,48 @@
 
 This folder defines literal config structs and the conversion into runtime `ServerConfig`.
 
+## Proxy-only builds
+
+Build the app with `--no-default-features --features full-performance`.
+The profile forwards `protocols`, including gRPC **transport**, but omits
+management and monitoring. It keeps local files, `stdin:`, multi-inbound
+configuration, user authentication, normal DNS, routing and timeout policy.
+TUN and the site gateway remain separate opt-ins. This profile does not
+enforce the default Freedom private-address filter. See the
+[Freedom defaults](#freedom-firewall-and-finalrules-subset) before deployment.
+
+| Add this feature | Capability and missing-feature behavior |
+| --- | --- |
+| `api` | Management gRPC. Without it, even a tag-only `api` object is rejected before a listener can be reserved. |
+| `traffic` | Byte counters and online registry. Needed for `stats`, enabled statistics flags and `StatsService`. |
+| `monitoring` | Required for `mcp`, `metrics`, `observatory`, `burstObservatory` and rule `webhook` objects. MCP listeners also require `traffic`. |
+| `remote-config` | Required for HTTP, HTTPS and HTTP over Unix socket configuration sources. Platform restrictions still apply. |
+| `freedom-default-policy` | Default private-address restrictions on applicable inbounds. |
+| `freedom-firewall` | Explicit Freedom rules including private-destination allow exceptions. |
+
+To reproduce the earlier performance profile, add
+`traffic,api,monitoring,remote-config`. The raw app `protocols` and
+`minimal-*-core` profiles also omit monitoring and remote configuration.
+Only opt into these capabilities when required by the service configuration.
+
+## mKCP transport feature
+
+The main `chimera_server_app` enables the `mkcp` library feature in all of its
+build profiles, including reduced-feature builds. Applications embedding
+`chimera_server_lib` with default features disabled must enable `mkcp` alongside
+the desired inbound protocol to use `network: "kcp"` or `network: "mkcp"`.
+When the feature is absent, both names are rejected during configuration
+compilation with an explicit capability error. Directly constructed mKCP
+runtime configurations are also rejected instead of starting another transport.
+
+The dedicated Hysteria2 and TCP REALITY binaries do not enable the mKCP runtime.
+Their shared configuration schema still includes the mKCP configuration value
+type; that alone does not compile the mKCP transport engine.
+
+QUIC is selected by `hysteria`, `tuic`, or `tls`. The `tls` feature retains
+HTTP/3 for XHTTP inbounds and outbounds. Hysteria2 also enables HTTP/3; TUIC
+does not require it. TCP REALITY by itself does not enable QUIC or HTTP/3.
+
 ## TUIC v5 inbound (feature: tuic)
 
 - `protocol`: `"tuic"` (alias `"tuicV5"`)
@@ -10,6 +52,37 @@ This folder defines literal config structs and the conversion into runtime `Serv
   - `password`: string (required)
   - `zeroRttHandshake`: bool (optional, default `false`)
 - `streamSettings.tlsSettings` is required and provides the certificate/key used for QUIC.
+
+## VLESS inbound users
+
+Static VLESS inbounds accept either `settings.users` or `settings.clients`.
+A non-null `clients` array takes precedence, including `[]`. Omit `clients`
+or set it to `null` to use `users`. The lists never merge. Both can be empty
+when users are provisioned dynamically. The selected entries follow the same
+flow, reverse, email and level rules. The authentication index uses Xray UUID
+and short-ID conversion while preserving configured IDs and labels for policy
+and accounting. An inbound user cannot specify nonempty `encryption`.
+
+Chimera requires `settings.decryption` to be explicitly set to `"none"`.
+Unsupported values are rejected with the inbound tag and field name. Neither
+startup nor `--check` prints the supplied value. VLESS Encryption remains
+unsupported. Avoid duplicate case variants of user or policy keys, such as
+`clients` and `Clients`. Chimera rejects these ambiguous inputs.
+
+The file loader requires the exact lowercase value `none`. HandlerService
+also accepts an omitted or empty protobuf string for existing panels. It
+cannot distinguish those two inputs. Unsupported decryption modes, nonzero
+XOR or time parameters, nonempty padding and nonempty inbound account
+encryption are errors. A four-element or longer Vision `testseed` is
+unsupported. HandlerService rejects inbound fallbacks it cannot install.
+The file loader retains its existing TCP fallback support.
+
+File users, `AddInbound` and `AlterInbound` validate UUIDs or Xray short IDs,
+flow and reverse settings before publication. Supply IDs exactly as intended.
+Whitespace is significant in nonempty IDs and all-whitespace IDs are invalid.
+Use `xtls-rprx-vision` only on direct TCP VLESS under TLS or REALITY.
+An incompatible dynamic update returns `InvalidArgument` without changing
+the active users. This is stricter than accepting a user that cannot connect.
 
 ## VLESS Reverse over REALITY
 
@@ -316,12 +389,49 @@ and reads the status transitions from `ObservatoryService.GetOutboundStatus`;
 the two tests cover the site path and RPC projection independently. Both Xray's
 `probeURL` spelling and the serialized `probeUrl` spelling are accepted.
 
-## Freedom `finalRules` subset
+## Freedom `firewall` and `finalRules` subset
 
-Freedom outbound settings support ordered `finalRules` matching `action`,
-`network`, `port`, and literal IPv4/IPv6 `ip` CIDRs. The first matching rule
-decides whether the target is allowed. `network` accepts a string, a comma-
-separated string, or an array; when omitted it follows Xray's TCP default.
+**Build contract.** The main app, library and both dedicated servers enable
+`freedom-firewall` and `freedom-default-policy` by default. The app and library
+also expose `freedom-protection` for both. Raw library or dedicated builds
+using `--no-default-features` must explicitly add back the desired features.
+The app's existing named presets retain both protections.
+
+- Without `freedom-firewall`, the compiler rejects non-null `firewall` and
+  `finalRules`, even `[]`. HandlerService rejects Freedom rules before publishing
+  an outbound. Omission and null remain valid.
+- Without `freedom-default-policy`, ordinary inbounds can reach local and
+  private networks unless another layer denies access. The server plan emits
+  a warning. Explicit rules still apply when compiled. VLESS Reverse still
+  denies every unmatched target, including when both features are absent.
+- Without `traffic`, the server plan rejects `stats` (including `{}`), enabled
+  system or user statistics, `StatsService`, and `mcp.listen`. Timeout policies
+  remain valid. Without `api`, the server rejects any non-null `api` object.
+  These options preserve authentication, user-domain policy and routing.
+
+The following behavior describes default builds.
+
+Static Freedom outbounds use `settings.firewall` when present and non-null.
+An empty array disables the configured list and retains the protocol defaults.
+Only a missing or null `firewall` selects the legacy `settings.finalRules`.
+The first matching rule decides whether to allow or block the target.
+
+**QUIC UDP upgrade.** Hysteria2 and TUIC apply the selected Freedom rules
+to every complete datagram, including an existing association that changes
+destinations. Hysteria2 blocks private and loopback targets by default.
+Add a narrow UDP allow rule for each intended private destination and port.
+TUIC retains its permissive default in the absence of a matching rule.
+A cached DNS answer is reused for the current destination. Every candidate
+must be allowed. IPv4-mapped IPv6 destinations use the IPv4 policy. An
+explicit block drops that datagram and leaves the association usable for
+other allowed targets. Authorization is rechecked on the next datagram.
+
+**Upgrade note.** An omitted, null or empty-array `network` matches both TCP
+and UDP, also for existing `finalRules`. Set `"network": "tcp"` explicitly
+to keep a rule TCP-only. Use a single name, an array or a comma-separated
+string without spaces, such as `"tcp,udp"`. As in Xray, whitespace is part
+of each network name. Check old allow rules before upgrading.
+
 `port` accepts a number or a comma-separated string of ports/ranges. `ip`
 accepts a string or array of literal IP/CIDR strings and positive Xray GeoIP
 references (`geoip:CODE`, `ext:geoip.dat:CODE`, or
@@ -341,8 +451,9 @@ Shadowsocks inbounds. An explicit matching `allow` rule overrides that default.
 The Edge `reverse.siteToSite` map/ACL remains a separate, narrower Chimera
 extension: it maps Overlay destinations and checks the mapped LAN endpoint.
 
-This is a partial compatibility slice. IP reverse-match,
-`blockDelay`, non-default `domainStrategy`/`targetStrategy`, redirect/destination
+For static rules, unsupported `delay`, `blockDelay`, `reply` and nonempty
+`logLevel` fail configuration validation. IP reverse-match,
+non-default `domainStrategy`/`targetStrategy`, redirect/destination
 override, nonzero `userLevel`, fragment/noise, and Freedom socket/dialer settings
 fail explicitly until implemented. A denied connection is closed or its UDP
 packet dropped immediately; Xray's configurable/default delayed blackhole is
@@ -933,7 +1044,20 @@ identity policy and Edge destination ACLs remain necessary.
 If the process is killed without graceful shutdown, Linux removes routes when
 the TUN link closes but may retain the source rule. Its empty table lets lookups
 continue to later rules; remove that stale rule before restarting with the same
-priority.
+priority. TUN cleanup shares the `shutdown.gracePeriodSeconds` deadline
+(10 seconds by default). When that value is zero, connection draining is
+immediate, while listener and service cleanup retain a one-second minimum so
+owners can observe cancellation. If cleanup times out or fails, shutdown returns an error
+and reports that the affected TUN's kernel resource state may be unknown.
+An owner can continue cleanup only while the Tokio runtime remains alive; a
+subsequent process/runtime exit can interrupt it. Inspect the configured device,
+route table and rule priority before restarting, and remove a remaining rule or
+route only after confirming it belongs to this service. Signal supervision
+currently begins after startup completes, so this does not guarantee cleanup
+when the process is terminated during startup. Listener joins and service waits
+share the cleanup deadline; connection draining uses the configured grace
+period exactly, including zero. This does not bound total process shutdown:
+runtime shutdown can still wait on non-yielding work.
 
 This manages routing only in Chimera's Linux network namespace. It does not
 configure upstream Office routers, forwarding, firewall policy, NAT, or DNS;
@@ -965,8 +1089,8 @@ bound listener is released, and the latter confirms the TUN device is removed.
 The device-creation case also checks that the original I/O error kind is
 retained (for example, an interface-name conflict is not reported as a
 permission failure). Server shutdown signals the TUN service
-to leave its packet loop and awaits the service task, which then drops the
-device and netstack handles. Server calls the vendored
+to leave its packet loop and waits up to the configured grace period for its
+cleanup. Server calls the vendored
 `TcpListener::shutdown` and awaits its internal TCP packet-engine task before
 releasing the device; `Drop` remains an abort fallback if graceful shutdown is
 not reached.

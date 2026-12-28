@@ -546,7 +546,7 @@ pub(crate) async fn start_global_session_udp_worker(
             VecDeque::<PendingGlobalUdpResponse>::with_capacity(
                 UDP_SESSION_CHANNEL_CAPACITY,
             );
-        let mut idle = Box::pin(sleep(idle_timeout));
+        let mut idle = std::pin::pin!(sleep(idle_timeout));
         let has_error = loop {
             while let Some(pending) = pending_responses.pop_front() {
                 match forward_global_udp_response(&task_attachment, pending).await {
@@ -736,7 +736,7 @@ async fn start_global_reverse_udp_worker(
             VecDeque::<PendingGlobalUdpResponse>::with_capacity(
                 UDP_SESSION_CHANNEL_CAPACITY,
             );
-        let mut idle = Box::pin(sleep(idle_timeout));
+        let mut idle = std::pin::pin!(sleep(idle_timeout));
         let has_error = loop {
             while let Some(pending) = pending_responses.pop_front() {
                 match forward_global_udp_response(&task_attachment, pending).await {

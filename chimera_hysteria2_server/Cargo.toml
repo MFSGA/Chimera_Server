@@ -1,0 +1,20 @@
+[package]
+name = "chimera_hysteria2_server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = [
+    "hysteria",
+] }
+clap = { workspace = true }
+tokio = { workspace = true }
+
+[features]
+default = ["traffic", "freedom-firewall", "freedom-default-policy", "monitoring", "remote-config"]
+traffic = ["chimera_server_lib/traffic"]
+freedom-firewall = ["chimera_server_lib/freedom-firewall"]
+freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]
+monitoring = ["chimera_server_lib/monitoring"]
+remote-config = ["chimera_server_lib/remote-config"]

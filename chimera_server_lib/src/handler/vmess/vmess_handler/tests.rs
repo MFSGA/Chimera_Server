@@ -1024,6 +1024,10 @@ async fn fragmented_mux_request_preserves_first_xudp_frame() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    all(feature = "freedom-default-policy", not(feature = "freedom-firewall")),
+    ignore = "loopback success requires an explicit Freedom allow rule in this build"
+)]
 async fn mux_xudp_roundtrips_through_runtime() {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await

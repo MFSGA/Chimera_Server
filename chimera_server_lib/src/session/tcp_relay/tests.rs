@@ -725,3 +725,9 @@ async fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
     let connected = connect.await.map_err(io::Error::other)??;
     Ok((connected, accepted))
 }
+
+#[cfg(not(feature = "traffic"))]
+#[test]
+fn disabled_metering_has_no_relay_counters() {
+    assert_eq!(std::mem::size_of::<RelayTrafficAccounting>(), 0);
+}

@@ -5,13 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false }
+# Preserve mKCP support in all main-app profiles, including reduced builds.
+chimera_server_lib = { path = "../chimera_server_lib", version = "*", default-features = false, features = ["mkcp"] }
 clap = { workspace = true }
 
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }
 bytes = { workspace = true }
+futures = { workspace = true }
 libc = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
@@ -25,6 +27,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
@@ -32,15 +35,31 @@ tonic-prost = { workspace = true }
 default = ["full"]
 brutal-ack-batch-trace = ["chimera_server_lib/brutal-ack-batch-trace"]
 brutal-pacing-trace = ["chimera_server_lib/brutal-pacing-trace"]
-full = ["chimera_server_lib/full"]
-minimal-hysteria = ["chimera_server_lib/hysteria", "chimera_server_lib/traffic"]
-minimal-vless = ["chimera_server_lib/vless"]
-minimal-vless-tls = ["chimera_server_lib/vless", "chimera_server_lib/tls"]
-minimal-vless-reality = ["chimera_server_lib/vless", "chimera_server_lib/reality"]
-vless-reverse = ["chimera_server_lib/vless-reverse"]
+# The pre-existing presets retain both Freedom protections. Build one
+# package at a time: Cargo unifies features across workspace dependants.
+freedom-firewall = ["chimera_server_lib/freedom-firewall"]
+freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]
+freedom-protection = ["freedom-firewall", "freedom-default-policy"]
+traffic = ["chimera_server_lib/traffic"]
+api = ["chimera_server_lib/api"]
+monitoring = ["chimera_server_lib/monitoring"]
+remote-config = ["chimera_server_lib/remote-config"]
+protocols = ["chimera_server_lib/protocols"]
+# All ordinary proxy protocols, no control plane, telemetry or URL loader.
+full-performance = ["protocols"]
+full-core = ["protocols", "api", "traffic", "monitoring", "remote-config", "freedom-default-policy"]
+full = ["full-core", "freedom-firewall", "chimera_server_lib/full"]
+
+minimal-hysteria-core = ["chimera_server_lib/hysteria"]
+minimal-hysteria = ["minimal-hysteria-core", "traffic", "freedom-protection", "monitoring", "remote-config"]
+minimal-vless-core = ["chimera_server_lib/vless"]
+minimal-vless = ["minimal-vless-core", "freedom-protection", "monitoring", "remote-config"]
+minimal-vless-tls = ["minimal-vless", "chimera_server_lib/tls"]
+minimal-vless-reality = ["minimal-vless", "chimera_server_lib/reality"]
+vless-reverse = ["chimera_server_lib/vless-reverse", "freedom-protection", "monitoring", "remote-config"]
 vless-reverse-tls = ["vless-reverse", "chimera_server_lib/tls"]
 vless-reverse-reality = ["vless-reverse", "chimera_server_lib/reality"]
-ws = ["chimera_server_lib/ws"]
-wireguard = ["chimera_server_lib/wireguard"]
-tun-gateway = ["chimera_server_lib/tun-gateway"]
-xray-tun = ["chimera_server_lib/xray-tun"]
+ws = ["chimera_server_lib/ws", "freedom-protection", "monitoring", "remote-config"]
+wireguard = ["chimera_server_lib/wireguard", "freedom-protection", "monitoring", "remote-config"]
+tun-gateway = ["chimera_server_lib/tun-gateway", "freedom-protection", "monitoring", "remote-config"]
+xray-tun = ["chimera_server_lib/xray-tun", "freedom-protection", "monitoring", "remote-config"]

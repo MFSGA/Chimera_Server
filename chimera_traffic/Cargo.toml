@@ -1,0 +1,17 @@
+[package]
+name = "chimera_traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera_stream = { workspace = true }
+slab = { version = "0.4", optional = true }
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+
+[features]
+default = ["traffic"]
+traffic = ["dep:slab"]

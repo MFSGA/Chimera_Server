@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     convert::TryFrom,
     future::{Future, poll_fn},
-    io::{Error, ErrorKind},
+    io::{Error, ErrorKind, IoSlice},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -15,7 +15,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use h3::quic::{
-    RecvStream as H3RecvStream, SendStream as H3SendStream, SendStreamUnframed,
+    BidiStream as H3BidiStream, RecvStream as H3RecvStream,
+    SendStream as H3SendStream, SendStreamUnframed,
 };
 use h3_quinn::BidiStream;
 use http::{Request, Response, StatusCode};
@@ -38,9 +39,10 @@ use crate::{
     config::server_config::{Hysteria2Client, Hysteria2ServerConfig},
     outbound::{InboundRoutingMetadata, connect_tcp_outbound_with_vless_route},
     resolver::Resolver,
-    runtime::DataPlaneRuntime,
+    runtime::{DataPlaneRuntime, TrafficPolicyRuntime},
     traffic::{
-        MeteredStream, TrafficContext, TrafficDirection, register_connection,
+        MeteredStream, TrafficContext, TrafficDirection, record_transfer_ref,
+        register_connection,
     },
 };
 
@@ -208,7 +210,7 @@ fn hysteria2_traffic_context(
     client: &Hysteria2Client,
     inbound_tag: &str,
     peer_addr: SocketAddr,
-    runtime: &DataPlaneRuntime,
+    traffic_policy: &TrafficPolicyRuntime,
 ) -> TrafficContext {
     let identity = client
         .email
@@ -220,7 +222,7 @@ fn hysteria2_traffic_context(
         .with_inbound_tag(inbound_tag.to_string())
         .with_client_ip(peer_addr.ip())
         .with_user_level(client.level);
-    runtime.apply_traffic_stats_policy(&mut context);
+    traffic_policy.apply_traffic_stats_policy(&mut context);
     context
 }
 

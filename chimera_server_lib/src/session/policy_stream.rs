@@ -2,7 +2,6 @@ use std::{
     future::pending,
     io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -178,7 +177,7 @@ pub(crate) async fn copy_bidirectional_with_timeouts_and_accounting<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
@@ -192,7 +191,7 @@ async fn copy_bidirectional_with_timeouts_inner<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: Arc<RelayTrafficAccounting>,
+    accounting: RelayTrafficAccounting,
     force_splice_downlink: bool,
 ) -> io::Result<TcpRelayResult>
 where
@@ -388,7 +387,10 @@ mod tests {
     };
 
     use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex},
+        io::{
+            AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
+            duplex as tokio_duplex,
+        },
         sync::Notify,
         time::{advance, sleep, timeout},
     };
@@ -396,6 +398,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use tokio::{net::TcpListener, net::TcpStream};
 
+    use crate::async_stream::test_support::duplex;
     use crate::runtime::PolicyRelayTimeouts;
 
     #[cfg(target_os = "linux")]
@@ -479,21 +482,6 @@ mod tests {
         }
     }
 
-    impl crate::async_stream::AsyncPing for tokio::io::DuplexStream {
-        fn supports_ping(&self) -> bool {
-            false
-        }
-
-        fn poll_write_ping(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<bool>> {
-            std::task::Poll::Ready(Ok(false))
-        }
-    }
-
-    impl crate::async_stream::AsyncStream for tokio::io::DuplexStream {}
-
     #[tokio::test]
     async fn relay_times_out_after_configured_inactivity() {
         let (mut left, _left_peer) = duplex(64);
@@ -552,7 +540,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn successful_writes_reset_idle_deadline_without_new_reads() {
         let (mut left, mut left_peer) = duplex(64);
-        let (right, mut right_peer) = duplex(1);
+        let (right, mut right_peer) = tokio_duplex(1);
         let writes = Arc::new(AtomicUsize::new(0));
         let writes_changed = Arc::new(Notify::new());
         let mut right = WriteObservedStream {

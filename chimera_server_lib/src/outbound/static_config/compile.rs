@@ -117,12 +117,22 @@ pub(crate) fn compile_static_outbound(
     let (proxy_settings_type, proxy_settings_value) = match protocol.as_str() {
         "freedom" => {
             let config = match item.settings.as_ref() {
-                Some(settings) => settings.deserialize().map_err(|error| {
-                    format!(
-                        "invalid freedom outbound {} settings: {error}",
-                        item.tag
+                Some(settings) => {
+                    let mut value = settings.0.clone();
+                    crate::config::normalize_xray_fields(
+                        &mut value,
+                        &["firewall", "finalRules"],
                     )
-                })?,
+                    .map_err(|field| {
+                        format!(
+                            "freedom outbound {} has duplicate {field}",
+                            item.tag
+                        )
+                    })?;
+                    serde_json::from_value(value).map_err(|_| {
+                        format!("invalid freedom outbound {} settings", item.tag)
+                    })?
+                }
                 None => StaticFreedomConfig::default(),
             };
             for (field, value) in &config.other_settings {
@@ -156,6 +166,19 @@ pub(crate) fn compile_static_outbound(
                     item.tag
                 ));
             }
+            #[cfg(not(feature = "freedom-firewall"))]
+            if config.firewall.is_some() || config.final_rules.is_some() {
+                return Err(format!(
+                    "freedom outbound {} firewall/finalRules requires the freedom-firewall feature",
+                    item.tag
+                ));
+            }
+            // Xray falls back to finalRules only for a nil firewall, never for [].
+            #[cfg(feature = "freedom-firewall")]
+            let (field, rules) = match config.firewall {
+                Some(rules) => ("firewall", rules),
+                None => ("finalRules", config.final_rules.unwrap_or_default()),
+            };
             let payload = FreedomConfigPayload {
                 domain_strategy: 0,
                 destination_override: None,
@@ -163,10 +186,12 @@ pub(crate) fn compile_static_outbound(
                 fragment: None,
                 proxy_protocol: config.proxy_protocol,
                 noises: Vec::new(),
+                #[cfg(not(feature = "freedom-firewall"))]
+                final_rules: Vec::new(),
+                #[cfg(feature = "freedom-firewall")]
                 final_rules:
                     super::super::freedom_rules::compile_static_final_rules(
-                        config.final_rules.as_deref().unwrap_or_default(),
-                        &item.tag,
+                        rules, &item.tag, field,
                     )?,
             };
             (
@@ -1508,7 +1533,10 @@ pub(crate) fn parse_xray_uuid(value: &str) -> Result<[u8; 16], String> {
         if source.first() == Some(&b'-') {
             source = &source[1..];
         }
-        if source.len() < group_len {
+        // from_str_radix also accepts a leading '+', unlike Go's hex.Decode.
+        if source.len() < group_len
+            || !source[..group_len].iter().all(u8::is_ascii_hexdigit)
+        {
             return Err("invalid VLESS UUID".to_string());
         }
         for pair in source[..group_len].as_chunks::<2>().0 {

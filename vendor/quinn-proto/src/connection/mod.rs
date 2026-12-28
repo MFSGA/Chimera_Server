@@ -1450,7 +1450,7 @@ impl Connection {
                 .map_or(true, |pn| ack.largest > pn)
             {
                 space.largest_acked_packet = Some(ack.largest);
-                if let Some(info) = space.sent_packets.get(&ack.largest) {
+                if let Some(info) = space.sent_packets.get(ack.largest) {
                     // This should always succeed, but a misbehaving peer might ACK a packet we
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
@@ -1466,7 +1466,7 @@ impl Connection {
         let mut newly_acked = ArrayRangeSet::new();
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+            for (pn, _) in self.spaces[space].sent_packets.range(range) {
                 newly_acked.insert_one(pn);
             }
         }
@@ -1709,7 +1709,7 @@ impl Connection {
         let space = &mut self.spaces[pn_space];
         space.loss_time = None;
 
-        for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
+        for (packet, info) in space.sent_packets.range(0..largest_acked_packet) {
             if prev_packet != Some(packet.wrapping_sub(1)) {
                 // An intervening packet was acknowledged
                 persistent_congestion_start = None;
@@ -1759,7 +1759,11 @@ impl Connection {
         // OnPacketsLost
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let old_bytes_in_flight = self.path.in_flight.bytes;
-            let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
+            let largest_lost_sent = self.spaces[pn_space]
+                .sent_packets
+                .get(largest_lost)
+                .expect("lost packet must remain tracked")
+                .time_sent;
             self.stats.path.lost_packets += lost_packets.len() as u64;
             self.stats.path.lost_bytes += size_of_lost_packets;
             trace!(
@@ -2544,19 +2548,8 @@ impl Connection {
 
                 // Retransmit all 0-RTT data
                 let zero_rtt = mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
-                for (packet_number, info) in zero_rtt {
-                    if info.path_generation == self.path.generation() {
-                        self.path
-                            .congestion
-                            .on_packet_discarded(SpaceId::Data, packet_number);
-                    } else if let Some((_, previous_path)) = self.prev_path.as_mut() {
-                        if info.path_generation == previous_path.generation() {
-                            previous_path
-                                .congestion
-                                .on_packet_discarded(SpaceId::Data, packet_number);
-                        }
-                    }
-                    self.remove_in_flight(&info);
+                for (packet_number, info) in zero_rtt.into_entries() {
+                    self.discard_early_packet(packet_number, &info);
                     self.spaces[SpaceId::Data].pending |= info.retransmits;
                 }
                 self.streams.retransmit_all_for_0rtt();
@@ -2621,8 +2614,8 @@ impl Connection {
                             // Discard 0-RTT packets
                             let sent_packets =
                                 mem::take(&mut self.spaces[SpaceId::Data].sent_packets);
-                            for packet in sent_packets.into_values() {
-                                self.remove_in_flight(&packet);
+                            for (number, packet) in sent_packets.into_entries() {
+                                self.discard_early_packet(number, &packet);
                             }
                         } else {
                             self.accepted_0rtt = true;
@@ -3737,6 +3730,20 @@ impl Connection {
                 .outgoing
                 .front()
                 .is_some_and(|x| x.size(true) <= max_size)
+    }
+
+    // Retry and rejected 0-RTT both discard sent packets but keep the
+    // Data number space. Retire each snapshot on its original path.
+    fn discard_early_packet(&mut self, number: u64, packet: &SentPacket) {
+        for path in [&mut self.path]
+            .into_iter()
+            .chain(self.prev_path.as_mut().map(|(_, data)| data))
+        {
+            if path.remove_in_flight(packet) {
+                path.congestion.on_packet_discarded(SpaceId::Data, number);
+                return;
+            }
+        }
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned

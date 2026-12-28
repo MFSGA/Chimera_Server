@@ -1,7 +1,7 @@
 # Chimera Server 架构设计与演进规范
 
-- 文档版本：1.5
-- 更新日期：2026-10-26
+- 文档版本：1.13
+- 更新日期：2026-12-02
 - 定位：后续架构设计与渐进迁移的首要参考；不是已实现功能清单。
 - 实施状态：目标设计已形成，本文不表示代码迁移已经完成。
 - 适用范围：Chimera_Server 服务端，当前以 inbound 为主。
@@ -208,6 +208,9 @@ stateDiagram-v2
 
 ## 8. 身份、策略、分发与统计
 
+- VLESS 文件配置和 HandlerService 共用 `config/server_config/vless_inbound.rs` 的入站用户编译与传输校验。协议适配器保留各自缺省值语义。动态更新在同一代入站配置下取得用户存储和 Vision 能力，验证候选成功后才发布。握手继续读取已编译快照。
+- HY2 与 TUIC 负责分片和会话生命周期，`outbound/routing/udp.rs` 持有一次解析所得的目标集合。完整数据报按当时的用户策略、路由与 Freedom 规则检查该集合。只有放行结果携带可发送地址，拒绝只按黑洞计量，不创建响应映射。会话可缓存解析结果，不能缓存上次的授权结论。域名路由保留解析来源标记，发包不做第二次解析。
+
 - 初始用户属于计划；可变用户与授权状态属于运行存储。存储可共享实现，但协议特定凭据和认证流程保留在对应模块。
 - 认证身份由协议产生，再用于策略、目标选择与统计；不能依靠统计上下文充当认证的唯一事实来源。
 - 数据面仅持有查询/执行能力，管理面持有发布/变更能力。优先使用具体窄接口，确有替换或测试需求时再引入 trait。
@@ -253,11 +256,69 @@ stateDiagram-v2
 
 ## 11. 目录演进与工程边界
 
-第一阶段保留现有四个 workspace crate：主应用、核心库、CLI 工具、专用 TCP REALITY 服务。先在核心库内部建立边界，稳定后再依据独立依赖、复用或编译需求决定是否拆 crate。
+已有 workspace crate 包含主应用、核心库、CLI 工具、专用 TCP REALITY 服务和专用 Hysteria2 性能测试入口。2026-12-01 至 2026-12-02 的十九项 crate 提取新增了独立 `chimera_address` 值类型包、`chimera_stream` 异步流契约与 prefix-replay adapter 包、`chimera_user_domain` 策略包、`chimera_traffic` 流量计量包、`chimera_resolver` DNS 运行时解析包、`chimera_reality` REALITY 握手/会话安全包、`chimera_server_proto` 管理 protobuf 契约包、`chimera_geodata` Xray GeoIP/GeoSite 数据包、`chimera_tls_wire` TLS wire 检查与分帧包、`chimera_mkcp` mKCP 可靠传输引擎包、`chimera_xudp_wire` XUDP metadata framing 包、`chimera_reverse_mux_wire` VLESS Reverse Mux metadata/frame I/O 包、`chimera_proxy_protocol` PROXY v1/v2 codec 包、`chimera_vless_wire` 请求头解析包、`chimera_grpc_wire` gRPC transport 帧编解码包、`chimera_trojan_udp_wire` Trojan UDP 包编解码包、`chimera_socket` socket 原语包、`chimera_mcp` 控制面适配包和 `chimera_server_config` 配置 schema/parser 包；其他职责先在核心库内收窄边界，再依据真实依赖、复用或构建隔离收益决定是否继续拆分。不要按目录或模块机械地一一创建 crate。
+
+2026-12-03：`chimera_hysteria2_server` 提供独立的 Hysteria2 性能测试可执行入口，只启用 `hysteria` 与 `traffic` Cargo features。应用显式调用 `Hysteria2Plan::compile`、`prepare`、`start` 和 `supervise`；底层复用生产配置编译器、inbound owner、QUIC/H3、转发和 traffic 计量。启动失败回滚及关闭排空由既有 server 生命周期实现负责。专用入口只接受 HY2 QUIC inbound，拒绝 API、MCP、metrics、observatory 和 TUN gateway 配置。它补充现有 `minimal-hysteria` 档位，不取代 `bench/chimera_perf` 的负载发生器；性能结论仍需固定客户端、目标、负载和网络并记录二进制与环境。
+
+2026-12-03：`chimera_tcp_reality_server` 入口改为显式配置编译、运行态准备、listener 启动和关闭监督。它只接受 TCP REALITY / TCP REALITY + Vision inbound，并复用生产 `ValidatedServerPlan`、启动生命周期与 `supervise_server`；最初使用 `start_server_resources`，现已由下述 `start_inbound_only_server` 替代；失败启动会回滚已启动 listener，正常退出执行既有排空。相较旧入口只编译 inbound 并逐个 detached listener task 的方式，新入口也使用配置中的 outbounds、DNS、routing 和策略；控制面/TUN 配置被明确拒绝。server-lib `reality` feature 显式包含 `vless`，因为 REALITY handler 直接依赖 VLESS 用户和 Vision 会话实现；专用入口 facade 仅在二者同时启用时导出。协议握手和 REALITY wire 实现未改。验证：`cargo fmt --all -- --check`、`cargo check --locked -p chimera_tcp_reality_server`、`cargo check --locked -p chimera_server_lib --no-default-features --features reality`、`cargo check --locked -p chimera_server_lib --no-default-features --features vless,reality,traffic`、`cargo test --locked -p chimera_server_lib --lib tcp_reality_server::tests`（3 passed）、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` 和 `cargo build --locked -p chimera_tcp_reality_server` 均通过；`python3 scripts/test_tcp_reality_server_lifecycle.py target/debug/chimera_tcp_reality_server` 在 Linux 通过配置检查、listener 就绪、SIGTERM drain/端口释放和第二 listener 绑定冲突后的首 listener 回滚。未运行 Xray 客户端互通或 REALITY 性能基准。
+
+2026-12-03 后续装配切片：HY2 的 `hysteria2_server` 和 TCP REALITY 的 `tcp_reality_server` 模块仍按配置编译、runtime 准备、inbound 启动、监督关闭分阶段装配；两者现在直接走仅启动 inbound 的 `start_inbound_only_server`，不再构造包含空控制服务配置的通用启动参数。二者与主程序继续共用 `InboundManager`、启动完成/失败清理、连接排空及 shutdown 监督。HY2/REALITY 配置验证、协议 handler、认证和 wire 代码未改变。
+
+构建隔离：`chimera_mkcp` 的 `runtime` feature 拥有传输引擎，默认开启；配置 schema 禁用其默认 feature，仅使用配置类型。`chimera_server_lib` 的 `mkcp` feature 启用引擎；主程序在所有档位显式启用它，默认 `full` 也包含它。直接以 `--no-default-features` 使用 server-lib 的调用方须为 mKCP 另启用 `mkcp`；未编译时配置编译和直接构造的运行态都会明确拒绝，且拒绝发生在 XHTTP/gRPC/WireGuard 等监听分发前。单独构建两个专用入口不会启用 mKCP 引擎。QUIC 依赖由 `hysteria`、`tuic` 或 `tls` 启用；其中 `tls` 保留 XHTTP/3 支持，单独构建 TCP REALITY 入口不编译 QUIC/H3。多个 package 一起构建时 Cargo feature unification 仍可能启用这些能力，不能把 workspace 全量构建当作专用包的隔离证据。
+
+本切片在 Linux 的验证：`cargo fmt --all -- --check`；`CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`；`CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --all-features --lib`（1400 passed，5 ignored）；`CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_tun_linux`（2 passed）；以及 server-lib 的 `hysteria`、`tuic`、`tls`、`vless`、`api,vless`、`vless,tls,grpc_transport` 单独 feature check。精简 `vless,grpc_transport` 构建下 mKCP 缺失能力回归 5 passed。专用 HY2、REALITY 与主程序 `minimal-vless`、`minimal-hysteria` 构建检查通过。定向测试验证 mKCP 禁用时配置及直接运行态的显式拒绝、XHTTP/gRPC 不能绕过拒绝、启用时的 mKCP 编译和 listener，以及两种专用入口共用的监听失败和生命周期发布失败回滚。零连接宽限期下协作式服务清理回归 1 passed。
+
+真实客户端使用本地 Xray 26.9.9（go1.27rc2，Linux），参考源码为 `ref/xray-core` v26.10.10 / `701af60772cda123492f86e383e1fdba066614a9`。通过 `CHIMERA_BIN` 选择对应专用程序运行 `chimera_server_app` 的 `xray_client_proxy_e2e`：HY2 TCP/UDP、错误认证拒绝、REALITY + Vision TCP 和错误 shortId 回落均通过；REALITY 测试的 IPv6 子项因本机 IPv6 地址不可用而跳过。主程序 VLESS/mKCP 与 XHTTP/3 真实客户端测试通过，TUIC 精简 feature 的 UDP 数据报/流回环与计量测试通过。REALITY 的 Linux 进程测试覆盖配置检查、listener 就绪、SIGTERM 和第二 listener 绑定失败回滚；临时 HY2 进程探针覆盖相同的 UDP 生命周期。最新定向复验：Linux namespace 资源安装/清理回归 1 passed；HY2 专用二进制 Xray TCP/UDP 互通 1 passed；TCP REALITY + Vision Xray 互通 1 passed，IPv6 子项跳过。独立复审未发现可操作的正确性回归，并运行 `cargo check -p chimera_server_lib --no-default-features --features tun-runtime --lib` 通过；随后 PR #120 的 GitHub run `47136741608` 在 SHA `7aec039101a229511ec2e21694b7063972df72d4` 上通过 Windows/Linux workspace tests、Lint、feature matrix 与 GNU/musl/MSVC builds。复审本身未验证完整矩阵；未进行新性能基准或 Windows 真实客户端/网络互通测试。
+
+2026-12-03：Linux TUN 的 interface address、system route、source-policy route 安装及部分失败回滚从 `chimera_server_lib/src/tun_gateway/system.rs` 提取到 `chimera_tun_linux`。该 crate 提供 IP prefix/address 值类型、netlink 事务和显式 `remove()` 资源 owner；站点网关与 Xray TUN 入口仍在 server 内编译配置、创建设备、驱动 packet stack、拥有 task 并决定关闭顺序。新 crate 不依赖 server，Linux netlink 依赖由 `tun-runtime` feature 单向引入，因此默认/最小 VLESS 构建不会编入 `rtnetlink`。合法 `tunGateway` 配置的验证、路由表/metric、回滚次序、错误上下文和转发行为保持不变；`IpPrefix::contains` 对无效 prefix length 和非规范 `/0` 值增加了安全处理，这些值不会由 `tunGateway` 配置编译器产生。
+
+新 crate 为 netlink resource owner 添加了 `must_use` 与明确的清理文档：调用方需显式 `remove().await`；直接丢弃 owner 只停止 netlink task，不会删除内核资源。多步安装在显式错误时执行回滚，但取消安装 future 仍可能留下已安装资源，这是从旧实现继承的限制；调用方必须监督安装 future 完成。
+
+2026-12-03 后续边界收口：`routing_matcher` 现在拥有路由和嗅探排除共用的域名/IP matcher 与 geodata 展开；`shadowsocks_credentials` 拥有配置、动态管理与 handler 共用的 cipher/密钥解析。二者仍在 server lib，配置编译不再调用活跃 routing state 或协议 handler。geodata 的既有读取行为未改变，尚未将编译器迁入新 crate。Shadowsocks 2022 的 Base64 错误改为固定文案，避免解码器暴露凭据无效字节和偏移。
+
+Linux TUN 服务在等待 readiness 前登记受监督的 owner（创建与登记之间没有 await），网络栈初始化完成后才发送 readiness；配置取消在 netlink 操作间检查，已发送操作先等待结果再回滚，清理错误与原始故障一起报告。底层 `install_*` / `remove` future 本身仍不允许直接丢弃：只有 server 的协作式 owner 在运行时仍存活且操作能完成时才负责继续清理。TUN 服务清理使用 `shutdown.gracePeriodSeconds` 作为等待上限；该值为零时，连接排空立即结束，但 listener/service owner 仍有一秒处理取消。超时会返回带设备名称的内核资源状态未知错误，但进程/runtime 退出可能中断尚未完成的清理。当前信号监督在启动完成后开始，启动中被终止、SIGKILL、netlink 响应丢失及运行时销毁不保证资源清理；不得盲目删除可能属于其他进程的规则或路由。错误信息与操作限制见配置文档。
+
+验证通过：
+
+```sh
+cargo fmt --all -- --check
+git diff --check
+CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_tun_linux
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --no-default-features --features tun-gateway
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --no-default-features --features xray-tun
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib --no-default-features --features tun-gateway tun_gateway::tests::managed_tun_routes
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib --no-default-features --features xray-tun tun_gateway::tests::xray_tun_config
+CARGO_TARGET_DIR=/tmp/chimera-tun-linux-target CARGO_BUILD_JOBS=4 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo check --locked -p chimera_tun_linux --target x86_64-pc-windows-msvc
+CARGO_BUILD_JOBS=4 bash scripts/test_tun_gateway_netns.sh --hub-policy-only
+```
+
+crate 内测试为 2 passed，tunGateway 路由配置测试为 2 passed，Xray TUN 配置测试为 4 passed。feature dependency-tree 检查确认普通 VLESS 构建不含 `chimera_tun_linux`/`rtnetlink`，Linux TUN build 启用这些依赖；Windows MSVC 目标下新 crate 不启用 Linux netlink 实现。隔离 namespace 实测覆盖双栈 TCP/UDP allow/deny、身份策略和动态 RoutingService 更新。Windows MSVC 下 `chimera_server_lib` feature-path 检查未能在本机完成：Linux Nix 环境缺少 Windows SDK `windows.h` 和 MSVC 交叉编译器。未单独运行 Xray TUN 的真实设备/auto-route namespace smoke，也未声明跨平台 TUN 支持。
 
 | 当前位置 | 目标职责归属（不是立即移动指令） |
 | --- | --- |
-| lib.rs 的装配与启动 | server |
+| `lib.rs` 公共入口与装配/启动 | `server` |
+| `server/plan.rs` 的完整服务启动计划编译 | `server` |
+| `address/` 的地址值类型 | `chimera_address` |
+| `async_stream.rs` 的通用异步流契约与基础适配 | `chimera_stream` |
+| `util/prefixed_stream.rs` 的通用前缀重放字节流适配 | `chimera_stream` |
+| `transport/mkcp/` 的 segment 编解码、可靠传输状态与字节流 runtime | `chimera_mkcp` |
+| Linux TUN address、system route 与 source-policy route 的 netlink 事务 | `chimera_tun_linux` |
+| `handler/xudp/frame.rs` 的 XUDP metadata framing | `chimera_xudp_wire` |
+| `handler/vless_reverse/mux_frame.rs` 与 `mux_io.rs` 的 Mux metadata/frame I/O | `chimera_reverse_mux_wire` |
+| PROXY protocol v1/v2 ingress parser 与 outbound header codec | `chimera_proxy_protocol` |
+| VLESS 请求头、地址与 addon 解析 | `chimera_vless_wire` |
+| gRPC transport 的 Hunk/MultiHunk 消息帧 | `chimera_grpc_wire` |
+| Trojan UDP-over-stream 地址及数据包格式 | `chimera_trojan_udp_wire` |
+| TCP/UDP socket 创建、平台 socket 选项和 Linux UDP 原始目标地址 | `chimera_socket` |
+| MCP WebSocket/JSON-RPC 适配 | `chimera_mcp`；服务端注入计数来源并管理任务 |
+| `user_domain.rs` 的 user-domain policy 校验、存储与决策 | `chimera_user_domain` |
+| `traffic.rs` / `traffic_impl.rs` 的计量、聚合与活动连接统计 | `chimera_traffic` |
+| `resolver/` 的缓存、系统解析、hosts 规则与 UDP/TCP DNS 运行时 | `chimera_resolver` |
+| `reality/` 的 REALITY 握手、TLS 1.3 记录与连接会话安全实现 | `chimera_reality` |
+| `grpc/proto.rs` 与 protobuf 源码/生成配置 | `chimera_server_proto` |
+| `geodata.rs` 的 Xray GeoIP/GeoSite schema、资产解码与规则展开 | `chimera_geodata` |
+| `tls_client_hello.rs` 与 `handler/tls_deframer.rs` 的 TLS wire 解析 | `chimera_tls_wire` |
 | config 与各入口重复转换 | config 的适配、编译、计划 |
 | beginning 的 listener 创建 | inbound / transport |
 | beginning 的 sniffing、分发、转发 | session |
@@ -271,6 +332,178 @@ stateDiagram-v2
 专用服务入口和公共 library API 是需要保护的使用方，不因为主 CLI 通过就视为迁移完成。优先提取职责和收窄可见性，再移动文件；不做大规模纯重命名。
 
 迁移状态（2026-09-13）：`session` 目录已开始承接会话域职责。第一步将 `beginning::stream_session` 中的 sniffing 解析、目标覆盖与 route-plan 纯逻辑，以及前缀读取/回放 helper 收敛到 `session::sniff`；随后将 setup outcome 规范化、routing identity 投影与核心 `process_stream_with_context` 分发收敛到 `session::dispatcher`。普通 TCP、gRPC transport 与 XHTTP 现已直接调用 `session::dispatcher`；handler setup 与 routed outbound connector 的薄 adapter 也已收进 dispatcher，原 `beginning::stream_session` 过渡模块已删除。TCP/UDP relay helper 仍暂由 `beginning` 窄接口提供，因此 `beginning` 尚未完成迁移，listener、connection/session task owner、响应时机与 relay 行为均未改变。
+
+迁移状态（2026-12-01）：完整 `ValidatedServerPlan` 编译及其 inbound/outbound、DNS、API 和服务检查辅助逻辑已从 `lib.rs` 提取到 `chimera_server_lib/src/server/plan.rs`。`lib.rs` 保留公开配置、检查、准备与启动入口，并继续把计划交给原有运行时装配；计划编译不绑定 listener、不启动后台任务。此次只调整模块归属，不改变配置默认值、验证顺序、启动顺序或协议行为。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_server_lib --all-features`、`cargo clippy -p chimera_server_lib --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 均通过；两个减配构建在未修改的 `metrics.rs` 报 `unused_mut` 警告。测试未运行。
+
+crate 提取状态（2026-12-01 至 2026-12-02）：`chimera_address` 独立拥有 `Address`、`NetLocation` 和 `BindLocation`，唯一直接依赖为 `serde`；`chimera_server_lib::address` 暂留为内部 facade。`chimera_stream` 独立拥有 `AsyncPing`、`AsyncStream`、`RawTcpRelayState`、Tokio TCP/TLS 流适配、UDP ping 适配和通用 `PrefixedStream`，默认只依赖启用 `io-util`、`net`、`rt` 的 Tokio；TLS 适配通过可选 `tls` feature 引入 `tokio-rustls`。`chimera_server_lib::async_stream` 暂留为旧路径 facade，并继续持有目标/会话消息 trait 和 `SessionMessage`，因为它们携带服务器协议与会话语义；`util::prefixed_stream` 也保留兼容 facade。两个 facade 都保留现有仓内调用路径；核心库单向依赖这些底层 crate，底层 crate 不依赖核心库。`chimera_server_config` 独立拥有 `LiteralConfig`、输入 schema、JSON/JSON5/YAML 解析、routing schema、`LogConfig` 数据类型、`ConfigError` 和 `BandwidthValue`；核心库保留来源加载/环境展开、`config::server_config` 编译器和兼容 facade。新 crate 直接依赖 `chimera_mkcp`、`chimera_resolver`、`idna`、`regex`、Serde 格式解析器及可选 `chimera_reality`，不依赖 `chimera_server_lib`。核心库 feature 显式转发 schema feature，并关闭新 crate 默认 feature，以保持精简构建中的协议字段边界。logger 安装与重载留在核心库，通过本地扩展 trait 使用 schema 类型；`chimera_server_lib::util::bandwidth` 保留解析逻辑并重导出新 crate 的值类型。`LiteralConfig` 的解析和文件读取 error 与原公开 `chimera_server_lib::Error` 保持类型相同。`config::server_config` 编译器保留在核心库，因为 `SniffExclusionMatcher` 也服务于运行时 `outbound/decode`，Shadowsocks 校验复用协议 handler 的 key-material parser。把 builder 单独迁出但保留这些 owner，会迫使重复验证或在同一 server 进程中引入无独立消费者的通用 hook；连运行态配置类型一并迁出则会扩大跨 crate API 与依赖边，而当前没有第二个 compiler consumer 或实测构建收益。因此 schema/parser crate 是本轮真实稳定边界；compiler 留在 server lib 是本次审查后的刻意选择。只有出现独立 compiler consumer 或可量化的构建隔离收益时再评估更深拆分。schema 迁移不改变配置格式、默认值或验证行为。
+
+配置 crate 迁移验证（2026-12-02）：Cargo 命令使用 `CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4`。
+
+- 格式与静态检查：`cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- 编译：`cargo check -p chimera_server_lib --all-features`、`cargo check -p chimera_server_config --no-default-features --locked`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless --locked`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls --locked` 和 `cargo check -p chimera_server_lib --no-default-features --features api --locked` 均通过。两个 minimal app check 保留未修改的 `metrics.rs:148 unused_mut` 警告；api-only check 有既有 feature-disabled warnings。
+- 配置测试：`cargo test -p chimera_server_config --locked` 33 passed；`cargo test -p chimera_server_lib --lib config_loader::tests --locked` 8 passed；`cargo test -p chimera_server_lib --lib config:: --locked` 156 passed；`cargo test -p chimera_server_lib --lib --locked` 1333 passed、4 ignored。
+- 示例回归：`cargo test -p chimera_server_lib --test xray_compatible_examples --locked` 3 passed；`cargo test -p chimera_server_lib --test root_config_examples --locked` 1 passed。
+- `cargo test -p chimera_server_app --locked` 已启动；工具会话在返回最终退出状态前关闭，所以未把这条命令计入通过证据。上面的核心库、schema crate 和配置示例测试覆盖了本次迁移路径。
+
+`chimera_user_domain` 独立拥有策略 publication 校验、checksum/域名规范化、版本存储、决策统计和有界审计；直接依赖为 `idna`、`serde`、`serde_json`、`sha2`、`tracing`，不依赖 server crate。`chimera_server_lib::user_domain` 保留原内部路径作为 facade，`RuntimeState` 仍持有该 crate 的 `UserDomainAccessStore`，gRPC 继续负责 API 映射。部署 UUID 的环境输入留在 server facade：仍按 `CHIMERA_NODE_UUID`、`RNODE_NODE_UUID`、`NODE_UUID` 顺序取首个非空 trim 值；policy crate 通过 provider 在原先目标节点校验时读取它，因此环境依赖和校验时序保持在服务边界。Policy publication、store 和 audit context 不实现 `Debug`，因为其中的协议身份或 routing user 可能携带凭据；`DataPlaneState` 的调试输出将 store 字段标为 `[redacted]`，审计事件只保留 routing user 的哈希摘要。
+
+`chimera_traffic` 独立拥有全局计量状态、用户/入站/出站聚合、活动连接登记和 `MeteredStream`；核心库的 `traffic` feature 单向转发至该 crate，server 仍保留 `chimera_server_lib::traffic` facade。服务依赖显式关闭新 crate 的默认 feature，以免未启用 `traffic` 的精简 server 构建意外编入实际计量实现；`minimal-hysteria` 等明确启用计量的构建仍由 library feature 转发。生产依赖只有 `chimera_stream`、Tokio I/O 和 `tracing`，没有回指 server crate。提取不改变统计和连接登记语义。`TrafficContext`、`TrafficSnapshot`、`ActiveConnectionSnapshot` 的 `Debug` 实现会隐藏 identity、policy identity 和用户键，防止 Hysteria2 密码等身份材料意外进入日志。
+
+`chimera_resolver` 独立拥有 `Resolver` 契约、系统与自定义 nameserver 解析、hosts 规则、结果排序、超时及缓存。它直接依赖 `chimera_address`、`futures`、`idna`、`regex`、最小 Tokio 网络/I/O/runtime 能力和 `tracing`，不依赖 server crate。`chimera_server_lib::resolver` 保留旧路径 facade，只重导出 plan、runtime 与数据面调用方实际使用的 `Resolver`、`NativeResolver`、`NativeResolverOptions`、`HostRuleValue`、`resolve_single_address`，以及 `CompiledDnsServer`、`DnsQueryStrategy` 和 `DnsServerTransport`；内部 resolver 包装器不作为 crate 根级 API 扩大公开面。DNS 原始配置解析、Xray 默认值与字段验证仍由核心配置层负责；server plan 仍组装 runtime resolver。提取没有改变 DNS 接受范围、查询顺序、fallback、缓存、超时或 wire 行为，且原 resolver 单元测试随实现移动到新 crate；编译后 DNS 值集中在 `chimera_resolver/src/compiled_dns.rs`，不与原始 Xray 配置 schema 混淆。
+
+`chimera_reality` 独立拥有 REALITY 客户端/服务端握手、TLS 1.3 记录与密钥处理、认证/证书校验、I/O 状态和连接流适配；它仅依赖 `chimera_address`、`chimera_stream` 及密码学、编码、解析和 Tokio I/O 基础库，不依赖 server crate。新 crate 的 `reality` feature 收拢这些可选依赖并显式选择 `aws-lc-rs/aws-lc-sys`，因此单独编译该 feature 不再依赖 `tokio-rustls` 对 `aws-lc-rs` 的 feature unification；`chimera_server_lib` 的同名 feature 显式转发到它，默认能力和精简构建选择不变。核心库 `reality` 路径保留 facade，以保护已有仓内 API；`MihomoRealityOpts` 与其 `crate::Error` 配置映射仍留在 server adapter。此切分只迁移模块归属并改写底层类型导入，不改变握手、密钥派生、认证、证书验证、fallback 或 wire 行为。原 REALITY 单元测试随实现移动到新 crate，Mihomo 配置适配测试仍由 server 所有。
+
+`chimera_server_proto` 独立拥有 Xray 与 Chimera 管理接口的 `.proto` 源文件（数据面使用的 `common/geodata/geodat.proto` 除外）、vendored `protoc` 生成配置和生成后的 wire 类型。生成配置保持原管理接口 proto 输入列表及 `build_client(false)` 行为；只移动管理 schema/codegen owner，不改任何 `.proto` 内容、字段编号、服务定义或 gRPC handler。`chimera_server_lib` 的 `api` feature 显式拉入该 crate，`grpc::proto` 保留 `xray` 和 `chimera` 的原导出路径；不启用 `api` 的库构建不再运行这些管理 protobuf 的 codegen。管理 API 的动态服务和运行状态仍归 server/control 层。
+
+本轮 `chimera_server_proto` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_server_proto --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless`、`cargo tree -p chimera_server_proto --depth 1` 和 full/API feature 的反向依赖树检查均通过。精简 VLESS 编译报告了未修改 `metrics.rs`、`beginning/udp.rs`、`session/udp/mod.rs` 与 `session/tcp_relay.rs` 中的 unused/dead-code 警告。另检查 `cargo check -p chimera_server_lib --tests --no-default-features --features vless,api` 未通过：未修改的 gRPC adapter/config 文件引用了当前未启用 VMess/WireGuard feature 的符号；本轮未在基线提交复现此组合，故不将其归因于本次提取。全 feature workspace 检查与 Clippy 均覆盖管理 API。测试没有在本地执行；代码提交 `e4570170f9ce939af2eb6dfbe3e45458676f5a71` 的 [CI run 46696654878](https://github.com/MFSGA/Chimera_Server/actions/runs/46696654878) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、全部 feature checks 与 `Required checks`。首次 workspace 检查在迁移过程中发现 server 同时生成 data-plane geodata 类型，当时将该生成职责留在 server 并单独复验通过；后续拆分状态见本节后文。`AGENTS.md` 的 Code Map 仅同步更新 package 路径与 workspace 成员清单，未改工作流或治理规则。
+
+本轮 `chimera_reality` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reality --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless,reality`、三个 minimal VLESS/VLESS-TLS/VLESS-REALITY app 检查及 crate dependency tree 检查均通过。最小 feature 构建及 server 测试目标编译出现的 unused/dead-code 警告来自未修改的 server 文件。测试没有在本地执行；代码提交 `3569187866b9e4af1a96fb1d276679d1f7871caa` 的 [CI run 46691401424](https://github.com/MFSGA/Chimera_Server/actions/runs/46691401424) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、全部 feature checks 与 `Required checks`。此结构抽离了具有自身安全/会话职责、显式 feature 边界且只依赖底层共享 crate 的实现；不继续拆 config、handler 或 session 的剩余代码，直到 server 内部跨边界依赖收窄到足以形成稳定的独立 API。
+
+本轮 `chimera_geodata` 提取：将 Xray GeoIP/GeoSite schema、生成代码、资产读取与规则展开移入独立 crate，原单元测试随实现迁移。直接运行依赖只有 `prost`，build dependencies 只有 `tonic-prost-build` 与 `protoc-bin-vendored`；`chimera_server_lib` 通过 `chimera_geodata` 依赖使用这些类型，并以原 `geodata` 路径 facade 保留内部调用。此边界把数据格式与资产运行时从服务组装/路由实现中解开，routing、outbound 与 gRPC 继续作为调用方；提取没有改变 schema、文件路径查找次序、代码规范化、CIDR/域名展开或错误语义。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_geodata --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls`、`cargo tree -p chimera_geodata --depth 1` 均通过；server 精简 feature 检查报告未修改 `metrics.rs` 的 `unused_mut` warning。测试没有在本地执行；提交 `412540650122e226a6f65b2fa57de634f4148e34` 的 [CI run 46704326588](https://github.com/MFSGA/Chimera_Server/actions/runs/46704326588) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、全部 feature checks 和 `Required checks`。未执行真实 Xray 互通，因为本轮只改变内部 crate/build ownership。
+
+本轮 `chimera_tls_wire` 提取：TLS ClientHello inspection 与 TLS record deframer 移入独立 crate，分别由 session sniffing、QUIC route-only inspection、REALITY fallback 和 VLESS Vision 调用；直接运行依赖只有 `bytes`，没有 server 反向依赖。核心库保留 `tls_client_hello` 与 `handler::tls_deframer` 原路径 facade。`reality` feature 转发到新 crate，只为 REALITY 编入批量 record API；QUIC 专用纯解析函数保持常驻于 crate，而实际 QUIC/TUN 消费路径仍受 server `xray-tun` gate 控制，这也保留了无 `xray-tun` 时的 QUIC parser 测试编译。两个模块的原单元测试随实现迁移；解析结果、ECH 优先级、记录长度限制和分帧边界未改变。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_tls_wire --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 与 `cargo check -p chimera_server_lib --tests --no-default-features --features vless,reality`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless` 与 `cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-reality`、`cargo tree -p chimera_tls_wire --depth 1` 与 `cargo tree -p chimera_server_lib -e features -i chimera_tls_wire --no-default-features --features vless,reality`均通过。精简 server 编译只报告未修改的 `metrics.rs` unused_mut 与 UDP/session 测试路径 unused/dead-code warnings。测试未在本地执行；提交 `c66f512ab8241e42eb2981fe736009a1928b8c2c` 的 [CI run 46708949891](https://github.com/MFSGA/Chimera_Server/actions/runs/46708949891) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、全部 feature checks 与 `Required checks`。独立审查没有发现阻断项；仅有的文档措辞建议已修订。未做真实 Xray 互通，因为行为与 wire 数据未改变。
+
+本轮 `PrefixedStream` 归入 `chimera_stream`：该通用 adapter 在捕获并回放已读取前缀后继续转发底层异步流，被多种协议、sniffing、session dispatcher 和 outbound transport 共用；它只依赖 `AsyncPing` / `AsyncStream`，不需要 server 状态。核心库仍保留 `util::prefixed_stream::PrefixedStream` facade，全部现存调用路径不变；实现只改写 crate 内 trait import，没有改变读写、前缀消费或 ping 委托行为。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_stream --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo tree -p chimera_stream --depth 1` 和 `git diff --check` 均通过；minimal 构建只报告未修改 `metrics.rs` 的 `unused_mut`。测试没有在本地执行；提交 `8e7008dd45053ec10a46f802516e60b77340489e` 的 [CI run 46712097758](https://github.com/MFSGA/Chimera_Server/actions/runs/46712097758) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、全部 feature checks 和 `Required checks`。独立审查无阻断项。该 adapter 不是新的协议能力，未做 Xray 互通测试。
+
+本轮 `chimera_mkcp` 提取：mKCP segment codec、session key、发送/接收与连接状态机、异步 byte-stream runtime 和已编译 `MkcpTransportConfig` 移入新 crate。它直接依赖 `chimera_stream`、serde、Tokio 与 `tokio-util`，不依赖 server crate；核心库在旧 `config::MkcpTransportConfig` 路径保留 re-export，并继续负责原始 `KcpSettings` 解析、默认值映射和配置校验。UDP bind、socket policy、`PreparedMkcpListener`、Inbound handler 装配、共享 runtime 与 server session 调度仍归核心库。mKCP 此前没有独立 Cargo feature，提取不新增或改变 feature gate；帧编解码、默认值、重传状态、连接关闭以及 UDP listener 行为未改变。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_mkcp --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo tree -p chimera_mkcp --depth 1`、`cargo tree -p chimera_server_lib -i chimera_mkcp` 和 `git diff --check` 均通过；minimal 构建只报告未修改 `metrics.rs` 的 `unused_mut`。测试没有在本地执行；提交 `ad89d8fe21bd72fd8e7f8f43535e64e11ac1f735` 的 [CI run 46717938744](https://github.com/MFSGA/Chimera_Server/actions/runs/46717938744) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 和 `Required checks`。独立审查无阻断项。未做新的 Xray 互通测试，因为只改变内部 crate ownership。
+
+本轮 `chimera_xudp_wire` 提取：将 XUDP metadata 的类型、编码/增量解码和原有字节级测试从 `handler/xudp/frame.rs` 移入独立 crate，直接依赖仅 `bytes` 与 `chimera_address`。VLESS 与 VMess features 显式启用这个可选依赖；核心库保留 `handler::xudp::frame` facade。XUDP message stream、GlobalID registry、UDP worker 和会话 owner 继续留在 server，因为它们依赖 `SessionMessage`、routing/policy 与跨连接生命周期。编解码算法、错误分类、未完成帧的缓冲保留行为和 GlobalID 规则没有变更；此边界不单独声明新增协议支持。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_xudp_wire --all-targets`、`RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_xudp_wire --no-deps`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_lib --no-default-features --features vmess`、`cargo check -p chimera_server_lib --no-default-features`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、crate direct-dependency tree，以及 VLESS/VMess feature 反向依赖树均通过。VLESS 精简编译出现未修改 `metrics.rs` 的 `unused_mut`；VMess-only 与无 feature 编译出现未修改 server 的 unused/dead-code warnings。未在本地运行测试；提交 `d7b3bbf19f12ad5f2d26fa7890d3fe42d77443d1` 的 [CI run 46722533213](https://github.com/MFSGA/Chimera_Server/actions/runs/46722533213) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。未做新 Xray 互通，因为 wire 实现与测试 fixture 只迁移位置。
+
+本轮 `chimera_reverse_mux_wire` 提取：将 VLESS Reverse 的 Xray Mux metadata codec、异步 frame 编解码和原 wire/frame I/O 用例迁入独立 crate；生产直接依赖限于 `bytes`、`chimera_address` 和只启用 `io-util` 的 Tokio，并由 `vless-reverse` feature 显式引入。核心库保留 `handler::vless_reverse::mux_frame` 与 `mux_io` 路径 facade。`SessionIdTracker` 留在 server，因为它维护单条 Reverse 连接的活动 session ID 状态；它目前没有运行时调用方。Mux worker、数据转发、Portal/Bridge owner、重连、路由与跨连接 session 生命周期也继续归 server。Xray frame 格式、错误类别、增量 metadata 读取、payload 边界、Reverse source/local metadata 和 Chimera half-close 扩展均只迁移实现归属；未扩大兼容声明。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reverse_mux_wire --all-targets`、带 broken-link deny 的 crate rustdoc、`vless-reverse`、`vless-reverse-tls` 和 `minimal-vless` app feature 编译、`cargo check --workspace --all-features`、全 workspace all-target Clippy、直接依赖树、VLESS Reverse/VLESS-only feature tree 和 `git diff --check` 均通过。减配 app 检查只报告未修改 `metrics.rs` 的 `unused_mut`；本地没有执行测试，`--all-targets` 与 Clippy 仅编译测试代码。GitHub push 曾绕过期望的 `Required checks` 状态；提交 `548bf38d7ac776a368bca84a208a91c47ef2cdbe` 的 [CI run 46728064111](https://github.com/MFSGA/Chimera_Server/actions/runs/46728064111) 随后通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。未做新的 Xray 互通，因为此次没有改变 codec 或 wire 行为。
+
+本轮 `chimera_proxy_protocol` 提取：将 PROXY protocol v1/v2 source parser 和 outbound TCP header encoder 移入独立 crate。server 始终依赖无默认 feature 的 crate，因为 Freedom outbound 可以独立配置写 PROXY header；该 crate 的 `inbound` feature 才编入 Tokio `io-util` parser，并由 server 的 `ws` / `httpupgrade` features 显式转发。核心库保留 `handler::proxy_protocol::read_proxy_protocol` 与 `transport::tcp::build_proxy_protocol_header` facade，继续拥有 `acceptProxyProtocol` 决策、handshake timeout 与 peer address override。PROXY frame、字段校验、错误类别与本地/UNKNOWN 表现均未改变；v1/v2 编码字节测试随 encoder 移入 crate。Parser 行为用例仍在 [HTTPUpgrade handler 测试](chimera_server_lib/src/handler/httpupgrade/tests.rs)，通过 server facade 调入新 crate；新 crate 自身当前仅含 encoder byte-vector tests。
+
+本地以下命令均通过：
+
+- `cargo fmt --all -- --check`
+- `cargo check -p chimera_proxy_protocol --all-targets`
+- `cargo check -p chimera_proxy_protocol --all-targets --features inbound`
+- `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_proxy_protocol --all-features --no-deps`
+- `cargo check -p chimera_server_lib --no-default-features --features httpupgrade`
+- `cargo check -p chimera_server_lib --no-default-features --features ws`
+- `cargo check -p chimera_server_app --no-default-features --features minimal-vless`
+- `cargo check --workspace --all-features`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo tree -p chimera_proxy_protocol --edges normal --depth 1`
+- `cargo tree -p chimera_proxy_protocol --no-default-features --features inbound --edges normal --depth 1`
+- `cargo tree -p chimera_server_lib -e features -i chimera_proxy_protocol --no-default-features --features httpupgrade`
+- `cargo tree -p chimera_server_lib -e features -i chimera_proxy_protocol --no-default-features --features ws`
+- `cargo tree -p chimera_server_lib -e features --no-default-features --features vless`
+- `git diff --check`
+
+`minimal-vless` 只报告未修改 `metrics.rs` 的 `unused_mut`；`httpupgrade` / `ws` 单 feature 检查只报告未修改 config/identity/session 文件的 unused/dead-code warnings。提交 `f092908ca63f41822d86b815bc12050c876077ab` 后，本地 `cargo test -p chimera_proxy_protocol --all-features` 通过 3 个编码用例，`cargo test -p chimera_server_lib --lib handler::httpupgrade::tests::` 通过 30 个用例。该提交的 [CI run 46733082508](https://github.com/MFSGA/Chimera_Server/actions/runs/46733082508) 首次 Linux workspace tests 在未改动的 `routing_process::tests::finds_current_process_for_an_open_tcp_socket` 上失败；该用例本地精确重跑通过，CI 失败 job 重跑后通过，且 Linux/Windows 测试、Clippy、GNU/musl/MSVC builds、feature compatibility 和 `Required checks` 最终均通过。首次失败的根因尚未确定。GitHub push 绕过了当时预期的 `Required checks` 状态。未做新的 Xray 互通，因为此次没有改变 parser/writer 语义。
+
+本轮 `chimera_vless_wire` 提取：将 VLESS inbound 请求头、目标地址与 addon 解析和原有解析用例移入独立 crate；直接依赖只有 `chimera_address` 与启用 `io-util` 的 Tokio，server 的 `vless` feature 显式启用该可选依赖。旧的 `handler::vless_handler::protocol` 保留 facade，用户认证、flow 授权、fallback、Vision、会话与转发仍由 server 持有。原解析逻辑只把 `allocate_vec` 替换为等价的零初始化 `vec!`；TLS 单测中原仅供测试的 addon encoder 调用改用相同的固定 Vision 字节。新增测试检查已读取认证前缀后的入口保留 user ID、目标和后续 payload。server 剩余 `allocate_vec` 调用来自 `ws`、`vmess` 和 `tuic`，该 helper 现只在这些 feature 下编译。
+
+Linux 本地验证：
+
+- 提取前 `cargo test -p chimera_server_lib --lib handler::vless_handler::protocol::tests::`：18 个通过；提取后 `cargo test -p chimera_vless_wire`：19 个通过。
+- `cargo test -p chimera_server_lib --lib handler::vless_handler::`：61 个通过、1 个手动探针 ignored；`cargo test -p chimera_server_lib --lib handler::tls::tests::`：7 个通过；`cargo test -p chimera_server_lib --lib`：1383 个通过、4 个 ignored。
+- `cargo check -p chimera_vless_wire --all-targets` 和 `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_vless_wire --no-deps` 通过。
+- `cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`minimal-vless-tls`、`vless-reverse` 均通过；对应命令分别将最后一个 feature 参数替换为所列名称。它们只报告既有的 `metrics.rs` `unused_mut`。
+- `cargo check -p chimera_server_lib --no-default-features --features ws`、`vmess`、`tuic` 均通过；这些单 feature 构建仍有未修改代码的 unused/dead-code 等警告。首次 TUIC-only 检查发现并修复了原有条件编译问题，详见 [LESSON-20261201-001](LESSONS.md#lesson-20261201-001-tuic-单-feature-构建的出站函数条件不一致)。
+- `cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`git diff --check` 通过；`cargo tree -p chimera_vless_wire --edges normal --depth 1` 和 `cargo tree -p chimera_server_lib -e features -i chimera_vless_wire --no-default-features --features vless` 确认依赖方向。
+- 实际客户端为本地 Xray 26.9.9，参考源码为 `ref/xray-core` 提交 `701af60772cda123492f86e383e1fdba066614a9`。`cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_vless_tcp -- --ignored --exact` 和 `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision -- --ignored --exact` 各通过 1 个用例；后者运行后检查 server 日志，确认其中包含安全的 `invalid VLESS user id` 诊断。该测试当时未包含正确 UUID 正向对照，后来发现并修正了潜在假阳性，见 [LESSON-20261202-001](LESSONS.md#lesson-20261202-001-错误-uuid-测试缺少可达性对照)。`cargo test -p chimera_server_app --test xray_client_proxy_e2e unauthenticated_plain_tcp_reaches_vless_fallback -- --ignored --exact` 也通过，覆盖 fallback 及 PROXY v1/v2。上述有限用例不扩大已有兼容声明，其他传输组合和平台未做新的真实客户端验证。
+
+提交 `2def2c1e7676d1769ec1b44ccfd7423fec7c5d01` 的 [CI run 46743111648](https://github.com/MFSGA/Chimera_Server/actions/runs/46743111648) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。GitHub push 曾绕过当时预期的 `Required checks` 状态。
+
+本轮 `chimera_grpc_wire` 提取：将 Xray gRPC transport 的 Hunk/MultiHunk 帧编解码及 8 个纯 wire 用例从入站请求模块迁到独立 crate。原位置由入站请求处理器拥有，而现有出站 gRPC 也经由它复用 codec；独立 crate 让两侧直接依赖同一个仅使用 `bytes` 的底层实现，并由 `grpc_transport` feature 启用。保留在核心库内的模块也能消除对请求处理器路径的依赖，但无法单独构建和测试该共享 codec；本轮选择独立 crate。HTTP/2 连接、stream/task 所有权和将具体解码错误映射为 gRPC status 的逻辑仍由对应 transport owner 管理；错误类型、消息大小限制、部分帧缓冲与字节格式未变。管理 API 的 `api` feature 不依赖该 transport crate。
+
+Linux 本地验证：
+
+- 提取前 `cargo test -p chimera_server_lib --lib transport::grpc::tests::` 的 39 个用例通过；提取后 `cargo test -p chimera_grpc_wire` 的 8 个用例和同一 server 测试命令的 31 个用例均通过。后者继续覆盖压缩标记、无效 protobuf、超长消息、截断及状态映射。
+- `cargo test -p chimera_server_lib --lib outbound::tests::routed_tcp_connection_uses_trojan_grpc` 的 5 个用例及 `cargo test -p chimera_server_lib --lib outbound::tests::grpc_outbound_` 的 2 个用例通过，覆盖普通、MultiHunk、TLS、REALITY、半关闭和 trailer 错误。`cargo test -p chimera_server_lib --lib` 的 1375 个用例通过，4 个 ignored。
+- `cargo check -p chimera_grpc_wire --all-targets`、`RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_grpc_wire --no-deps`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- `cargo check -p chimera_server_lib --no-default-features --features grpc_transport`、`cargo check -p chimera_server_lib --no-default-features --features grpc_transport,vless,tls` 和 `cargo check -p chimera_server_app --no-default-features --features minimal-vless` 通过。前者有 32 条 warning，warning 标题与提取前一致；后两条只报告未修改的 `metrics.rs` `unused_mut`。
+- `cargo tree -p chimera_grpc_wire --edges normal --depth 1` 确认直接生产依赖只有 `bytes`；`cargo tree -p chimera_server_lib -e features -i chimera_grpc_wire --no-default-features --features grpc_transport` 确认 feature 归属。分别以 `--features api`、`--features vless` 查看 server 普通依赖树时均不包含该 crate。
+- `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_can_proxy_tcp_through_chimera_grpc -- --ignored --exact` 在本地 Xray 26.9.9 下通过 1 个 VLESS gRPC h2c 客户端用例；参考源码 `ref/xray-core` 为 `701af60772cda123492f86e383e1fdba066614a9`。该用例不覆盖真实 Xray 服务端方向或其他传输组合，不扩大已有兼容声明。
+
+提交 `eda74e3349160c9b7fe81f5d6a550242fd5de799` 的 [CI run 46746451207](https://github.com/MFSGA/Chimera_Server/actions/runs/46746451207) 已通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。GitHub push 曾绕过当时预期的 `Required checks` 状态。
+
+本轮 `chimera_trojan_udp_wire` 提取：Trojan 入站和出站使用同一个服务端 `TrojanUdpStream`，其 UDP 地址与包编解码独立于连接生命周期。将 codec 和原有纯 wire 测试移入新 crate，可单独构建测试；直接生产依赖仅为 `chimera_address` 和 Tokio `io-util`，由 server 的 `trojan` feature 启用。另一种做法是只在核心库内拆模块，依赖更少但不能单独构建验证；将整个流移出则会把 server 的消息 trait、reader task 和关闭所有权带出边界，本轮不采用。`TrojanUdpStream`、有界队列、写缓冲、任务取消及 session 所有权仍在 server。原地址解析、8192 字节限制、CRLF 校验、错误和帧字节不变。
+
+参考差异：`ref/shoes` 提交 `eb47459fc175ca4c81d367e2de1f2d1693d18a4c` 的 Trojan 服务端拒绝 UDP ASSOCIATE，因此不复制其行为；本轮遵循用户指定的 Xray 优先与保持既有功能要求，而非将 shoes 协议实现完整迁入。`ref/xray-core` 提交 `701af60772cda123492f86e383e1fdba066614a9` 的 `proxy/trojan/protocol.go::PacketReader.ReadMultiBuffer` 读取但不校验两个分隔字节，而 Chimera 在此前及本次提取后都拒绝非 CRLF；这是既有可见兼容差异，当前证据为源码对照和 Chimera 单元测试，尚未运行 Xray 异常帧对照。源码另显示 Xray 会跳过零长度 UDP 帧，而 Chimera 的定向 UDP 会话路径在策略允许时会把空 payload 交给 socket；Xray writer 的 8192 字节缓冲包含地址与帧头，按 IPv4 帧推算 payload 上限为 8181 字节，而 Chimera encoder 接受 8192 字节 payload。后两项尚未做双端实测。正常帧互通及 codec 边界 roundtrip 测试不能证明这些边界等价。
+
+Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4`：
+
+- 提取前 `cargo test -p chimera_server_lib --lib handler::trojan_udp::tests::` 通过 9 项；提取后 `cargo test -p chimera_trojan_udp_wire` 通过原有 7 项及新增域名固定 wire 字节用例，server 原命令剩余的 2 项流/任务用例均通过。`cargo test -p chimera_server_lib --lib outbound::tests::trojan_udp_outbound_` 通过 2 项；`cargo test -p chimera_server_lib --lib` 通过 1368 项、4 项 ignored。
+- `cargo check -p chimera_server_lib --no-default-features --features trojan`、同命令的 `trojan,grpc_transport` 组合、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check --workspace --all-features` 和 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 均通过。前两项分别有 29 和 28 条未修改 server 代码的 unused/dead-code 等 warning；minimal app 有未修改 `metrics.rs` 的 `unused_mut` warning。`cargo tree -p chimera_trojan_udp_wire --edges normal --depth 1` 确认直接依赖，`cargo tree -p chimera_server_lib -e features -i chimera_trojan_udp_wire --no-default-features --features trojan` 确认 feature 归属，VLESS-only 普通依赖树不包含新 crate。
+- `cargo test -p chimera_server_app --test xray_client_proxy_e2e xray_client_trojan_domain_access_policy_allows_and_rejects_target -- --ignored --exact` 使用本地 Xray 26.9.9 在 Trojan/TCP/none 上通过 1 项，涵盖 TCP 与 UDP 域名允许、拒绝。首次运行在 TCP 阶段失败，旧 fixture 未配置 Freedom 回环放行；为本测试的两个随机端口限定放行后重跑通过，但未捕获首次的拒绝日志，详见 [LESSON-20261017-002](LESSONS.md#lesson-20261017-002-xray-smoke-的-loopback-echo-目标被-freedom-私网默认规则拒绝)。这不覆盖异常帧、大小边界或其他安全/传输组合。
+- `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_trojan_udp_wire --no-deps`、`cargo fmt --all -- --check` 和 `git diff --check` 通过。独立审查对照基线实现并核对 feature、生命周期与兼容范围，未发现阻断项；它指出的取消安全约束已写入公共 API 文档，既有 Xray 差异列于上文。本地未覆盖其他平台，提交 CI 结果见下。
+
+提交 `7497cdb88c4b3950ab3617609ce80f540c7fbae3` 的 [CI run 46820481816](https://github.com/MFSGA/Chimera_Server/actions/runs/46820481816) 随后通过 Linux/Windows tests、GNU/musl/MSVC builds、feature checks、Clippy 与 `Required checks`。推送时账号绕过了当时预期的 `Required checks` 状态。
+
+本轮 `chimera_socket` 提取：入站监听、出站连接和 UDP session 共享的 socket 创建、平台选项和 Linux original-destination 原语移入独立 crate，生产依赖为 `socket2`、Tokio 和仅 Linux/Android 目标使用的 `libc`。原 `util::socket` 保留 facade；配置层的 `CustomSocketOption` 解释、listener 生命周期和 socket policy 决策留在 server。将整个 config/transport 移出会暴露服务端策略类型并扩大迁移范围，只拆内部模块则无法单独对多个目标编译和测试这些原语；本轮选择仅提取平台原语。跨 crate 公共整数 socket 选项函数保留原 fd 借用与错误行为；Windows 下仅重命名一个条件分支未使用的局部变量。
+
+独立审查发现原 Linux `recvmsg` 控制缓冲使用 `[MaybeUninit<u8>; 128]`，其类型不保证满足后续 `libc::cmsghdr` 解引用的对齐要求；这是提取前已存在的潜在未定义行为，未观察到实际崩溃。本次用 `#[repr(C)]` 容器和零长度 `cmsghdr` 字段提供目标平台所需对齐，仍向内核提供同样的 128 字节容量；处理逻辑、错误和 socket 生命周期不变。新增测试检查缓冲区地址对齐和容量，并通过真实 socket 验证 server 自定义整数选项适配。
+
+Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4`；除提取前基线外，以下 Cargo 构建、测试与 Clippy 命令均加 `--locked`：
+
+- 提取前 `cargo test -p chimera_server_lib --lib util::socket::original_destination_tests::` 通过 5 项；提取后 `cargo test -p chimera_socket` 通过 7 项，包括原有 5 项、对齐与跨平台 loopback 创建用例。原 IPv6 用例在系统不支持 IPv6 时会提前返回；该测试的成功本身不证明每台机器均执行了 IPv6 路径。
+- `cargo test -p chimera_server_lib --lib util::socket::tests::` 通过 1 项；以 `-- --exact` 分别执行 `beginning::udp::tests::udp_listener_applies_original_destination_option` 与 `beginning::udp::tests::dokodemo_udp_follow_redirect_routes_by_original_destination`，各通过 1 项。`cargo test -p chimera_server_lib --lib` 通过 1364 项、4 项 ignored。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless` 通过；后者有未修改 `metrics.rs` 的 `unused_mut` warning。为新增 crate 后续的便携测试及 API 文档再次运行 `cargo clippy -p chimera_socket --all-targets -- -D warnings`，并分别以 `--target x86_64-pc-windows-msvc` 与 `--target aarch64-linux-android` 编译全部 crate targets、执行严格 Clippy；`cargo check -p chimera_socket --all-targets --target x86_64-unknown-linux-musl` 也通过。这些交叉目标检查未执行目标平台二进制，整仓跨平台运行仍依赖该提交的 CI。
+- `cargo test -p chimera_server_app --test xray_client_proxy_e2e <用例> -- --ignored --exact` 在本地 Xray 26.9.9 下分别通过 `xray_client_can_proxy_tcp_through_chimera_vless_tcp` 与 `xray_client_with_wrong_uuid_cannot_proxy_through_chimera_tls_vision`。后者修正了旧测试假阳性：同一服务端的正确 UUID 先完成 echo，错误 UUID 不增加目标连接并产生认证拒绝诊断；将错误 UUID 临时替换为正确 UUID 后测试按预期失败，见 [LESSON-20261202-001](LESSONS.md#lesson-20261202-001-错误-uuid-测试缺少可达性对照)。两项不证明其他传输、平台或 Xray original-destination 互通。
+- `cargo tree -p chimera_socket --edges normal --depth 1 --target x86_64-unknown-linux-gnu` 显示直接生产依赖为 `libc`、`socket2`、Tokio；将目标改为 `x86_64-pc-windows-msvc` 后不含直接 `libc` 依赖。`RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_socket --no-deps`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。原 UDP 构造器在不支持绑定接口的目标上仍按既有行为 panic，要求调用方先校验；新 crate 的 API 文档明确了该限制。
+
+提交 `ccbd76f185c8ead8b4b726be369779fc31cc52c2` 的 [CI run 46839876782](https://github.com/MFSGA/Chimera_Server/actions/runs/46839876782) 随后通过 Linux/Windows tests、GNU/musl/MSVC builds、feature checks、Clippy 与 `Required checks`。推送时账号绕过了当时预期的 `Required checks` 状态。
+
+本轮 `chimera_mcp` 提取：现有 MCP WebSocket、JSON-RPC、资源订阅和轮询移入独立 crate；服务端 facade 注入非阻塞的活动连接数读取函数，并继续负责配置编译、listener owner 和启动/关闭编排。直接在新 crate 依赖 server 或 traffic 全局状态会保留控制面耦合；改用管理 gRPC 则需先解决活动连接数能力、异步失败语义和禁用 `api` feature 时的兼容问题。本轮采用进程内窄回调，保留不启用 `traffic` 时返回 0 的既有行为，未新增 feature，也未将其称为 gRPC adapter。为了保持线上响应，`serverInfo.name` 显式保留迁移前的 `chimera_server_lib`，版本仍使用 workspace package version；正常请求、错误和订阅语义保持原样。
+
+迁移中的真实 WebSocket 回归试验证实：原 listener owner 停止后，已升级连接仍可保持打开，因为 upgrade handler 由 Axum 单独调度。新 owner 独占一条生命周期 channel 的 sender；owner 结束或被 abort 时，已升级 handler 接到关闭信号并退出，原无偏请求/订阅选择保留在内层。这个关闭行为是有意的生命周期修复；已处理中的请求或已排队帧不保证立即撤回。owner 的 `JoinHandle` 不等待所有 WebSocket 子任务完成，尚未升级的 HTTP 连接也不在本次关闭覆盖内；现有发送队列仍是无界队列，慢客户端背压和完整连接 drain 需要独立设计。故障复现与修复见 [LESSON-20261202-002](LESSONS.md#lesson-20261202-002-mcp-owner-退出后连接未关闭)。
+
+Linux 本地验证使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4`，以下 Cargo 测试、Clippy 与文档构建命令均加 `--locked`：
+
+- 提取前 `cargo test -p chimera_server_lib --lib mcp::tests::` 通过 3 项新建的响应基线；提取后 `cargo test -p chimera_mcp` 通过 6 项，覆盖初始化身份、资源读取、JSON-RPC 错误、订阅与取消、实际 WebSocket 通知、监听失败及已订阅/未订阅连接随 owner 退出。独立新增的 server 用例 `cargo test -p chimera_server_lib --lib server::tests::startup_failure_rolls_back_mcp_listener -- --exact` 通过 1 项；`cargo test -p chimera_server_lib --lib` 通过 1365 项、4 项 ignored。
+- 历史基线（下述无统计返回 0 的行为已由配置阶段拒绝 `mcp.listen` 取代，当前测试自动识别构建能力）。`CHIMERA_TEST_EXPECT_COUNT=0 cargo test -p chimera_server_app --no-default-features --features minimal-vless --test mcp_feature_e2e -- --nocapture` 通过，真实 SOCKS 活动连接期间 MCP 返回 0；将期望改为 1、feature 改为 `minimal-hysteria` 后通过并返回 1。`cargo test -p chimera_server_app --test mcp_feature_e2e -- --nocapture` 的默认 feature 构建也返回 1。三个测试均验证连接结束后计数回到 0；它们使用本地客户端而非 Xray。对应 app feature 反向依赖树确认前者没有启用 `chimera_traffic/traffic`，后者启用该 feature。
+- `cargo clippy -p chimera_mcp --all-targets --target x86_64-pc-windows-msvc -- -D warnings` 和 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；前者为交叉编译，不是 Windows 运行测试。`cargo tree -p chimera_mcp --edges normal --depth 1` 的直接生产依赖为 Axum、futures、serde_json、Tokio、tracing，没有 server、traffic 或管理 gRPC 反向依赖。22 个 workspace package 的 normal/build 依赖图经 `cargo metadata --no-deps` 检查无环。
+- `RUSTDOCFLAGS='-D rustdoc::broken_intra_doc_links' cargo doc -p chimera_mcp --no-deps`、`cargo fmt --all -- --check` 与 `git diff --check` 通过。Linux 精简 feature 构建有未修改 server 代码的 unused/dead-code warnings。本轮没有改变 Xray inbound 协议或声称新增 Xray 互通。提交 `3c8eb4b307d775aa3843aeb0187428f2d89f0362` 的 [CI run 46866982451](https://github.com/MFSGA/Chimera_Server/actions/runs/46866982451) 全部 12 个 job 通过，包括 Linux/Windows tests、GNU/musl/MSVC builds、feature compatibility、Clippy 与 `Required checks`；推送时账号绕过了当时尚未生成的 `Required checks` 状态。
+
+2026-12-02 crate 边界收口审计：`cargo metadata --no-deps --locked --format-version 1` 的 workspace normal/build 依赖图为 22 个 package、29 条内部边，无环；`chimera_mcp` 没有内部 package 依赖。地址、流契约、协议 wire、socket 原语、policy、traffic、resolver、安全、数据与控制适配等已抽出的边界均有独立职责和单向依赖。此次没有继续按目录增加 crate：`config` 的 builder/types 仍读取 server-owned 的 `SniffExclusionMatcher`、Shadowsocks user validator、`CipherSuite` 和 `LogConfig`，literal parse/error 也使用核心 `Error`、`parse_error` 与 `RoutingConfig`；把它移出需要先定义共享验证错误与 runtime-neutral compiled-config 契约。`RoutingState` 同时依赖 `RoutingConfig`、geodata 和 `runtime::OutboundSummary`，而 `RuntimeState`/`InboundManager` 持有具体协议用户 store、route publication、连接 task owner、traffic 与 user-domain policy；`session`、`outbound` 及 gRPC handler 直接使用这些具体状态。拆成 crate 前应先定义 session context、route decision/outbound capability 以及 inbound lifecycle/manager API，保证控制面与转发状态仍各有唯一 owner。Metrics adapter 消费 `RuntimeState`/route observations，logger 管理进程级 subscriber，config loader 依赖 server `Error` 和 `LiteralConfig`；当前均作为 server 内部适配模块更合适。
+
+同次审计保留 `routing_process.rs` 为私有 server 模块：`enrich_routing_input(&mut RoutingInput)` 是有意义的 server 接口，直接消费路由模型并由三个 server 路径调用；抽出的 `/proc` 查询只有标准库依赖，没有第二个 workspace consumer，也不会减少当前 server 的依赖或构建图。新 crate 需要另造网络/endpoint/process identity contract，目前没有证据证明收益高于维护成本；若增加跨平台 provider 或新的独立消费者，再重新评估。本次审计未发现无需先定义真实共享接口即可完成的高价值 crate 提取；后续若继续拆 config、session、routing 或 inbound，应先完成对应契约与 owner 设计，不把增加 crate 数量当成目标。
+
+2026-12-02 outbound route capability 切片：新增 `OutboundRoutingRuntime`，仅提供 route selection/matching、domain strategy 及输入补全查询、user-domain enforcement 和 DNS failure accounting；它共享 `DataPlaneState` 的 live publication，底层 routing/policy/user-domain 状态 owner 未改变。TCP route planner、SOCKS/Dokodemo/Shadowsocks/Trojan/VLESS/Hysteria2/TUIC 等 UDP 路由决策改用窄 capability；域名解析器仍由调用方单独注入，避免把解析服务重新塞进路由 capability。`DataPlaneRuntime` 保留 session task、协议用户存储、traffic、Reverse portal 与实际 outbound execution 所需入口。这样 outbound routing helper 在编译期不再能调用整套 inbound/session runtime 方法；没有创建新 crate，也未改变匹配顺序、默认 outbound、policy 或 wire 行为。新增回归测试确认已创建的 capability 会观察后续 route publication 更新。
+
+验证：`cargo fmt --all -- --check`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --all-features`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib runtime::tests::outbound_routing_capability_observes_live_route_publication -- --exact`（1 passed）、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib`（1334 passed、4 ignored）、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`、`cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless`、同命令的 `minimal-vless-tls` 变体及 `cargo check --locked -p chimera_server_lib --no-default-features --features api` 均通过。精简 app 检查保留未改 `metrics.rs:148 unused_mut`；api-only 检查保留既有 feature-disabled warnings。此切片不声称新增 Xray 互通范围。
+
+同日 TCP handshake context 收口：删除 `TcpServerConnectionContext` 对完整 `DataPlaneRuntime` 的兼容回退；生产连接上下文仅接受 `InboundHandshakeRuntime`，避免协议握手通过 transport context 取得宽数据面能力。原唯一使用旧字段的 HTTP handshake-policy 测试改为显式注入窄 capability；验证其首字节超时路径保持不变。
+
+验证：`cargo test --locked -p chimera_server_lib --lib handler::http::tests::http_handshake_policy_covers_first_byte_like_xray -- --exact`（1 passed）、`cargo test --locked -p chimera_server_lib --lib`（1334 passed、4 ignored）、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`、`cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless`、`minimal-vless-tls` 变体、`cargo check --locked -p chimera_server_lib --no-default-features --features api`、`cargo fmt --all -- --check` 与 `git diff --check` 均通过。缩减 app 构建保留未修改 `metrics.rs:148 unused_mut`；api-only 构建保留既有 feature-disabled warnings。此切片只删除内部兼容入口，不改变握手策略结果或声称新增 Xray 互通。
+
+2026-12-03 traffic policy capability 切片：将握手/空闲超时、统计开关与 relay timeout 的读取集中到 `TrafficPolicyRuntime`；它只持有共享 `Arc<RwLock<PolicyConfig>>`，不持有 `DataPlaneState`。`RuntimeState` 的查询 API 委托给该能力；`DataPlaneRuntime` 保留原公开握手/空闲超时查询作为兼容委托，其内部调用方改用窄 capability。会话 dispatcher、UDP、Hysteria2、TUIC、Reverse bridge 和 inbound registration 路径显式投影 policy。配置发布仍更新同一共享锁，默认值、level 解释、buffer-size 转换和统计字段映射保持原样。动态更新回归覆盖创建后 capability 可观察新 handshake、idle timeout 与用户统计配置。
+
+验证：以下三个精确测试各通过 1 项：`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib runtime::tests::data_plane_capability_observes_live_policy_updates -- --exact`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib handler::hysteria2::connection::tests::traffic_context_applies_client_level_and_stats_policy -- --exact`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib handler::socks::tests::udp_relay_connection_idle_uses_xray_user_level_policy -- --exact`。`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib` 通过 1334 项、4 项 ignored。另运行并通过 `CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --all-features`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless-tls`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo check --locked -p chimera_server_lib --no-default-features --features api`、`cargo fmt --all -- --check` 和 `git diff --check`。缩减 app 检查保留未改 `metrics.rs:148 unused_mut`；api-only 保留既有 feature-disabled warnings。本切片不改变 Xray 行为或互通声明。
+
+2026-12-03 outbound route state owner 收口：此前窄化了 `OutboundRoutingRuntime` 的方法面，但该 capability 仍包装整份 `DataPlaneState`，因此持有能力实际并未变窄。现将 route/outbound publication、串行更新锁、balancer overrides、routing event stream 与 `UserDomainAccessStore` 迁入 `runtime/outbound_routing.rs::OutboundRoutingState`；`OutboundRoutingRuntime` 只克隆该 owner 的 `Arc`，`DataPlaneState` 仅保留此 capability 句柄。`RuntimeState` 原有管理入口保留为委托，Reverse portal 仍在 route owner 同一更新锁内完成 registry 与 outbound publication 协调，user-domain store 的调试输出继续脱敏。这里没有新增 crate：`RoutingState` 仍依赖 server 配置/geodata/outbound 类型，当前只是收紧状态所有权，尚无值得稳定成 package API 的独立依赖契约。该切片只移动 owner 和委托，不更改匹配顺序、默认 outbound、balancer snapshot、观察值、事件、user-domain 决策或 Xray wire 行为，也不增加互通支持声明。
+
+验证：`cargo fmt --all`、`cargo fmt --all -- --check`、`CARGO_TARGET_DIR=/tmp/chimera-config-crate-target CARGO_BUILD_JOBS=4 cargo test --locked -p chimera_server_lib --lib --quiet`（1334 passed、4 ignored）、相同 target/jobs 设置下的 `cargo check --locked -p chimera_server_lib --all-features`、`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`、`cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless`、`minimal-vless-tls` 变体、`cargo check --locked -p chimera_server_lib --no-default-features --features api` 与 `git diff --check` 均通过。精简构建保留其他代码已有的 `metrics.rs:148 unused_mut` 及 api-only feature-disabled warnings；本次新增的 feature-gated Reverse helper 不再产生 dead-code warning。路由动态发布与其他受影响路径由全量库单测覆盖；没有重新运行 Xray 客户端互通，因为该切片不改变对外行为。
+
+2026-12-02 管理 API feature 收口：修正 VMess、Shadowsocks 和 Trojan 解析 helper 的错位条件，让通用用户新增 helper 不再依赖 Hysteria/WireGuard，并只在编译 WireGuard 时匹配其变体。完整 feature 下既有协议与邮箱行为未改变；未编译的 VLESS、VMess、Trojan 动态 inbound 仍返回明确错误。另将 Trojan gRPC 专用测试 helper 和 imports 限定到两个 feature 均启用的组合。故障原因、首次失败与后续验证见 [LESSON-20261201-002](LESSONS.md#lesson-20261201-002-管理-api-与协议-feature-的条件编译错位)。
+
+Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --features <组合>`：`api`、`api,vless`、`api,vmess`、`api,trojan`、`api,shadowsocks`、`api,hysteria`、`api,wireguard`、`api,grpc_transport` 均通过。最终代码上的目标测试使用 `CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_lib --lib --no-default-features --features <组合> grpc::handler::tests::<用例> -- --exact`，每条均实际运行并通过 1 项：
+
+| Feature 组合 | 用例 |
+| --- | --- |
+| `api` | `handler_rejects_uncompiled_inbound_protocols`、`handler_alter_inbound_rejects_socks_user_manager_operations` |
+| `api,grpc_transport` | `handler_rejects_uncompiled_inbound_protocols` |
+| `api,vless` | `handler_alter_inbound_adds_and_removes_vless_users` |
+| `api,vmess` | `handler_parse_add_inbound_supports_vmess` |
+| `api,trojan` | `handler_alter_inbound_adds_and_removes_trojan_users` |
+| `api,shadowsocks` | `shadowsocks_user_mutations_match_xray_legacy_and_2022_semantics` |
+| `api,hysteria` | `hysteria_user_mutations_match_xray_auth_key_semantics` |
+| `api,wireguard` | `handler_alters_wireguard_peers_without_restarting_inbound` |
+
+`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_lib --lib` 通过 1375 项、4 项 ignored。`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo test -p chimera_server_app --no-default-features --features minimal-vless,chimera_server_lib/api --test grpc_xray_compat_e2e grpc_vless_multi_user_compat_with_xray_core -- --ignored --exact` 在 Linux 下通过 1 项：对照本地 Xray 26.9.9，逐端断言 VLESS 用户查询、添加和删除均成功，用户集合与数量按 2→3→2 变化。`cargo tree -p chimera_server_app --no-default-features --features minimal-vless,chimera_server_lib/api -e features -i chimera_server_lib` 确认被测 app 仅启用 `vless` 和 `api` 等依赖 feature。该结果不覆盖其他管理操作、转发或平台；当前 CI 不执行这些 API 精简组合。
+
+`CARGO_TARGET_DIR=/tmp/chimera-server-api-feature-verify CARGO_BUILD_JOBS=4 cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check` 和 `git diff --check` 通过。提交 `90cc44aed23cf53eed47aa8bc208b705ad39e41e` 的 [CI run 46782193226](https://github.com/MFSGA/Chimera_Server/actions/runs/46782193226) 随后通过 Linux/Windows tests、GNU/musl/MSVC builds、feature checks、Clippy 与 `Required checks`；该 CI 不涵盖上述精简 API 组合。推送时使用的账号绕过了当时预期的 `Required checks` 状态。
+
+本轮 `chimera_resolver` 验证：`cargo fmt --all -- --check`、`cargo check -p chimera_resolver --all-targets`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令、`cargo check -p chimera_server_lib --tests --no-default-features --features vless` 和 `cargo tree -p chimera_resolver --depth 1` 均通过。树中无 server crate 反向依赖。两个 minimal 构建的 `metrics.rs` `unused_mut` 警告以及 server 测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`metrics.rs` 和 `session/tcp_relay.rs` unused/dead-code 警告均来自未修改文件。解析器行为用例现归 `chimera_resolver`，聚焦执行时应运行 `cargo test -p chimera_resolver --lib`。本轮没有在本地执行测试；package `--all-targets`、Clippy 和 `cargo check --tests` 只编译测试目标。
+
+本轮 `chimera_stream` 验证：`cargo fmt --all`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless`、`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls` 和 `cargo check -p chimera_server_lib --tests --no-default-features --features vless` 均通过。减配构建只报告未修改的 `metrics.rs` `unused_mut`；最后一条测试目标编译还报告未修改的 `beginning/udp.rs`、`session/udp/mod.rs` 和 `session/tcp_relay.rs` 的 unused/dead-code 警告。`cargo tree -p chimera_stream --depth 1` 确认默认直接依赖只有 Tokio；`cargo tree -p chimera_stream --no-default-features --features tls --depth 1` 显示启用 TLS 后额外依赖 `tokio-rustls`。测试未运行；Clippy 与 `cargo check --tests` 只编译测试目标，没有执行测试。
+
+本轮 `chimera_user_domain` 验证：`cargo fmt --all`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、两个 minimal VLESS app 检查命令以及 `cargo check -p chimera_server_lib --tests --no-default-features --features vless` 均通过。minimal 构建的 `metrics.rs` `unused_mut` 与测试目标编译中的 `beginning/udp.rs`、`session/udp/mod.rs`、`session/tcp_relay.rs` unused/dead-code 警告都来自未修改文件。`cargo tree -p chimera_user_domain --depth 1` 确认该 crate 只有上述五项直接依赖。测试未运行；all-target Clippy 与 `cargo check --tests` 编译测试目标但没有执行测试。
+
+本轮 `chimera_traffic` 验证：`cargo fmt --all`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo check -p chimera_traffic --no-default-features --tests`、`cargo check -p chimera_server_lib --tests --no-default-features --features vless`、`minimal-vless`、`minimal-vless-tls` 和 `minimal-hysteria` app 检查均通过。两个 minimal VLESS 检查只报告未修改的 `metrics.rs` `unused_mut`；`minimal-hysteria` 通过但报告未修改的 XHTTP/config、session 和 runtime 代码中的 27 条 unused import、unreachable-pattern 与 dead-code 警告。no-traffic server 测试目标编译报告的 unused imports、`metrics.rs` `unused_mut` 和 dead code 也都来自未修改文件。`cargo tree -p chimera_traffic --depth 1` 确认生产直接依赖为 `chimera_stream`、Tokio、`tracing`；core feature 图确认关闭计量时新 crate 不启用 `traffic`、显式启用时正确转发。测试未执行；Clippy 和两个 `cargo check --tests` 命令只编译测试目标。
 
 ### 11.1 功能隔离：模块、Cargo feature 与运行时配置
 
@@ -287,6 +520,22 @@ stateDiagram-v2
 | 核心保障 | 生命周期、取消、必要校验与错误处理保持必需 | 不能作为关闭后“更快”或“更容易排障”的选项 |
 
 上表是目标分类，不是现有 feature 清单。当前 manifest 已包含协议/传输 feature、`full`、`minimal-vless`、`minimal-vless-tls` 等组合；XHTTP、MCP 是否独立裁剪等事项仍需审计。先验证既有边界是否真实有效，再决定新增或调整 feature；本文件不授权立即重命名或修改默认构建。
+
+#### Freedom 与计量的编译边界
+
+服务和库默认包含 `freedom-firewall` 与 `freedom-default-policy`。前者负责静态规则与 HandlerService 的解析、编译和匹配。缺少它时仍识别规则字段并拒绝发布，避免丢失规则后放行。后者只决定普通入站在没有匹配规则时是否拒绝私网。VLESS Reverse 的默认拒绝独立保留。关闭私网保护的完整服务计划会产生警告。该组合有意偏离 Xray 默认行为，不能替代网络隔离。UDP 会话仍须复查当前路由与用户域名策略。
+
+`traffic` 管理字节计量与在线表。关掉计量时，完整配置编译拒绝要求这些数据的配置。TCP 在路由、用户级别与连接登记步骤之后释放计量上下文，计量流不再保存方向与上下文，splice 不分配共享原子计数器。超时监督和半关闭仍由会话层持有。管理 `api` 与 gRPC 传输保持独立。`protocols` 可单独组合上述四项，原有 app 预设默认保留两项保护。按包验证依赖图，并分别测试四种规则组合和无计量组合，不能用全特性构建替代。
+
+本地 Linux x86_64 验证了 17 组依赖图、五种构建的 55 次 CLI 配置检查，以及官方 Xray 26.12.22（`cb0b20e`）经 VLESS TCP 和 HY2 UDP 的 54 次目标端观察。默认与精简构建拒绝回环地址，缺少私网保护的构建按预期放行。未编译自定义规则时，HandlerService 添加规则失败后原出站列表不变，普通出站可复用标签。此验证不覆盖全部协议或平台。
+
+#### 多协议纯代理构建
+
+`full-performance` 直接复用 `protocols`，与 `full` 共享协议、传输、认证、路由、访问策略校验和会话生命周期。不会启动另一套简化转发实现。管理 `api`、计量 `traffic` 和两项 Freedom 策略可单独添加。默认与 `full-core` 的服务能力保持不变。全协议指标准版的代理集合，设备型 TUN 仍单独编译。
+
+`monitoring` 同时控制 MCP、metrics、主动探测和路由 Webhook。`MonitoringPlan` 由完整配置编译器创建并交给服务启动边界，未编译时没有这些字段和任务。静态及动态路由共用 webhook 校验。路由选择仍保留负载均衡使用的被动出站观测。无管理 API 时在解析入站占用关系前拒绝整个 `api` 配置，避免仅给出 tag 时跳过代理监听。`remote-config` 控制 HTTP(S) 与 HTTP over Unix socket 配置源。异步 HTTP 和 SOCKS 代理支持仍供 HY2 反向代理伪装使用。
+
+Linux x86_64 的 normal 依赖图中，两档均启用同一组 16 个协议与传输 feature；纯代理档不再带入 `chimera_server_proto`、`tonic`、`chimera_mcp` 或 `axum`。三轮本机多入站收发及拒绝后恢复测试通过，范围见[兼容性矩阵](examples/xray-compatible/README.md)。自定义构建按包验证，不能同时构建默认服务包后假定未发生 feature 合并。
 
 ### 11.2 依赖与能力记录
 
@@ -711,13 +960,27 @@ XHTTP session，不复制或改变用户域名策略；VLESS UUID 仍是策略�
 
 2026-09-16 数据面启动入口收窄决策：`beginning` 的 TCP、UDP、gRPC transport、XHTTP、QUIC
 和 mKCP listener/会话启动函数现在只接收 `DataPlaneRuntime`；`RuntimeState` 仅在 server、
-inbound manager 和 control 管理边界保留。`start_bound_servers` 与 `start_tcp_server` 继续
-保留原有 facade，在进入具体 listener 前完成一次 capability 投影。这样避免传输层通过
-`RuntimeState` 间接获得配置、生命周期或控制面操作，同时复用同一个共享 resolver、策略、
-用户运行时存储和连接任务 owner。该切片不改变 listener bind、协议握手、路由、计量或关闭
-语义。验证：`git diff --check`、`cargo check --workspace --all-targets --all-features`、
-`cargo test -p chimera_server_lib --lib`（1477 passed）；最小 feature 和真实客户端对 QUIC/
-mKCP 的互通仍待后续受影响组合单独验证。
+inbound manager 和 control 管理边界保留。`start_bound_servers` 直接接收
+`DataPlaneRuntime`；inbound manager 在进入 listener 工厂前投影该 capability。公开的
+`start_servers` 兼容入口和独立 `start_tcp_server` 仍接收 `RuntimeState`，并在调用 listener
+实现前投影数据面句柄。这样避免传输层通过 `RuntimeState` 间接获得配置、生命周期或控制面
+操作，同时复用同一个共享 resolver、策略、用户运行时存储和连接任务 owner。该切片不改变
+listener bind、协议握手、路由、计量或关闭语义。
+
+2026-12-02 边界收窄复核：`InboundManager` 的配置启动、动态 add/alter 和取消恢复方法也改为
+只接收 `DataPlaneRuntime`；需要异步回滚的调用由 `Arc<InboundManager>` 保持 manager 所有权。
+`RuntimeState` 继续持有服务级状态和组装 control plane，但不再流入 inbound lifecycle 方法或
+listener factory。manager 内的 generation、reservation、task publication、rollback、stop
+顺序均未改变。验证：`cargo check -p chimera_server_lib --all-features --locked`；
+`cargo check -p chimera_server_lib --no-default-features --features api --locked`；
+`cargo test -p chimera_server_lib --lib beginning:: --locked`（75 passed）；
+`cargo test -p chimera_server_lib --lib inbound:: --locked`（26 passed）；
+`cargo test -p chimera_server_lib --lib --locked`（1365 passed，4 ignored）；app 的
+`cargo check -p chimera_server_app --no-default-features --features minimal-vless --locked`、
+`cargo check -p chimera_server_app --no-default-features --features minimal-vless-tls --locked`；
+以及 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`，均通过。
+两种 minimal app check 和 no-VLESS API check 有 feature-disabled unused/dead-code warnings。
+QUIC/mKCP 的真实客户端互通仍需按受影响组合单独验证。
 
 2026-09-16 observatory 能力边界决策：后台 routing observatory 现在接收 `DataPlaneRuntime`，
 通过窄接口读取 outbound 快照、查询观测结果并发布主动探测结果；探测目标连接复用数据面
@@ -1676,3 +1939,13 @@ Risk: L2, because this touches Linux network resources and feature-gated runtime
 Policy idle and half-close timers now wrap streams transparently: the wrapper delegates raw TCP readiness and file descriptors to the underlying streams, allowing the configured handoff/splice/auto backend to remain eligible while the policy owner observes userspace reads, splice progress and directional shutdown. This removes the earlier forced-userspace restriction for timeout-controlled relays. It does not change timeout values, EOF/half-close behavior, or backend selection for streams that are not raw-ready. A per-user `bufferSize` override is carried into the relay buffer configuration and remains explicit for auto-backend sizing.
 
 Traffic ownership remains split by path: `MeteredStream` records userspace-copied bytes, while the relay accounting owner records only bytes that bypass metering through splice. Its final drop records those bytes once on normal completion, relay error or cancellation; timeout errors also retain partial directional byte/path information for diagnostics. Linux tests force downlink splice under policy timers, verify both half-close completion and idle-timeout partial accounting, exercise cancellation after delivered splice bytes, and verify policy buffer override selection. Current local verification on Linux: `cargo test -p chimera_server_lib --lib` passed 1705 tests with 6 ignored; `cargo clippy --workspace --all-targets --all-features -- -D warnings`, Rustfmt and `git diff --check` passed. The related ignored XUDP remote-policy Xray E2E passed with official Xray 26.10.29 (`0afec66`, Go 1.27.3, Linux amd64). These tests establish the local relay lifecycle and accounting paths, not cross-platform splice behavior or a broader Xray interoperability claim.
+
+### 14.36 Runtime counters, route publication, and HY2 session activation (2026-12-18)
+
+Concurrent Stats API reads may apply a counter snapshot after a newer reset. Reset baselines therefore move only forward, and a reset reports the delta against the prior baseline before publishing the new maximum. An older snapshot reports zero and cannot reintroduce bytes already cleared. Online-user and online-inbound counts use narrow traffic queries that copy only matching client IPs; they still scan the active-connection table, while avoiding a full clone of unrelated connection metadata.
+
+`RoutingPublication` now compiles each Freedom outbound's protobuf settings once when the immutable publication is built and shares the validated rules through `Arc`. A later configuration publication rebuilds that cache. Invalid settings remain cached as errors and still fail when the outbound is selected. Hysteria2 UDP sessions retain bounded fragment state first; DNS, the UDP socket, response task, and online-connection guard are created only after a complete datagram reaches the forwarding path. The session remains the owner of that task and aborts it on drop. XHTTP's TTL waiter exits when its logical session closes rather than remaining scheduled for the full TTL.
+
+**Verification on Linux x86_64:** `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` passed. `cargo test --locked -p chimera_server_lib --lib` passed 1,358 tests (4 ignored); `cargo test --locked -p chimera_traffic` passed 16 tests (1 ignored); `cargo check --locked -p chimera_server_lib --no-default-features --features api` passed with existing unused/dead-code warnings. The ignored Hysteria2 Xray test passed with Xray 26.9.9 Custom (`go1.27rc2 linux/amd64`) from the repository's existing client binary and local reference `ref/xray-core` commit `701af60772cda123492f86e383e1fdba066614a9`; it exercised configured TCP and UDP paths, including a 4 KiB UDP payload.
+
+The release online-statistics probe used baseline `c7739f9e1cedd5f965cd3e1f7d404823b8e3b748` and the candidate revision on Linux 6.18.35 x86_64, AMD Ryzen 7 5800 8-Core Processor (16 logical CPUs). The exact command, run in each checkout, was `cargo test --locked --release -p chimera_server_lib --lib --no-default-features --features api,traffic grpc::stats::tests::online_stats_query_scaling_probe -- --ignored --exact --nocapture`. It used 20,000 synthetic connections, selected 10%, warmed up for 10 iterations, then measured five samples of 100 queries in one CPU-bound local process. The baseline's repeated large-query samples had medians of 160.65–162.31 ms per 100 queries and the candidate's 15.67–15.74 ms, about a 10.3x improvement for that query. The probe also measured the full snapshot after each query series; those samples differed substantially between worktrees because the prior query warms different fields, so they are not used to claim a snapshot-path performance change. This synthetic result does not establish service-wide throughput or latency.

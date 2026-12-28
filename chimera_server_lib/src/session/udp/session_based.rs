@@ -25,6 +25,7 @@ pub(crate) async fn run_session_based_udp(
         .unwrap_or_default();
     let _connection_guard = register_connection(traffic_context.as_ref());
     let resolver = runtime.resolver();
+    let outbound_routing = runtime.outbound_routing();
     #[cfg(feature = "trojan")]
     let trojan_resolver = resolver.clone();
     let (response_sender, mut response_receiver) =
@@ -81,7 +82,7 @@ pub(crate) async fn run_session_based_udp(
                 let (action, routed_target_addr) = match select_direct_outbound_for_location(
                     &resolver,
                     &target_location,
-                    &runtime,
+                    &outbound_routing,
                     OutboundRoutingContext::new(
                         &inbound_tag,
                         &identity,

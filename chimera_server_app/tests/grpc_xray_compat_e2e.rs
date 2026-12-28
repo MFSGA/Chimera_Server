@@ -1370,6 +1370,36 @@ fn grpc_vless_multi_user_compat_with_xray_core() {
     let chimera_steps = run_vless_multi_user_flow(&chimera);
     let xray_steps = run_vless_multi_user_flow(&xray);
 
+    let initial_users = format!("users=[{VLESS_USER_A_EMAIL},{VLESS_USER_B_EMAIL}]");
+    let users_after_add = format!(
+        "users=[{VLESS_ADDED_USER_EMAIL},{VLESS_USER_A_EMAIL},{VLESS_USER_B_EMAIL}]"
+    );
+    let expected = [
+        ("query-users-initial", initial_users.clone()),
+        ("query-count-initial", "count=2".to_string()),
+        ("mutate-add", "ok".to_string()),
+        ("verify-users-after-add", users_after_add),
+        ("verify-count-after-add", "count=3".to_string()),
+        ("mutate-remove", "ok".to_string()),
+        ("verify-users-after-remove", initial_users),
+        ("verify-count-after-remove", "count=2".to_string()),
+    ];
+    for (target, steps) in [("chimera", &chimera_steps), ("xray", &xray_steps)] {
+        assert_eq!(steps.len(), expected.len(), "{target} step count");
+        for (step, (phase, value)) in steps.iter().zip(&expected) {
+            assert_eq!(step.phase, *phase, "{target} step order");
+            assert_eq!(
+                step.snapshot.outcome, "ok",
+                "{target} {phase} failed: {}",
+                step.snapshot.raw
+            );
+            assert_eq!(
+                step.snapshot.normalized, *value,
+                "{target} {phase} returned unexpected data"
+            );
+        }
+    }
+
     if !steps_match(&chimera_steps, &xray_steps) {
         panic!(
             "vless multi-user flow diverged: chimera={} xray={}",

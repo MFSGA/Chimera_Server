@@ -1,3 +1,6 @@
+// Each harness starts a management listener with StatsService enabled.
+#![cfg(all(feature = "api", feature = "traffic"))]
+
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
@@ -1671,7 +1674,11 @@ fn routing_subscribe_routing_stats_executes() {
 
         let next = tokio::time::timeout(IO_TIMEOUT, stream.message())
             .await
-            .map_err(|_| Status::deadline_exceeded("timed out waiting for routing stream event"))?? // Result<Option<_>, Status>
+            .map_err(|_| {
+                Status::deadline_exceeded(
+                    "timed out waiting for routing stream event",
+                )
+            })??
             .ok_or_else(|| Status::unavailable("routing stream closed"))?;
 
         Ok::<RoutingContext, Status>(next)
@@ -1987,6 +1994,10 @@ fn observatory_get_outbound_status_executes() {
     assert!(tags.contains(BACKUP_TAG));
 }
 
+#[cfg_attr(
+    not(feature = "monitoring"),
+    ignore = "fixture requires active monitoring"
+)]
 #[test]
 fn observatory_grpc_reports_probe_health_transitions() {
     trace_step("==== test observatory probe health transitions start ====");
