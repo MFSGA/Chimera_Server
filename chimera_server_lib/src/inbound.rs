@@ -37,6 +37,8 @@ const OPERATION_LOCK_SHARDS: usize = 64;
 /// cleanup from an older incarnation from affecting a replacement instance.
 #[derive(Debug)]
 pub(crate) struct InboundManager {
+    #[cfg(feature = "api")]
+    pub(crate) panel: std::sync::OnceLock<managed::Panel>,
     state: RwLock<InboundState>,
     operation_locks: [Mutex<()>; OPERATION_LOCK_SHARDS],
 }
@@ -69,6 +71,8 @@ struct InboundInstance {
 }
 
 mod identity;
+#[cfg(feature = "api")]
+pub(crate) mod managed;
 
 #[cfg(feature = "vless")]
 use identity::VlessUserStore;
@@ -131,6 +135,8 @@ impl InboundManager {
             })
             .collect();
         Self {
+            #[cfg(feature = "api")]
+            panel: std::sync::OnceLock::new(),
             state: RwLock::new(InboundState {
                 configs,
                 pending: HashMap::new(),
@@ -166,7 +172,7 @@ impl InboundManager {
             .map(InboundInstance::config_view)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "api"))]
     pub(crate) fn generation(&self, tag: &str) -> Option<u64> {
         self.state
             .read()
@@ -283,6 +289,8 @@ impl InboundManager {
             .iter()
             .position(|entry| entry.config.tag == tag)?;
         let removed = state.configs.remove(index);
+        #[cfg(feature = "api")]
+        self.retire_scope(tag);
         if let Some(handles) = removed.tasks {
             abort_tasks(&handles);
         }
@@ -312,6 +320,16 @@ impl InboundManager {
         config: ServerConfig,
     ) -> Result<(), AddInboundError> {
         let tag = config.tag.clone();
+        #[cfg(feature = "api")]
+        if self
+            .panel
+            .get()
+            .is_some_and(|p| p.scopes.contains_key(&tag))
+        {
+            return Err(AddInboundError::State(
+                "managed tag requires full synchronization",
+            ));
+        }
         let _operation_guard = self.operation_lock(&tag).lock().await;
         let generation = {
             let mut state =
@@ -447,7 +465,11 @@ impl InboundManager {
                 tag.clone(),
                 generation,
             );
-            let handles = match start_bound_servers(config, runtime.clone()).await {
+            let listener_runtime = runtime.clone();
+            #[cfg(feature = "api")]
+            let listener_runtime =
+                listener_runtime.with_session_scope(self.scope(&tag).cloned());
+            let handles = match start_bound_servers(config, listener_runtime).await {
                 Ok(bound) => bound.into_handles(),
                 Err(error) => {
                     drop(starting);
@@ -496,6 +518,8 @@ impl InboundManager {
                 return Err(RemoveInboundError::NotFound);
             };
             let mut removed = state.configs.remove(index);
+            #[cfg(feature = "api")]
+            self.retire_scope(tag);
             let generation = removed.generation;
             let task_set = removed.tasks.take().map(|handles| InboundTaskSet {
                 generation,

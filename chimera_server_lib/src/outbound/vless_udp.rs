@@ -15,11 +15,18 @@ pub(crate) enum VlessUdpSendOutcome {
 pub(crate) struct VlessUdpOutboundStream {
     stream: Box<dyn AsyncStream>,
     target: NetLocation,
+    // recv_from can lose a select! race to another outbound packet.
+    // Keep partial header and body bytes in the stream, not in its future.
+    incoming: bytes::BytesMut,
 }
 
 impl VlessUdpOutboundStream {
     pub(crate) fn new(stream: Box<dyn AsyncStream>, target: NetLocation) -> Self {
-        Self { stream, target }
+        Self {
+            stream,
+            target,
+            incoming: bytes::BytesMut::new(),
+        }
     }
 
     pub(crate) async fn send_to(
@@ -43,13 +50,33 @@ impl VlessUdpOutboundStream {
         Ok(VlessUdpSendOutcome::Written)
     }
 
+    async fn fill(&mut self, length: usize) -> std::io::Result<()> {
+        while self.incoming.len() < length {
+            let remaining = length - self.incoming.len();
+            self.incoming.reserve(remaining);
+            if (&mut self.stream)
+                .take(remaining as u64)
+                .read_buf(&mut self.incoming)
+                .await?
+                == 0
+            {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn recv_from(
         &mut self,
         buffer: &mut [u8],
     ) -> std::io::Result<(NetLocation, usize)> {
         loop {
-            let payload_length = self.stream.read_u16().await? as usize;
+            use bytes::Buf;
+            self.fill(2).await?;
+            let payload_length =
+                u16::from_be_bytes([self.incoming[0], self.incoming[1]]) as usize;
             if payload_length == 0 {
+                self.incoming.advance(2);
                 // Xray's packet writer never emits empty datagrams.
                 continue;
             }
@@ -62,9 +89,9 @@ impl VlessUdpOutboundStream {
                     ),
                 ));
             }
-            self.stream
-                .read_exact(&mut buffer[..payload_length])
-                .await?;
+            self.fill(2 + payload_length).await?;
+            self.incoming.advance(2);
+            self.incoming.copy_to_slice(&mut buffer[..payload_length]);
             return Ok((self.target.clone(), payload_length));
         }
     }
@@ -75,6 +102,32 @@ mod tests {
     use crate::async_stream::test_support::duplex;
 
     use super::*;
+
+    #[tokio::test]
+    async fn alternating_uplink_preserves_partial_lengths_and_bodies() {
+        let target = NetLocation::from_str("192.0.2.8:53", None).unwrap();
+        let (client, mut server) = duplex(64);
+        let mut stream =
+            VlessUdpOutboundStream::new(Box::new(client), target.clone());
+        for split in 1..6 {
+            let frame = [0, 4, 1, 2, 3, 4];
+            server.write_all(&frame[..split]).await.unwrap();
+            let mut buffer = [0; 16];
+            {
+                let pending = stream.recv_from(&mut buffer);
+                tokio::pin!(pending);
+                assert!(futures::poll!(&mut pending).is_pending());
+            }
+            stream.send_to(&target, b"up").await.unwrap();
+            let mut upload = [0; 4];
+            server.read_exact(&mut upload).await.unwrap();
+            assert_eq!(&upload, b"\0\x02up");
+            server.write_all(&frame[split..]).await.unwrap();
+            let mut next = [0; 16];
+            let (_, n) = stream.recv_from(&mut next).await.unwrap();
+            assert_eq!(&next[..n], &frame[2..]);
+        }
+    }
 
     #[tokio::test]
     async fn vless_udp_outbound_frames_packets_without_a_response_header() {

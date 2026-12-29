@@ -609,6 +609,267 @@ impl BridgeTcpDispatcher for FinalResponseDispatcher {
     }
 }
 
+fn test_route(tx: mpsc::Sender<super::InboundEvent>) -> super::BridgeRoute {
+    super::BridgeRoute {
+        tx,
+        stop: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn coalesced_new_keep_and_normal_end_preserve_all_bytes_on_a_slow_target() {
+    let (mut portal, wire) = duplex(32 * 1024);
+    let (local, mut target) = duplex(1);
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(wire)),
+        "bridge-in".into(),
+        Arc::new(FakeDispatcher::new(local)),
+    );
+    let mut frames = Vec::new();
+    let count = super::INBOUND_FRAME_CAPACITY + 4;
+    for id in 0..=count {
+        let end = id == count;
+        let frame = MuxFrame {
+            metadata: FrameMetadata {
+                session_id: 3,
+                status: if end {
+                    SessionStatus::End
+                } else if id == 0 {
+                    SessionStatus::New
+                } else {
+                    SessionStatus::Keep
+                },
+                option: if end {
+                    FrameOption::default()
+                } else {
+                    FrameOption::default().with_data()
+                },
+                target: (id == 0).then(|| tcp_destination(Ipv4Addr::LOCALHOST, 80)),
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: if end {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![id as u8])
+            },
+        };
+        frames.extend_from_slice(&encode_frame(&frame).unwrap());
+    }
+    portal.write_all(&frames).await.unwrap();
+    assert_eq!(target.read_u8().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(2), target.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, (1..count as u8).collect::<Vec<_>>());
+    assert!(bridge.is_active());
+}
+
+#[tokio::test]
+async fn ordinary_end_before_task_scheduling_still_delivers_initial_tcp_and_udp() {
+    for udp in [false, true] {
+        let (tx, rx) = mpsc::channel(1);
+        let sessions = super::SessionRoutes::default();
+        let route = test_route(tx);
+        let weak = route.tx.downgrade();
+        let stop = route.stop.clone();
+        sessions.lock().unwrap().insert(1, route);
+        super::end_session(1, &sessions, false);
+        assert!(!stop.is_cancelled());
+        let (outbound, _frames) = mpsc::channel(2);
+        let initial = Bytes::from_static(b"first");
+        if udp {
+            let (requests, mut peer) = mpsc::channel(2);
+            let (_tx, responses) = mpsc::channel(1);
+            let session = super::run_udp_session(
+                1,
+                NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53),
+                initial.clone(),
+                BridgeUdpSession {
+                    requests,
+                    responses,
+                },
+                rx,
+                outbound,
+                None,
+                None,
+            );
+            timeout(Duration::from_secs(2), session).await.unwrap();
+            assert_eq!(peer.recv().await.unwrap().payload, initial);
+        } else {
+            let (a, mut b) = duplex(64);
+            let session = super::run_tcp_session(
+                1,
+                Box::new(ReverseSessionStream::new(a)),
+                initial.clone(),
+                rx,
+                weak,
+                outbound,
+                sessions,
+                stop,
+                None,
+            );
+            timeout(Duration::from_secs(2), session).await.unwrap();
+            let mut received = Vec::new();
+            b.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, initial);
+        }
+    }
+}
+
+#[test]
+fn abort_lookahead_never_crosses_id_reuse_or_a_graceful_end() {
+    for boundary in [SessionStatus::End, SessionStatus::New] {
+        let frame = |status, option| MuxFrame {
+            metadata: FrameMetadata {
+                session_id: 4,
+                status,
+                option,
+                target: None,
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: Bytes::new(),
+        };
+        let mut queued = std::collections::VecDeque::from([
+            frame(boundary, FrameOption::default()),
+            frame(SessionStatus::End, FrameOption::default().with_error()),
+        ]);
+        assert!(!super::take_abort(&mut queued, 4));
+        assert_eq!(queued.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn physical_eof_is_ordered_after_completed_frames_behind_blocked_keep() {
+    let (mut portal, wire) = duplex(32 * 1024);
+    let (local, mut slow) = duplex(1);
+    let dispatcher = Arc::new(FakeDispatcher::new(local));
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(wire)),
+        "bridge-in".into(),
+        dispatcher.clone(),
+    );
+    let mut frames = Vec::new();
+    let mut push = |session_id, status, target, payload: &'static [u8]| {
+        let frame = MuxFrame {
+            metadata: FrameMetadata {
+                session_id,
+                status,
+                option: if payload.is_empty() {
+                    FrameOption::default()
+                } else {
+                    FrameOption::default().with_data()
+                },
+                target,
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: Bytes::from_static(payload),
+        };
+        frames.extend_from_slice(&encode_frame(&frame).unwrap());
+    };
+    push(
+        3,
+        SessionStatus::New,
+        Some(tcp_destination(Ipv4Addr::LOCALHOST, 80)),
+        b"ab",
+    );
+    for _ in 0..=super::INBOUND_FRAME_CAPACITY {
+        push(3, SessionStatus::Keep, None, b"k");
+    }
+    push(
+        4,
+        SessionStatus::New,
+        Some(udp_destination(Ipv4Addr::LOCALHOST, 53)),
+        b"complete",
+    );
+    push(3, SessionStatus::End, None, b"");
+    portal.write_all(&frames).await.unwrap();
+    portal.shutdown().await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(slow.read_u8().await.unwrap(), b'a');
+        bridge.wait_closed().await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(dispatcher.udp_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
+    let (portal_wire, bridge_wire) = duplex(64 * 1024);
+    let (local, mut blocked_target) = duplex(1);
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(bridge_wire)),
+        "bridge-in".into(),
+        Arc::new(FakeDispatcher::new(local)),
+    );
+    let portal = MuxClientWorker::new(
+        42,
+        Box::new(ReverseSessionStream::new(portal_wire)),
+        SessionLimits::default(),
+    );
+    portal.control_session_became_active().unwrap();
+    timeout(Duration::from_secs(2), async {
+        let mut a = portal
+            .open_tcp_session(tcp_destination(Ipv4Addr::LOCALHOST, 8080), None, None)
+            .unwrap();
+        a.write_all(b"blocked initial request").await.unwrap();
+        assert_eq!(blocked_target.read_u8().await.unwrap(), b'b');
+        let tx = bridge
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .tx
+            .clone();
+        for _ in 0..super::INBOUND_FRAME_CAPACITY {
+            tx.try_send(super::InboundEvent::Data {
+                payload: Bytes::from_static(b"unconsumed"),
+                target: None,
+            })
+            .unwrap();
+        }
+        let mut b = portal
+            .open_packet_session(
+                udp_destination(Ipv4Addr::LOCALHOST, 5300),
+                None,
+                None,
+            )
+            .unwrap();
+        b.send(Bytes::from_static(b"first"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"first".as_slice());
+        assert_eq!(bridge.active_connections(), 2);
+        // Block the reader in KEEP before the abort is sent. Also place
+        // another user's frame between KEEP and the abort on the wire.
+        a.write_all(b"blocked KEEP").await.unwrap();
+        while tx.strong_count() < 3 {
+            tokio::task::yield_now().await;
+        }
+        b.send(Bytes::from_static(b"preceding"), None)
+            .await
+            .unwrap();
+        drop(a);
+        tx.closed().await;
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"preceding".as_slice());
+        assert_eq!(bridge.active_connections(), 1);
+        b.send(Bytes::from_static(b"survivor"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"survivor".as_slice());
+        assert!(bridge.is_active());
+    })
+    .await
+    .expect("full END must bypass the data FIFO");
+}
+
 #[tokio::test]
 async fn mux_server_keeps_physical_worker_alive_for_closed_logical_routes() {
     let (portal_wire, bridge_wire) = duplex(64 * 1024);
@@ -628,7 +889,7 @@ async fn mux_server_keeps_physical_worker_alive_for_closed_logical_routes() {
             .sessions
             .lock()
             .expect("Reverse Bridge routes lock poisoned")
-            .insert(session_id, closed_route);
+            .insert(session_id, test_route(closed_route));
         let (status, option, payload) = match session_id {
             80 => (
                 SessionStatus::End,
@@ -713,7 +974,7 @@ async fn bridge_tcp_drains_responses_while_target_write_is_blocked() {
         let (tx, rx) = mpsc::channel(2);
         let (outbound, mut frames) = mpsc::channel(1);
         let sessions = super::SessionRoutes::default();
-        sessions.lock().unwrap().insert(1, tx.clone());
+        sessions.lock().unwrap().insert(1, test_route(tx.clone()));
         let request = Bytes::from_static(b"request");
         let first = if initial {
             request.clone()
@@ -774,7 +1035,7 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
     let (tx, rx) = mpsc::channel(2);
     let (outbound, mut frames) = mpsc::channel(1);
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let slots = Arc::new(Semaphore::new(1));
     let relay = super::run_tcp_session(
         1,
@@ -784,7 +1045,7 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
         tx.downgrade(),
         outbound,
         sessions.clone(),
-        tokio_util::sync::CancellationToken::new(),
+        sessions.lock().unwrap()[&1].stop.clone(),
         Some(slots.clone().try_acquire_owned().unwrap()),
     );
     tokio::pin!(relay);
@@ -794,12 +1055,15 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
     assert_eq!(slots.available_permits(), 0);
     tx.try_send(super::InboundEvent::HalfClose).unwrap();
     assert!(futures::poll!(&mut relay).is_pending());
-    super::end_session(1, &sessions).await;
+    super::end_session(1, &sessions, true);
     let (replacement, _rx) = mpsc::channel(1);
-    sessions.lock().unwrap().insert(1, replacement.clone());
+    sessions
+        .lock()
+        .unwrap()
+        .insert(1, test_route(replacement.clone()));
     timeout(Duration::from_secs(2), &mut relay).await.unwrap();
     assert_eq!(slots.available_permits(), 1);
-    assert!(sessions.lock().unwrap()[&1].same_channel(&replacement));
+    assert!(sessions.lock().unwrap()[&1].tx.same_channel(&replacement));
     assert!(frames.try_recv().is_err());
 }
 
@@ -810,7 +1074,7 @@ async fn bridge_tcp_cancellation_interrupts_blocked_target_and_mux_writes() {
     let (outbound, _frames) = mpsc::channel(1);
     outbound.try_send(Bytes::new()).unwrap();
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let cancellation = tokio_util::sync::CancellationToken::new();
     target.write_all(b"r").await.unwrap();
     let relay = super::run_tcp_session(
@@ -840,7 +1104,7 @@ async fn bridge_tcp_failed_keep_reports_error_end() {
     let (tx, rx) = mpsc::channel(1);
     let (outbound, mut frames) = mpsc::channel(2);
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let relay = super::run_tcp_session(
         1,
         Box::new(ReverseSessionStream::new(stream)),
@@ -976,6 +1240,62 @@ async fn mux_tcp_relay_repeatedly_returns_final_data_after_client_half_close() {
     bridge.close();
     portal.wait_closed().await;
     bridge.wait_closed().await;
+}
+
+#[tokio::test]
+async fn portal_udp_keeps_return_target_and_releases_bridge_on_cancellation() {
+    let (portal_wire, bridge_wire) = duplex(8192);
+    let (local, _peer) = duplex(1024);
+    let dispatcher = Arc::new(FakeDispatcher::new(local));
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(bridge_wire)),
+        "bridge-in".into(),
+        dispatcher,
+    );
+    let portal = MuxClientWorker::new(
+        41,
+        Box::new(ReverseSessionStream::new(portal_wire)),
+        SessionLimits::default(),
+    );
+    portal.control_session_became_active().unwrap();
+    let open = || {
+        portal
+            .open_packet_session(
+                udp_destination(Ipv4Addr::LOCALHOST, 5300),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let mut a = open();
+    let mut b = open();
+    timeout(Duration::from_secs(2), async {
+        for session in [&mut b, &mut a] {
+            for port in [5300, 5301, 5300] {
+                let target = udp_destination(Ipv4Addr::LOCALHOST, port);
+                session
+                    .send(Bytes::from_static(b"hello"), Some(target.clone()))
+                    .await
+                    .unwrap();
+                let (_, source) = session.recv().await.unwrap().unwrap();
+                assert_eq!(source, Some(target));
+            }
+        }
+        assert_eq!(bridge.active_connections(), 2);
+        drop(a);
+        while bridge.active_connections() != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(portal.active_connections(), 1);
+        b.send(Bytes::from_static(b"survivor"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"survivor".as_slice());
+        drop(b);
+        while bridge.active_connections() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

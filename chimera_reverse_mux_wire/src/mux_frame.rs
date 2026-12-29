@@ -67,6 +67,11 @@ impl FrameOption {
         self
     }
 
+    /// An error END aborts the route instead of draining queued input.
+    pub fn has_error(self) -> bool {
+        self.0 & Self::ERROR != 0
+    }
+
     /// Returns whether the DATA bit is set.
     pub fn has_data(self) -> bool {
         self.0 & Self::DATA != 0

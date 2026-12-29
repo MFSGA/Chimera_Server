@@ -20,6 +20,15 @@ pub async fn start_grpc_server(
     runtime: RuntimeState,
 ) -> io::Result<JoinHandle<()>> {
     let GrpcServerConfig { listen, services } = config;
+    if has_service(&services, "SessionService")
+        && (!matches!(listen, ApiListen::AbstractUnix(_))
+            || runtime.inbound_manager().panel.get().is_none())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SessionService requires a managed Unix listener",
+        ));
+    }
     match listen {
         ApiListen::Tcp(listen) => {
             start_tcp_grpc_server(listen, services, runtime).await
@@ -54,13 +63,33 @@ async fn start_abstract_unix_grpc_server(
 ) -> io::Result<JoinHandle<()>> {
     let listener = bind_abstract_unix_listener(&name)?;
     let router = build_router(&services, runtime)?;
-    let incoming = UnixListenerStream::new(listener);
+    // The abstract namespace has no filesystem permissions. On a managed
+    // listener protect HandlerService too: removing a user now cancels streams.
+    let confined = has_service(&services, "SessionService");
+    let incoming = tokio_stream::StreamExt::filter(
+        UnixListenerStream::new(listener),
+        move |stream| {
+            !confined
+                || match stream {
+                    Ok(stream) => {
+                        stream.peer_cred().is_ok_and(|c| trusted_uid(c.uid()))
+                    }
+                    Err(_) => true,
+                }
+        },
+    );
 
     Ok(tokio::spawn(async move {
         if let Err(err) = router.serve_with_incoming(incoming).await {
             tracing::error!("grpc server stopped with error: {}", err);
         }
     }))
+}
+
+#[cfg(target_os = "linux")]
+fn trusted_uid(uid: u32) -> bool {
+    // SAFETY: geteuid has no arguments and no memory preconditions.
+    uid == 0 || uid == unsafe { libc::geteuid() }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -149,6 +178,15 @@ fn build_router(
         service_count += 1;
     }
 
+    if has_service(services, "SessionService") {
+        router = Some(add_service(
+            builder.take(),
+            router.take(),
+            super::sessions::build_service(runtime.clone()),
+        ));
+        service_count += 1;
+    }
+
     if service_count == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -202,6 +240,27 @@ mod tests {
     use super::*;
 
     static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[tokio::test]
+    async fn private_rpc_requires_both_peer_credentials_and_explicit_ownership() {
+        assert!(trusted_uid(0));
+        assert!(!trusted_uid(u32::MAX));
+        for listen in [
+            ApiListen::Tcp("127.0.0.1:0".parse().unwrap()),
+            ApiListen::AbstractUnix(unique_abstract_name()),
+        ] {
+            let err = start_grpc_server(
+                GrpcServerConfig {
+                    listen,
+                    services: vec!["SessionService".into()],
+                },
+                RuntimeState::new(Vec::new(), Vec::new()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 
     fn unique_abstract_name() -> String {
         format!(

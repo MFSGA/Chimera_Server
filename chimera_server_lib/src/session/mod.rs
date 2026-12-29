@@ -1,3 +1,5 @@
+#[cfg(feature = "api")]
+pub(crate) mod control;
 pub(crate) mod dispatcher;
 pub(crate) mod policy_stream;
 #[cfg(any(all(feature = "xray-tun", target_os = "linux"), test))]

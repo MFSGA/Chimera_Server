@@ -32,6 +32,7 @@ pub(crate) async fn run_session_based_udp(
         mpsc::channel::<SessionUdpEvent>(UDP_SESSION_CHANNEL_CAPACITY);
     let mut sessions = HashMap::<u16, SessionUdpWorker>::new();
     let mut next_generation = 1u64;
+    let mut parked = FixedTargets::default();
 
     let result = loop {
         tokio::select! {
@@ -45,6 +46,7 @@ pub(crate) async fn run_session_based_udp(
                         is_new,
                     }) => (session_id, target, global_id, is_new, payload),
                     Ok(SessionMessage::End { session_id }) => {
+                        parked.clear(session_id);
                         expire_session_udp_worker(&mut sessions, session_id).await;
                         debug!("session udp {} ended by peer", session_id);
                         continue;
@@ -54,8 +56,18 @@ pub(crate) async fn run_session_based_udp(
                     }
                     Err(error) => break Err(error),
                 };
+                // Cross-carrier GlobalID adoption is not an authenticated
+                // ownership boundary. Managed XUDP keeps the wire format but
+                // binds the socket strictly to this authenticated carrier.
+                let wire_global_id = global_id;
+                #[cfg(feature = "api")]
+                let global_id = global_id.filter(|_| runtime.session_scope().is_none());
+                // Decoder admits a repeated NEW only for the same non-empty
+                // GlobalID. Preserve queued packets on this same carrier.
+                let repeated_local = wire_global_id.is_some() && global_id.is_none();
                 let payload_length = payload.len();
-                if is_new && sessions.contains_key(&session_id) {
+                if is_new && !repeated_local && sessions.contains_key(&session_id) {
+                    parked.clear(session_id);
                     expire_session_udp_worker(&mut sessions, session_id).await;
                 }
                 let mut payload = payload;
@@ -105,6 +117,9 @@ pub(crate) async fn run_session_based_udp(
                     Err(error) => break Err(error),
                 };
 
+                if !matches!(&action, DirectOutboundAction::Vless { .. }) {
+                    parked.clear(session_id);
+                }
                 match action {
                     DirectOutboundAction::Blackhole { tag } => {
                         let packet_context = traffic_context
@@ -197,7 +212,7 @@ pub(crate) async fn run_session_based_udp(
                     DirectOutboundAction::Trojan { outbound } => {
                         #[cfg(feature = "trojan")]
                         {
-                            if global_id.is_some() {
+                            if wire_global_id.is_some() {
                                 break Err(std::io::Error::new(
                                     std::io::ErrorKind::Unsupported,
                                     "Trojan outbound for GlobalID XUDP is not implemented yet",
@@ -309,7 +324,7 @@ pub(crate) async fn run_session_based_udp(
                         }
                     }
                     DirectOutboundAction::Vless { outbound } => {
-                        if global_id.is_some() {
+                        if wire_global_id.is_some() {
                             break Err(std::io::Error::new(
                                 std::io::ErrorKind::Unsupported,
                                 "VLESS outbound for GlobalID XUDP is not implemented yet",
@@ -332,8 +347,22 @@ pub(crate) async fn run_session_based_udp(
                             target_addr,
                             outbound_tag: Some(outbound.tag.clone()),
                         };
+                        if parked.switch(&mut sessions, session_id, &key, &target_location).is_err() {
+                            // Bound one logical session without closing the carrier.
+                            parked.clear(session_id);
+                            expire_session_udp_worker(&mut sessions, session_id).await;
+                            if let Err(error) = write_session_end(&mut *server_stream, session_id, true).await {
+                                break Err(error);
+                            }
+                            if let Err(error) = flush_session_message(&mut *server_stream).await {
+                                break Err(error);
+                            }
+                            continue;
+                        }
                         let sender = match plan_session_udp_worker(
-                            sessions.get(&session_id),
+                            sessions.get(&session_id).filter(|worker| {
+                                same_session_udp_target(&worker.route_target, &target_location)
+                            }),
                             &key,
                             None,
                         ) {
@@ -502,7 +531,8 @@ pub(crate) async fn run_session_based_udp(
                 };
                 match event {
                     SessionUdpEvent::Data(response) => {
-                        if !is_current_session_udp_response(&sessions, &response) {
+                        if !is_current_session_udp_response(&sessions, &response)
+                            && !parked.0.contains_key(&(response.session_id,response.generation)) {
                             debug!(
                                 "dropping stale session udp response for session {} generation {}",
                                 response.session_id, response.generation
@@ -535,6 +565,7 @@ pub(crate) async fn run_session_based_udp(
                         generation,
                         has_error,
                     } => {
+                        if parked.0.remove(&(session_id, generation)).is_some() { continue; }
                         if !is_current_session_udp_generation(
                             &sessions,
                             session_id,
@@ -547,6 +578,10 @@ pub(crate) async fn run_session_based_udp(
                             continue;
                         }
                         expire_session_udp_worker(&mut sessions, session_id).await;
+                        if let Some(worker) = parked.next(session_id) {
+                            sessions.insert(session_id, worker);
+                            continue;
+                        }
                         if let Err(error) = write_session_end(
                             &mut *server_stream,
                             session_id,
@@ -572,6 +607,69 @@ pub(crate) async fn run_session_based_udp(
     }
     let _ = shutdown_session_message(&mut *server_stream).await;
     result
+}
+
+// VLESS UDP binds each upstream stream to exactly one destination. Keep
+// recent targets alive until their own idle timeout so in-flight replies
+// are not discarded when KEEP changes target. Never cross a logical END,
+// a new session, an outbound change or an authenticated carrier boundary.
+#[derive(Default)]
+struct FixedTargets(HashMap<(u16, u64), SessionUdpWorker>);
+
+impl FixedTargets {
+    fn clear(&mut self, id: u16) {
+        self.0.retain(|(session, _), _| *session != id);
+    }
+
+    fn next(&mut self, id: u16) -> Option<SessionUdpWorker> {
+        let key = self.0.keys().find(|(session, _)| *session == id).copied()?;
+        self.0.remove(&key)
+    }
+
+    fn switch(
+        &mut self,
+        current: &mut HashMap<u16, SessionUdpWorker>,
+        id: u16,
+        key: &TargetedUdpSessionKey,
+        target: &NetLocation,
+    ) -> std::io::Result<()> {
+        let Some(active) = current.get(&id) else {
+            return Ok(());
+        };
+        if !matches!(active.sender, SessionUdpSender::Vless(_))
+            || active.key.outbound_tag != key.outbound_tag
+        {
+            self.clear(id);
+            return Ok(());
+        }
+        let matches = |w: &SessionUdpWorker| {
+            &w.key == key
+                && same_session_udp_target(&w.route_target, target)
+                && !w.sender.is_closed()
+        };
+        if matches(active) {
+            return Ok(());
+        }
+        let saved = self
+            .0
+            .iter()
+            .find_map(|(k, w)| (k.0 == id && matches(w)).then_some(*k));
+        if saved.is_none()
+            && (self.0.len() >= 64
+                || self.0.keys().filter(|k| k.0 == id).count() >= 7)
+        {
+            return Err(std::io::Error::other(
+                "XUDP fixed destination limit reached",
+            ));
+        }
+        if let Some(old) = current.remove(&id) {
+            self.0.insert((id, old.generation), old);
+        }
+        if let Some(next) = saved.and_then(|k| self.0.remove(&k)) {
+            current.insert(id, next);
+        }
+        Ok(())
+    }
 }
 
 fn can_reuse_existing_session_target(
@@ -642,6 +740,42 @@ async fn shutdown_session_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_tunnels_respect_destination_changes() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let worker = SessionUdpWorker {
+            key: TargetedUdpSessionKey {
+                target_addr: SocketAddr::from(([192, 0, 2, 1], 53)),
+                outbound_tag: Some("test".into()),
+            },
+            route_target: NetLocation::from_ip_addr([192, 0, 2, 1].into(), 53),
+            global_id: None,
+            global_backend_key: None,
+            generation: 1,
+            sender: SessionUdpSender::Vless(sender),
+            task: None,
+        };
+        let mut next = worker.key.clone();
+        next.target_addr.set_port(54);
+        assert!(session_udp_worker_matches(&worker, &worker.key, None));
+        assert!(!session_udp_worker_matches(&worker, &next, None));
+        #[cfg(feature = "vless-reverse")]
+        {
+            let (tx, mut rx) = mpsc::channel(1);
+            let worker = SessionUdpWorker {
+                sender: SessionUdpSender::Reverse(tx),
+                ..worker
+            };
+            assert!(session_udp_worker_matches(&worker, &next, None));
+            worker
+                .sender
+                .send_to(vec![1], next.target_addr)
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().target_addr, next.target_addr);
+        }
+    }
 
     #[test]
     fn active_udp_route_reuse_requires_the_same_logical_domain_target() {

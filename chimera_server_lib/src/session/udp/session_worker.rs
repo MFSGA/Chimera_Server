@@ -9,13 +9,15 @@ use crate::{
 };
 
 use super::*;
+#[cfg(feature = "vless-reverse")]
+use crate::handler::vless_reverse::mux_frame::{Destination, TargetNetwork};
 
 #[derive(Clone)]
 pub(crate) enum SessionUdpSender {
     Local(mpsc::Sender<LocalUdpPayload>),
     Vless(mpsc::Sender<Vec<u8>>),
     #[cfg(feature = "vless-reverse")]
-    Reverse(mpsc::Sender<Vec<u8>>),
+    Reverse(mpsc::Sender<LocalUdpPayload>),
     #[cfg(feature = "trojan")]
     Trojan(mpsc::Sender<LocalUdpPayload>),
     Global {
@@ -54,9 +56,13 @@ impl SessionUdpSender {
                 sender.send(payload).await.map_err(|error| error.0)
             }
             #[cfg(feature = "vless-reverse")]
-            Self::Reverse(sender) => {
-                sender.send(payload).await.map_err(|error| error.0)
-            }
+            Self::Reverse(sender) => sender
+                .send(LocalUdpPayload {
+                    target_addr,
+                    payload,
+                })
+                .await
+                .map_err(|error| error.0.payload),
             #[cfg(feature = "trojan")]
             Self::Trojan(sender) => sender
                 .send(LocalUdpPayload {
@@ -216,6 +222,9 @@ pub(crate) fn session_udp_worker_matches_backend(
     }
     match global_id {
         Some(_) => worker.global_backend_key.as_ref() == global_backend_key,
+        None if matches!(worker.sender, SessionUdpSender::Vless(_)) => {
+            worker.global_backend_key.is_none() && worker.key == *key
+        }
         None => {
             worker.global_backend_key.is_none()
                 && GlobalUdpWorkerKey::from(&worker.key)
@@ -508,7 +517,7 @@ async fn start_vless_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -552,14 +561,16 @@ async fn start_vless_session_udp_session(
             })
             .await;
         let has_error = has_error.unwrap_or(false);
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -589,7 +600,7 @@ fn start_reverse_session_udp_session(
         start.local,
     )?;
     let (sender, mut receiver) =
-        mpsc::channel::<Vec<u8>>(UDP_SESSION_CHANNEL_CAPACITY);
+        mpsc::channel::<LocalUdpPayload>(UDP_SESSION_CHANNEL_CAPACITY);
     let worker_key = start.key.clone();
     let fallback_source = start.key.target_addr;
     let resolver = start.resolver;
@@ -600,7 +611,7 @@ fn start_reverse_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
             .run_until_cancelled(async {
@@ -611,8 +622,13 @@ fn start_reverse_session_udp_session(
                             let Some(payload) = maybe_payload else {
                                 break false;
                             };
-                            let payload_length = payload.len();
-                            if let Err(error) = session.send(Bytes::from(payload), None).await {
+                            let payload_length = payload.payload.len();
+                            let target = payload.target_addr;
+                            let destination = Some(Destination {
+                                network: TargetNetwork::Udp,
+                                location: NetLocation::from_ip_addr(target.ip(), target.port()),
+                            });
+                            if let Err(error) = session.send(Bytes::from(payload.payload), destination).await {
                                 debug!("VLESS Reverse session UDP write failed: {}", error);
                                 break true;
                             }
@@ -659,14 +675,16 @@ fn start_reverse_session_udp_session(
             debug!("VLESS Reverse session UDP close failed: {}", error);
             has_error = true;
         }
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -703,7 +721,7 @@ async fn start_local_session_udp_session(
     let worker_key = key.clone();
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -776,14 +794,16 @@ async fn start_local_session_udp_session(
         let Some(has_error) = has_error else {
             return;
         };
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -844,7 +864,7 @@ async fn start_trojan_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; VMESS_UDP_MESSAGE_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -919,14 +939,16 @@ async fn start_trojan_session_udp_session(
         let Some(has_error) = has_error else {
             return;
         };
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,

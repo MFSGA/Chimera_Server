@@ -505,6 +505,43 @@ impl ValidatedServerPlan {
         let resolved_api =
             resolve_api_config(api.as_ref(), routing.as_ref(), &inbounds)?;
         ensure_api_tunnels_are_control_only(&inbounds, &resolved_api)?;
+        if let Some(api) = &api {
+            let enabled = api
+                .services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("SessionService"));
+            let mut seen = std::collections::HashSet::new();
+            for tag in &api.session_inbounds {
+                if tag.is_empty()
+                    || tag.len() > 256
+                    || !seen.insert(tag)
+                    || resolved_api.inbound_tag.as_ref() == Some(tag)
+                    || inbounds
+                        .iter()
+                        .filter(|inbound| &inbound.tag == tag)
+                        .count()
+                        != 1
+                {
+                    return Err(Error::InvalidConfig(
+                        "sessionInbounds must name distinct existing data inbounds"
+                            .into(),
+                    ));
+                }
+            }
+            if enabled
+                && (!cfg!(target_os = "linux")
+                    || !matches!(
+                        resolved_api.listen,
+                        Some(ApiListen::AbstractUnix(_))
+                    )
+                    || api.session_inbounds.is_empty())
+                || !enabled && !api.session_inbounds.is_empty()
+            {
+                return Err(Error::InvalidConfig(
+                    "SessionService requires an abstract Unix listener and explicit sessionInbounds".into(),
+                ));
+            }
+        }
 
         let shutdown_grace_period = Duration::from_secs(
             shutdown
@@ -822,4 +859,31 @@ fn unavailable_api_cannot_reserve_a_listener_with_a_tag_only() {
         message.contains("api") && message.contains("feature"),
         "{message}"
     );
+}
+
+#[cfg(all(test, feature = "api", feature = "vless", target_os = "linux"))]
+#[test]
+fn session_ownership_is_checked_before_launch() {
+    let plan = |tags: Vec<&str>| {
+        ValidatedServerPlan::compile(serde_json::from_value(serde_json::json!({
+        "inbounds":[
+            {"tag":"private","listen":"@managed-plan","protocol":"tunnel"},
+            {"tag":"users","listen":"127.0.0.1","port":31732,"protocol":"vless",
+             "settings":{"clients":[],"decryption":"none"}}
+        ],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[{"type":"field","inboundTag":["private"],"outboundTag":"api"}]},
+        "api":{"tag":"api","services":["SessionService"], "sessionInbounds":tags}
+    })).unwrap())
+    };
+    plan(vec!["users"]).unwrap();
+    for invalid in [
+        vec![""],
+        vec![],
+        vec!["users", "users"],
+        vec!["absent"],
+        vec!["private"],
+    ] {
+        assert!(plan(invalid).is_err());
+    }
 }

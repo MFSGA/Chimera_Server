@@ -117,10 +117,27 @@ impl DataPlaneState {
 }
 
 #[derive(Debug, Clone)]
-pub struct DataPlaneRuntime(pub(super) Arc<DataPlaneState>);
+pub struct DataPlaneRuntime(
+    pub(super) Arc<DataPlaneState>,
+    #[cfg(feature = "api")] pub(super) Option<crate::session::control::Scope>,
+);
 
 #[allow(dead_code)]
 impl DataPlaneRuntime {
+    #[cfg(feature = "api")]
+    pub(crate) fn with_session_scope(
+        mut self,
+        scope: Option<crate::session::control::Scope>,
+    ) -> Self {
+        self.1 = scope;
+        self
+    }
+
+    #[cfg(feature = "api")]
+    pub(crate) fn session_scope(&self) -> Option<&crate::session::control::Scope> {
+        self.1.as_ref()
+    }
+
     pub(crate) fn outbound_routing(&self) -> OutboundRoutingRuntime {
         self.0.outbound_routing.clone()
     }

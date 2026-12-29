@@ -3193,3 +3193,31 @@ fn xray_padding_bounds_and_alphabet_match_reference() {
         );
     }
 }
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn managed_auth_response_is_interruptible_even_without_an_xray_deadline() {
+    let index = crate::session::control::Index::default();
+    let scope = index.attach(
+        "hy",
+        1,
+        "hysteria2",
+        std::collections::HashSet::from([1, 2]),
+    );
+    let a = scope.handshake().register("hy", "hysteria2", "1").unwrap();
+    let b = scope.handshake().register("hy", "hysteria2", "2").unwrap();
+    let mut blocked = Box::pin(await_authentication(
+        guard_auth_response(Some(&a), pending()),
+        true,
+    ));
+    assert!(futures::poll!(&mut blocked).is_pending());
+    let (_, selection) = scope.revoke(1);
+    assert_eq!(selection.len(), 1);
+    assert_eq!(blocked.await.unwrap_err().kind(), ErrorKind::Interrupted);
+    guard_auth_response(Some(&b), async { Ok(()) })
+        .await
+        .unwrap();
+    assert!(!selection[0].exited.is_cancelled());
+    drop(a);
+    assert!(selection[0].exited.is_cancelled());
+}

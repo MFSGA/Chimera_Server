@@ -437,6 +437,47 @@ fn keepalive_payload_is_discarded_before_next_data_frame() {
 }
 
 #[tokio::test]
+async fn local_end_invalidates_buffered_keep_and_permits_a_fresh_new() {
+    let (mut client, server) = duplex(2048);
+    let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53);
+    let mut frames =
+        encode_data_frame(SessionStatus::New, 61, Some(target.clone()), b"first");
+    frames.extend_from_slice(&encode_data_frame(
+        SessionStatus::Keep,
+        61,
+        None,
+        b"late",
+    ));
+    frames.extend_from_slice(&encode_data_frame(
+        SessionStatus::New,
+        61,
+        Some(target),
+        b"fresh",
+    ));
+    client.write_all(&frames).await.unwrap();
+    let mut stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let first = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(first, SessionMessage::Data {is_new:true,payload,..} if payload == b"first")
+    );
+    poll_fn(|cx| Pin::new(&mut stream).poll_write_session_end(cx, 61, true))
+        .await
+        .unwrap();
+    let late = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert_eq!(late, SessionMessage::End { session_id: 61 });
+    let fresh = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(fresh, SessionMessage::Data {is_new:true,payload,..} if payload == b"fresh")
+    );
+}
+
+#[tokio::test]
 async fn unknown_keep_writes_end_reply_and_keeps_stream_open() {
     let (mut client, server) = duplex(2048);
     let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53);
@@ -908,6 +949,16 @@ async fn reads_new_and_keep_frames_for_same_session() {
 
 #[tokio::test]
 async fn repeated_global_new_preserves_queued_payload_and_udp_socket() {
+    check_repeated_new(false).await;
+}
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn managed_repeated_new_keeps_queued_payload_and_socket() {
+    check_repeated_new(true).await;
+}
+
+async fn check_repeated_new(managed: bool) {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind repeated GlobalID echo socket");
@@ -958,9 +1009,21 @@ async fn repeated_global_new_preserves_queued_payload_and_udp_socket() {
         .await
         .expect("write repeated GlobalID New frames");
     let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let runtime = RuntimeState::new(Vec::new(), Vec::new()).data_plane();
+    #[cfg(feature = "api")]
+    let runtime = runtime.with_session_scope(managed.then(|| {
+        crate::session::control::Index::default().attach(
+            "panel",
+            1,
+            "vless",
+            std::collections::HashSet::from([1]),
+        )
+    }));
+    #[cfg(not(feature = "api"))]
+    assert!(!managed);
     let relay_task = tokio::spawn(run_session_based_udp(
         Box::new(stream),
-        RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
+        runtime,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 43024)),
         None,
         None,
@@ -1506,3 +1569,153 @@ impl AsyncPing for TestStream {
 }
 
 impl AsyncStream for TestStream {}
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn managed_global_ids_are_local_to_the_authenticated_carrier() {
+    use crate::session::{
+        control::Index,
+        udp::{OWNER, global_xudp::global_xudp_workers},
+    };
+    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = echo.local_addr().unwrap();
+    let target = NetLocation::from_ip_addr(addr.ip(), addr.port());
+    let global = [95, 13, 95, 13, 95, 13, 95, 13];
+    let index = Index::default();
+    let scope =
+        index.attach("panel", 1, "vless", std::collections::HashSet::from([1, 2]));
+    let open = |user: &str| {
+        let lease =
+            Arc::new(scope.handshake().register("panel", "vless", user).unwrap());
+        let (client, server) = duplex(4096);
+        let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+        let relay = run_session_based_udp(
+            Box::new(stream),
+            RuntimeState::new(Vec::new(), Vec::new())
+                .data_plane()
+                .with_session_scope(Some(scope.clone())),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 43025)),
+            None,
+            None,
+        );
+        let join = tokio::spawn(async move {
+            tokio::select! {
+                _ = OWNER.scope(lease.clone(),relay)=> {}
+                _ = lease.interrupted()=> {}
+            }
+        });
+        (client, join)
+    };
+    let (mut a, task_a) = open("1");
+    let (mut b, task_b) = open("2");
+    let mut buf = [0u8; 64];
+    let mut peers = vec![];
+    for stream in [&mut a, &mut b] {
+        stream
+            .write_all(&encode_data_frame_with_global_id(
+                SessionStatus::New,
+                24,
+                Some(target.clone()),
+                b"start",
+                Some(global),
+            ))
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        echo.send_to(&buf[..n], from).await.unwrap();
+        peers.push(from);
+        assert_eq!(read_response_frame(stream).await.1, b"start");
+    }
+    assert_ne!(peers[0], peers[1]);
+    assert!(
+        !global_xudp_workers()
+            .lock()
+            .await
+            .workers
+            .contains_key(&global)
+    );
+    let (_, old) = scope.revoke(1);
+    timeout(Duration::from_secs(2), old[0].exited.cancelled())
+        .await
+        .unwrap();
+    task_a.await.unwrap();
+    assert_eq!(a.read(&mut buf).await.unwrap(), 0);
+    echo.send_to(b"still open", peers[1]).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), read_response_frame(&mut b))
+            .await
+            .unwrap()
+            .1,
+        b"still open"
+    );
+    scope.revoke(2);
+    task_b.await.unwrap();
+}
+
+#[tokio::test]
+async fn fixed_vless_targets_preserve_replies_across_keep_switches() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outbound=crate::outbound::compile_static_outbound(
+        &serde_json::from_value(serde_json::json!({
+            "protocol":"vless","tag":"vless-udp",
+            "settings":{"address":"127.0.0.1","port":listener.local_addr().unwrap().port(),
+            "id":"3ac9b383-75a1-431c-8184-106c80eb2273","encryption":"none"}
+        })).unwrap()
+    ).unwrap();
+    let (mut client, server) = duplex(4096);
+    let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let relay = tokio::spawn(run_session_based_udp(
+        Box::new(stream),
+        RuntimeState::new(Vec::new(), vec![outbound]).data_plane(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 43026)),
+        None,
+        None,
+    ));
+    timeout(Duration::from_secs(5), async {
+        for (status, port, byte) in [
+            (SessionStatus::New, 53, 1),
+            (SessionStatus::Keep, 54, 2),
+            (SessionStatus::Keep, 53, 3),
+        ] {
+            let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), port);
+            client
+                .write_all(&encode_data_frame(status, 31, Some(target), &[byte]))
+                .await
+                .unwrap();
+        }
+        let mut tunnels = HashMap::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut header = [0; 26];
+            s.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[18], 2);
+            let port = u16::from_be_bytes([header[19], header[20]]);
+            assert_eq!(s.read_u16().await.unwrap(), 1);
+            assert_eq!(s.read_u8().await.unwrap(), if port == 53 { 1 } else { 2 });
+            s.write_all(&[0, 0]).await.unwrap();
+            tunnels.insert(port, s);
+        }
+        let first = tunnels.get_mut(&53).unwrap();
+        assert_eq!(first.read_u16().await.unwrap(), 1);
+        assert_eq!(first.read_u8().await.unwrap(), 3);
+        for (port, byte) in [(54, 2), (53, 1), (53, 3)] {
+            tunnels
+                .get_mut(&port)
+                .unwrap()
+                .write_all(&[0, 1, byte])
+                .await
+                .unwrap();
+            let (meta, body) = read_response_frame(&mut client).await;
+            assert_eq!(meta.session_id, 31);
+            assert_eq!(meta.target.unwrap().port(), port);
+            assert_eq!(body, [byte]);
+        }
+        drop(client);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .expect("two delayed VLESS replies must share the XUDP carrier");
+}

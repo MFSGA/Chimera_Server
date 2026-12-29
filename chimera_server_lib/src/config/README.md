@@ -1171,3 +1171,10 @@ restart. The same smoke changes only Office `serverName` to an invalid value and
 confirms that dual-stack TCP/UDP traffic does not reach the live Edge LAN; restoring
 the valid SNI restores both paths. The TLS fixture is test-only, and physical LANs
 remain unverified.
+
+## Private user session control
+
+Linux builds with `api` can enable `SessionService` with a nonempty
+`api.sessionInbounds` list and an abstract Unix API listener. Keep the
+service and list absent together to opt out. See [scope, UID checks,
+receipt semantics and limitations](../../../docs/20261230-000350-managed-sessions.md).

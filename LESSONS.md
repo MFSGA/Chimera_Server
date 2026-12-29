@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261230-001 | 2026-12-30 | Lifecycle | 共用地址导致无关用户断线 | 本地验证通过 | `e56992e`，见受管会话回归 |
 | LESSON-20261229-001 | 2026-12-29 | Python 压测 | 截断回包被计为完整下载 | 本地回归通过 | `6c154a57`，见下方复现及 `bench/test_proxy_io.py` |
 | LESSON-20261228-001 | 2026-12-28 | XHTTP / TCP | 上传 EOF 导致活跃下行被截断 | 本地回环验证通过 | `6c154a57` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261226-002 | 2026-12-26 | Freedom / VLESS | 别名被忽略导致策略和认证偏差，错误回显配置值 | 本地回环验证通过 | `ebb0086` 与 Go Xray 26.12.22 对照 |
@@ -556,3 +557,14 @@
 - 本地复现，Linux，`6c154a57`。给 `bench/throughput.py` 的 `measure_throughput` 输入确认字节、2 字节数据和 EOF，请求大小为 1,024 字节，旧实现仍用 1,024 字节计算下载速率。确认字节和数据合并到达时，部分下载还会发生在计时开始前。
 - 两套 Python 压测共享完整读与回显校验。回显端等下载指令后再发送，接收端按约定长度计时，内容不符或提前断开都让该轮失败。旧版数据不能直接作为新版的回归基线。
 - 验证命令为 `python3 -m unittest discover -s bench -p test_proxy_io.py`。本地 SOCKS、VLESS、VLESS REALITY 各通过三轮双向 32 MiB 回环校验，后两项使用工作流固定的 Xray 26.7.28。
+
+### LESSON-20261230-001 受管会话回归
+
+- 2026-12-29 UTC，Linux 本地隔离网络。旧节点管理链路按在线地址清理连接。A 与 B 共用地址、各有两条 VLESS 长连接时，手动断开 A 返回成功，实际四条旧流全部退出。新建连接仍然可用。共享地址无法证明连接归属。
+- `e56992e` 及前置提交将已认证身份绑定到入站代次和授权代次，按逻辑流发信号，以最后一个持有者退出作为完成条件。调用端也必须停用按地址回退。单独更新服务端仍无法阻止旧管理端按地址断开连接。
+- 预防和验证可运行 `cargo test --locked -p chimera_server_lib --lib session::control` 和 `cargo test --locked -p chimera_server_lib --lib vless_reverse`。配合新版 rnode 和 Backend，用 Xray 26.12.22 与本地客户端保持同地址的四条流，检查 A 的已选流退出、B 的原流继续收发，再验证 A 可重连。另测同一 HTTP/2 连接复用、移出一个入站及换密。以上均已在本地通过。
+
+### LESSON-20261230-002 保留授权与对照版本
+
+- `10210cc` 前，Shadowsocks 别名用入站解析器能成功启动，但 gRPC 查询返回的算法编号是 0，预期为 5。节点据此可能将保留用户误判为换密。查询现已复用入站解析器。回归用例为 `cargo test --locked -p chimera_server_lib --lib shadowsocks_query_preserves_accepted_method_aliases`。
+- 旧对照把 Xray 绑定失败保留标签、移除入站后保留旧隧道视为固定行为。用自行编译的 v26.12.22 实测两项失败，核对上游 `2e4c13d8` 和 `760df396` 后，`38dda7c` 按版本严格断言两处变化，独立保留 Chimera 对非受管隧道的断言。设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1`，8 项通过。

@@ -13,7 +13,7 @@ use tokio::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex,
         split,
     },
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,6 +33,86 @@ const OUTBOUND_FRAME_CAPACITY: usize = 16;
 const INBOUND_FRAME_CAPACITY: usize = 16;
 const STREAM_CHUNK_SIZE: usize = 8 * 1024;
 
+// Keep normal data backpressure independent of END capacity. A task can
+// be dropped at any await point, so its END must be ordered in the same
+// FIFO, without a detached sender, timeout or unbounded queue.
+type QueuedFrame = (Bytes, OwnedSemaphorePermit);
+
+#[derive(Clone, Debug)]
+struct FrameQueue {
+    tx: mpsc::Sender<QueuedFrame>,
+    data: Arc<Semaphore>,
+    ends: Arc<Semaphore>,
+}
+
+impl FrameQueue {
+    fn new() -> (Self, mpsc::Receiver<QueuedFrame>) {
+        // One possible END per outstanding u16 session, separate
+        // from the data budget. Tokio allocates storage on demand.
+        let ends = usize::from(u16::MAX);
+        let (tx, rx) = mpsc::channel(OUTBOUND_FRAME_CAPACITY + ends);
+        (
+            Self {
+                tx,
+                ends: Arc::new(Semaphore::new(ends)),
+                data: Arc::new(Semaphore::new(OUTBOUND_FRAME_CAPACITY)),
+            },
+            rx,
+        )
+    }
+
+    async fn send(&self, bytes: Bytes) -> Result<(), ()> {
+        let permit = self.data.clone().acquire_owned().await.map_err(|_| ())?;
+        self.tx.send((bytes, permit)).await.map_err(|_| ())
+    }
+
+    fn reserve_end(&self) -> std::io::Result<EndSlot> {
+        let permit = self
+            .ends
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+        let slot = self.tx.clone().try_reserve_owned().map_err(|err| {
+            let kind = match err {
+                mpsc::error::TrySendError::Full(_) => std::io::ErrorKind::WouldBlock,
+                mpsc::error::TrySendError::Closed(_) => {
+                    std::io::ErrorKind::BrokenPipe
+                }
+            };
+            std::io::Error::new(kind, "Reverse Mux end queue unavailable")
+        })?;
+        Ok(EndSlot(Some((slot, permit))))
+    }
+}
+
+#[derive(Debug)]
+struct EndSlot(Option<(mpsc::OwnedPermit<QueuedFrame>, OwnedSemaphorePermit)>);
+
+impl EndSlot {
+    fn close(&mut self, session_id: u16, interrupted: bool) -> std::io::Result<()> {
+        if let Some((slot, permit)) = self.0.take() {
+            let end = encode_frame(&MuxFrame {
+                metadata: FrameMetadata {
+                    session_id,
+                    status: SessionStatus::End,
+                    option: if interrupted {
+                        FrameOption::default().with_error()
+                    } else {
+                        FrameOption::default()
+                    },
+                    target: None,
+                    source: None,
+                    local: None,
+                    global_id: None,
+                },
+                payload: Bytes::new(),
+            })?;
+            slot.send((end, permit));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 enum InboundEvent {
     Data {
@@ -50,8 +130,9 @@ pub(crate) struct ReversePacketSession {
     source: Option<Destination>,
     local: Option<Destination>,
     first: bool,
+    end: EndSlot,
     inbound: mpsc::Receiver<InboundEvent>,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: FrameQueue,
     sessions: SessionRoutes,
     core: Arc<WorkerCore>,
 }
@@ -62,7 +143,7 @@ impl ReversePacketSession {
         payload: Bytes,
         target: Option<Destination>,
     ) -> std::io::Result<()> {
-        if self.core.phase() == WorkerPhase::Closed {
+        if self.end.0.is_none() || self.core.phase() == WorkerPhase::Closed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "Reverse Mux worker is closed",
@@ -107,7 +188,7 @@ impl ReversePacketSession {
         if self.first || self.core.phase() == WorkerPhase::Closed {
             return Ok(());
         }
-        send_end_frame(self.session_id, &self.outbound).await
+        self.end.close(self.session_id, false)
     }
 
     pub(crate) async fn recv(
@@ -124,6 +205,9 @@ impl ReversePacketSession {
 
 impl Drop for ReversePacketSession {
     fn drop(&mut self) {
+        if !self.first && self.core.phase() != WorkerPhase::Closed {
+            let _ = self.end.close(self.session_id, true);
+        }
         self.sessions
             .lock()
             .expect("Reverse routes lock poisoned")
@@ -136,7 +220,7 @@ type SessionRoutes = Arc<Mutex<HashMap<u16, mpsc::Sender<InboundEvent>>>>;
 
 pub(crate) struct MuxClientWorker {
     core: Arc<WorkerCore>,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: FrameQueue,
     sessions: SessionRoutes,
     cancellation: CancellationToken,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -163,7 +247,7 @@ impl MuxClientWorker {
         let core = Arc::new(WorkerCore::new(id, limits));
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let cancellation = CancellationToken::new();
-        let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_FRAME_CAPACITY);
+        let (outbound, outbound_rx) = FrameQueue::new();
         let (reader, writer) = split(physical);
 
         let reader_task = tokio::spawn(run_physical_reader(
@@ -273,6 +357,7 @@ impl MuxClientWorker {
                 "Reverse packet session requires a UDP target",
             ));
         }
+        let end = self.outbound.reserve_end()?;
         let session_id = self.core.allocate_session()?;
         let (inbound_tx, inbound) = mpsc::channel(INBOUND_FRAME_CAPACITY);
         {
@@ -292,6 +377,7 @@ impl MuxClientWorker {
             source,
             local,
             first: true,
+            end,
             inbound,
             outbound: self.outbound.clone(),
             sessions: self.sessions.clone(),
@@ -305,6 +391,7 @@ impl MuxClientWorker {
         source: Option<Destination>,
         local: Option<Destination>,
     ) -> std::io::Result<ReverseSessionStream> {
+        let end = self.outbound.reserve_end()?;
         let session_id = self.core.allocate_session()?;
         let (application, worker_side) = duplex(SESSION_DUPLEX_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_FRAME_CAPACITY);
@@ -321,8 +408,12 @@ impl MuxClientWorker {
             }
         }
 
+        let cancelled = self.cancellation.child_token();
         let task = tokio::spawn(run_tcp_session(
             session_id,
+            end,
+            #[cfg(feature = "api")]
+            crate::session::udp::OWNER.try_with(Arc::clone).ok(),
             worker_side,
             target,
             source,
@@ -331,11 +422,11 @@ impl MuxClientWorker {
             self.outbound.clone(),
             self.sessions.clone(),
             self.core.clone(),
-            self.cancellation.clone(),
+            cancelled.clone(),
         ));
         track_task(&self.tasks, task);
 
-        Ok(ReverseSessionStream::new(application))
+        Ok(ReverseSessionStream::routed(application, cancelled))
     }
 
     pub(crate) fn close(&self) {
@@ -421,7 +512,7 @@ impl MuxClientPicker {
 
 async fn run_physical_writer<W>(
     mut writer: W,
-    mut outbound: mpsc::Receiver<Bytes>,
+    mut outbound: mpsc::Receiver<QueuedFrame>,
     core: Arc<WorkerCore>,
     cancellation: CancellationToken,
 ) where
@@ -432,9 +523,10 @@ async fn run_physical_writer<W>(
             biased;
             _ = cancellation.cancelled() => break,
             frame = outbound.recv() => {
-                let Some(frame) = frame else {
+                let Some((frame,permit)) = frame else {
                     break;
                 };
+                drop(permit);
                 if writer.write_all(&frame).await.is_err() {
                     break;
                 }
@@ -448,7 +540,7 @@ async fn run_physical_writer<W>(
 async fn run_physical_reader<R>(
     mut reader: R,
     sessions: SessionRoutes,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: FrameQueue,
     core: Arc<WorkerCore>,
     cancellation: CancellationToken,
 ) where
@@ -472,16 +564,15 @@ async fn run_physical_reader<R>(
                     .get(&frame.metadata.session_id)
                     .cloned();
                 if let Some(route) = route {
-                    if frame.metadata.option.has_data()
-                        && route
+                    if frame.metadata.option.has_data() {
+                        // A single route can disappear while this reader
+                        // waits for a full channel. Its owner handles END.
+                        let _ = route
                             .send(InboundEvent::Data {
                                 payload: frame.payload,
                                 target: frame.metadata.target,
                             })
-                            .await
-                            .is_err()
-                    {
-                        break;
+                            .await;
                     }
                 } else if send_end_frame(frame.metadata.session_id, &outbound)
                     .await
@@ -523,12 +614,14 @@ async fn run_physical_reader<R>(
 #[allow(clippy::too_many_arguments)]
 async fn run_tcp_session(
     session_id: u16,
+    mut end: EndSlot,
+    #[cfg(feature = "api")] owner: Option<Arc<crate::session::control::Lease>>,
     stream: DuplexStream,
     target: Destination,
     source: Option<Destination>,
     local: Option<Destination>,
     mut inbound: mpsc::Receiver<InboundEvent>,
-    outbound: mpsc::Sender<Bytes>,
+    outbound: FrameQueue,
     sessions: SessionRoutes,
     core: Arc<WorkerCore>,
     cancellation: CancellationToken,
@@ -536,92 +629,113 @@ async fn run_tcp_session(
     let (mut uplink, mut downlink) = split(stream);
     let mut buffer = vec![0u8; STREAM_CHUNK_SIZE];
     let mut first = true;
-    let mut uplink_open = true;
-    let mut downlink_open = true;
+    // Cover writes blocked on either a slow application or a shared
+    // physical writer. A directional FIN still keeps the other half live.
+    let cancelled = async {
+        #[cfg(feature = "api")]
+        if let Some(owner) = &owner {
+            return tokio::select! {
+                _=owner.interrupted()=>(),
+                _=cancellation.cancelled()=>(),
+            };
+        }
+        cancellation.cancelled().await
+    };
+    let relay = async {
+        let mut uplink_open = true;
+        let mut downlink_open = true;
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            event = inbound.recv(), if downlink_open => {
-                match event {
-                    Some(InboundEvent::Data { payload, .. }) => {
-                        if downlink.write_all(&payload).await.is_err() {
+        loop {
+            tokio::select! {
+                biased;
+                event = inbound.recv(), if downlink_open => {
+                    match event {
+                        Some(InboundEvent::Data { payload, .. }) => {
+                            if downlink.write_all(&payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(InboundEvent::HalfClose) => {
+                            let _ = downlink.shutdown().await;
+                            downlink_open = false;
+                            if !uplink_open {
+                                break;
+                            }
+                        }
+                        Some(InboundEvent::End) | None => {
+                            let _ = downlink.shutdown().await;
                             break;
                         }
-                    }
-                    Some(InboundEvent::HalfClose) => {
-                        let _ = downlink.shutdown().await;
-                        downlink_open = false;
-                        if !uplink_open {
-                            break;
-                        }
-                    }
-                    Some(InboundEvent::End) | None => {
-                        let _ = downlink.shutdown().await;
-                        break;
                     }
                 }
-            }
-            read = uplink.read(&mut buffer), if uplink_open => {
-                match read {
-                    Ok(0) => {
-                        if first
-                            && send_stream_frame(
+                read = uplink.read(&mut buffer), if uplink_open => {
+                    match read {
+                        Ok(0) => {
+                            if first
+                                && send_stream_frame(
+                                    session_id,
+                                    SessionStatus::New,
+                                    FrameOption::default(),
+                                    Some(target.clone()),
+                                    source.clone(),
+                                    local.clone(),
+                                    Bytes::new(),
+                                    &outbound,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            first=false;
+                            if send_half_close_frame(session_id, &outbound).await.is_err() {
+                                break;
+                            }
+                            uplink_open = false;
+                            if !downlink_open {
+                                break;
+                            }
+                        }
+                        Ok(size) => {
+                            let status = if first {
+                                SessionStatus::New
+                            } else {
+                                SessionStatus::Keep
+                            };
+                            let frame_target = first.then(|| target.clone());
+                            let frame_source = first.then(|| source.clone()).flatten();
+                            let frame_local = first.then(|| local.clone()).flatten();
+                            if send_stream_frame(
                                 session_id,
-                                SessionStatus::New,
-                                FrameOption::default(),
-                                Some(target.clone()),
-                                source.clone(),
-                                local.clone(),
-                                Bytes::new(),
+                                status,
+                                FrameOption::default().with_data(),
+                                frame_target,
+                                frame_source,
+                                frame_local,
+                                Bytes::copy_from_slice(&buffer[..size]),
                                 &outbound,
                             )
                             .await
                             .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                            first = false;
                         }
-                        if send_half_close_frame(session_id, &outbound).await.is_err() {
-                            break;
-                        }
-                        uplink_open = false;
-                        if !downlink_open {
-                            break;
-                        }
+                        Err(_) => break,
                     }
-                    Ok(size) => {
-                        let status = if first {
-                            SessionStatus::New
-                        } else {
-                            SessionStatus::Keep
-                        };
-                        let frame_target = first.then(|| target.clone());
-                        let frame_source = first.then(|| source.clone()).flatten();
-                        let frame_local = first.then(|| local.clone()).flatten();
-                        if send_stream_frame(
-                            session_id,
-                            status,
-                            FrameOption::default().with_data(),
-                            frame_target,
-                            frame_source,
-                            frame_local,
-                            Bytes::copy_from_slice(&buffer[..size]),
-                            &outbound,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                        first = false;
-                    }
-                    Err(_) => break,
                 }
             }
         }
+    };
+    let interrupted = tokio::select! {
+        biased;
+        _=cancelled=>true,
+        _=relay=>false,
+    };
+    if interrupted && !first && core.phase() != WorkerPhase::Closed {
+        let _ = end.close(session_id, true);
     }
-
     sessions
         .lock()
         .expect("Reverse routes lock poisoned")
@@ -638,7 +752,7 @@ async fn send_stream_frame(
     source: Option<Destination>,
     local: Option<Destination>,
     payload: Bytes,
-    outbound: &mpsc::Sender<Bytes>,
+    outbound: &FrameQueue,
 ) -> std::io::Result<()> {
     let encoded = encode_frame(&MuxFrame {
         metadata: FrameMetadata {
@@ -662,7 +776,7 @@ async fn send_stream_frame(
 
 async fn send_end_frame(
     session_id: u16,
-    outbound: &mpsc::Sender<Bytes>,
+    outbound: &FrameQueue,
 ) -> std::io::Result<()> {
     send_stream_frame(
         session_id,
@@ -679,7 +793,7 @@ async fn send_end_frame(
 
 async fn send_half_close_frame(
     session_id: u16,
-    outbound: &mpsc::Sender<Bytes>,
+    outbound: &FrameQueue,
 ) -> std::io::Result<()> {
     send_stream_frame(
         session_id,

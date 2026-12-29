@@ -120,6 +120,7 @@ pub(super) fn stream_down_response(
     reader: DuplexStream,
     no_sse_header: bool,
     cleanup: SessionCleanupGuard,
+    shutdown: CancellationToken,
 ) -> Response<ResponseBody> {
     // Drop the split session guard on EOF even if the HTTP body is retained.
     let frames = reader_frames(reader, "xhttp stream-down read failed");
@@ -129,7 +130,7 @@ pub(super) fn stream_down_response(
             frames.next().await.map(|frame| (frame, (frames, cleanup)))
         },
     );
-    stream_response(body, no_sse_header)
+    stream_response(body.take_until(shutdown.cancelled_owned()), no_sse_header)
 }
 
 fn stream_response(

@@ -659,3 +659,12 @@ scenario on Chimera and pinned Xray 26.9.9, optionally together with
 - Trojan UDP outbound is wired into fixed-target, targeted, ordinary XUDP session, SOCKS shared/UDP_ASSOCIATE, Shadowsocks UDP, and Dokodemo UDP routing paths. GlobalID XUDP + Trojan remains intentionally unsupported because the proxy tunnel does not yet preserve detach/reattach semantics across inbound reconnects.
 - VLESS examples explicitly set `settings.decryption: "none"` to match Xray semantics and Chimera validation.
 - Hysteria uses the Xray protocol name `hysteria`; Chimera maps it internally to the Hysteria2 path.
+
+## Private management extension
+
+[SessionService](../../docs/20261230-000350-managed-sessions.md) is a Linux-only
+Chimera extension outside Xray's management API. Local tests cover targeted
+exit on VLESS streams (including shared XHTTP), Trojan over TLS, Shadowsocks
+TCP and authenticated Hysteria2 connections. Managed XUDP carriers do not
+allow cross-carrier GlobalID reattachment. Standalone UDP and reverse-login
+accounts are outside this support claim.
