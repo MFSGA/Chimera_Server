@@ -908,6 +908,16 @@ async fn reads_new_and_keep_frames_for_same_session() {
 
 #[tokio::test]
 async fn repeated_global_new_preserves_queued_payload_and_udp_socket() {
+    check_repeated_new(false).await;
+}
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn managed_repeated_new_keeps_queued_payload_and_socket() {
+    check_repeated_new(true).await;
+}
+
+async fn check_repeated_new(managed: bool) {
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind repeated GlobalID echo socket");
@@ -958,9 +968,21 @@ async fn repeated_global_new_preserves_queued_payload_and_udp_socket() {
         .await
         .expect("write repeated GlobalID New frames");
     let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let runtime = RuntimeState::new(Vec::new(), Vec::new()).data_plane();
+    #[cfg(feature = "api")]
+    let runtime = runtime.with_session_scope(managed.then(|| {
+        crate::session::control::Index::default().attach(
+            "panel",
+            1,
+            "vless",
+            std::collections::HashSet::from([1]),
+        )
+    }));
+    #[cfg(not(feature = "api"))]
+    assert!(!managed);
     let relay_task = tokio::spawn(run_session_based_udp(
         Box::new(stream),
-        RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
+        runtime,
         SocketAddr::from((Ipv4Addr::LOCALHOST, 43024)),
         None,
         None,

@@ -57,10 +57,14 @@ pub(crate) async fn run_session_based_udp(
                 // Cross-carrier GlobalID adoption is not an authenticated
                 // ownership boundary. Managed XUDP keeps the wire format but
                 // binds the socket strictly to this authenticated carrier.
+                let wire_global_id = global_id;
                 #[cfg(feature = "api")]
                 let global_id = global_id.filter(|_| runtime.session_scope().is_none());
+                // Decoder admits a repeated NEW only for the same non-empty
+                // GlobalID. Preserve queued packets on this same carrier.
+                let repeated_local = wire_global_id.is_some() && global_id.is_none();
                 let payload_length = payload.len();
-                if is_new && sessions.contains_key(&session_id) {
+                if is_new && !repeated_local && sessions.contains_key(&session_id) {
                     expire_session_udp_worker(&mut sessions, session_id).await;
                 }
                 let mut payload = payload;
@@ -202,7 +206,7 @@ pub(crate) async fn run_session_based_udp(
                     DirectOutboundAction::Trojan { outbound } => {
                         #[cfg(feature = "trojan")]
                         {
-                            if global_id.is_some() {
+                            if wire_global_id.is_some() {
                                 break Err(std::io::Error::new(
                                     std::io::ErrorKind::Unsupported,
                                     "Trojan outbound for GlobalID XUDP is not implemented yet",
@@ -314,7 +318,7 @@ pub(crate) async fn run_session_based_udp(
                         }
                     }
                     DirectOutboundAction::Vless { outbound } => {
-                        if global_id.is_some() {
+                        if wire_global_id.is_some() {
                             break Err(std::io::Error::new(
                                 std::io::ErrorKind::Unsupported,
                                 "VLESS outbound for GlobalID XUDP is not implemented yet",
@@ -338,7 +342,9 @@ pub(crate) async fn run_session_based_udp(
                             outbound_tag: Some(outbound.tag.clone()),
                         };
                         let sender = match plan_session_udp_worker(
-                            sessions.get(&session_id),
+                            sessions.get(&session_id).filter(|worker| {
+                                same_session_udp_target(&worker.route_target, &target_location)
+                            }),
                             &key,
                             None,
                         ) {
@@ -647,6 +653,42 @@ async fn shutdown_session_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_tunnels_respect_destination_changes() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let worker = SessionUdpWorker {
+            key: TargetedUdpSessionKey {
+                target_addr: SocketAddr::from(([192, 0, 2, 1], 53)),
+                outbound_tag: Some("test".into()),
+            },
+            route_target: NetLocation::from_ip_addr([192, 0, 2, 1].into(), 53),
+            global_id: None,
+            global_backend_key: None,
+            generation: 1,
+            sender: SessionUdpSender::Vless(sender),
+            task: None,
+        };
+        let mut next = worker.key.clone();
+        next.target_addr.set_port(54);
+        assert!(session_udp_worker_matches(&worker, &worker.key, None));
+        assert!(!session_udp_worker_matches(&worker, &next, None));
+        #[cfg(feature = "vless-reverse")]
+        {
+            let (tx, mut rx) = mpsc::channel(1);
+            let worker = SessionUdpWorker {
+                sender: SessionUdpSender::Reverse(tx),
+                ..worker
+            };
+            assert!(session_udp_worker_matches(&worker, &next, None));
+            worker
+                .sender
+                .send_to(vec![1], next.target_addr)
+                .await
+                .unwrap();
+            assert_eq!(rx.recv().await.unwrap().target_addr, next.target_addr);
+        }
+    }
 
     #[test]
     fn active_udp_route_reuse_requires_the_same_logical_domain_target() {
