@@ -4710,10 +4710,7 @@ async fn removal_receipt_tracks_old_grant_even_after_identical_readd() {
     let poll = history
         .get(&receipt.instance, &receipt.operation_id)
         .unwrap();
-    assert_eq!(
-        poll.report(&receipt.instance, Duration::ZERO).await.counts[0].closed,
-        1
-    );
+    assert_eq!(poll.report(Duration::ZERO).await.counts[0].closed, 1);
     assert!(
         tokio::time::timeout(Duration::from_millis(5), fresh.interrupted())
             .await

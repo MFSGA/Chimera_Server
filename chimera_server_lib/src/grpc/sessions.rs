@@ -79,7 +79,7 @@ impl SessionService for Sessions {
             })
             .collect();
         Ok(Response::new(Capabilities {
-            instance: panel.history.instance.clone(),
+            instance: panel.history.instance(),
             version: 1,
             inbounds,
         }))
@@ -99,10 +99,7 @@ impl SessionService for Sessions {
             self.ready(panel)?;
             panel.history.manual(panel, req.into_inner())?
         };
-        Ok(Response::new(
-            op.report(&panel.history.instance, Duration::from_secs(1))
-                .await,
-        ))
+        Ok(Response::new(op.report(Duration::from_secs(1)).await))
     }
 
     async fn get_operation(
@@ -116,8 +113,6 @@ impl SessionService for Sessions {
         let panel = self.panel()?;
         let key = req.into_inner();
         let op = panel.history.get(&key.instance, &key.operation_id)?;
-        Ok(Response::new(
-            op.report(&key.instance, Duration::ZERO).await,
-        ))
+        Ok(Response::new(op.report(Duration::ZERO).await))
     }
 }

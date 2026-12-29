@@ -142,9 +142,7 @@ impl HandlerServiceImpl {
         if let Some(grant) = grant {
             let panel = self.inbound_manager.panel.get().expect("configured panel");
             let op = panel.history.revoke(grant, selected);
-            let receipt = op
-                .report(&panel.history.instance, Duration::from_millis(25))
-                .await;
+            let receipt = op.report(Duration::from_millis(25)).await;
             response.metadata_mut().insert_bin(
                 "chimera-session-bin",
                 MetadataValue::from_bytes(&receipt.encode_to_vec()),

@@ -28,18 +28,53 @@ fn now() -> i64 {
 
 #[derive(Debug)]
 pub(crate) struct History {
-    pub instance: String,
-    started: i64,
-    anchor: Mutex<(i64, Instant)>,
+    clock: Mutex<Epoch>,
     entries: Mutex<HashMap<String, Arc<Snapshot>>>,
+}
+
+#[derive(Debug)]
+struct Epoch {
+    instance: String,
+    started: i64,
+    anchor: (i64, Instant),
+}
+
+impl Epoch {
+    fn new(wall: i64) -> Self {
+        Self {
+            instance: format!("{:032x}", rand::random::<u128>()),
+            started: wall,
+            anchor: (wall, Instant::now()),
+        }
+    }
+
+    // Small wall-clock corrections cannot extend the admission window.
+    // After a large rollback, exclude all old commands by instance instead
+    // of leaving new commands permanently behind a synthetic clock.
+    fn advance(&mut self, wall: i64) -> i64 {
+        let elapsed = self
+            .anchor
+            .1
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(i64::MAX);
+        let lower = self.anchor.0.saturating_add(elapsed);
+        if lower.saturating_sub(wall) > 5_000 {
+            *self = Self::new(wall);
+            return wall;
+        }
+        if wall > lower {
+            self.anchor = (wall, Instant::now());
+        }
+        wall.max(lower)
+    }
 }
 
 impl Default for History {
     fn default() -> Self {
         Self {
-            instance: format!("{:032x}", rand::random::<u128>()),
-            started: now(),
-            anchor: Mutex::new((now(), Instant::now())),
+            clock: Mutex::new(Epoch::new(now())),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -47,6 +82,7 @@ impl Default for History {
 
 #[derive(Debug)]
 pub(crate) struct Snapshot {
+    instance: String,
     key: String,
     birth: Instant,
     users: Vec<u64>,
@@ -57,40 +93,31 @@ pub(crate) struct Snapshot {
 }
 
 impl History {
-    // Wall time can advance abruptly or run backwards. After admission the
-    // age of a command must grow at least as fast as cache eviction does.
-    fn logical_time(&self, wall: i64) -> i64 {
-        let mut anchor = self.anchor.lock().expect("session clock poisoned");
-        let elapsed = anchor
-            .1
-            .elapsed()
-            .as_millis()
-            .try_into()
-            .unwrap_or(i64::MAX);
-        let lower_bound = anchor.0.saturating_add(elapsed);
-        if wall > lower_bound {
-            *anchor = (wall, Instant::now());
-        }
-        wall.max(lower_bound)
+    pub fn instance(&self) -> String {
+        let mut clock = self.clock.lock().expect("session clock poisoned");
+        clock.advance(now());
+        clock.instance.clone()
     }
 
     pub fn get(&self, instance: &str, key: &str) -> Result<Arc<Snapshot>, Status> {
-        if instance != self.instance {
+        if instance != self.instance() {
             return Err(Status::failed_precondition("core instance changed"));
         }
         self.entries
             .lock()
             .expect("session history poisoned")
             .get(key)
-            .filter(|s| s.birth.elapsed() < RETENTION)
+            .filter(|s| s.instance == instance && s.birth.elapsed() < RETENTION)
             .cloned()
             .ok_or_else(|| Status::not_found("unknown or expired session operation"))
     }
 
     pub fn revoke(&self, grant: Grant, selected: Selection) -> Arc<Snapshot> {
+        let instance = self.instance();
         let key = format!("rev-{:032x}", rand::random::<u128>());
         let mut entries = self.entries.lock().expect("session history poisoned");
         let result = Arc::new(Snapshot {
+            instance,
             retained: has_capacity(&mut entries, selected.len()),
             key: key.clone(),
             birth: Instant::now(),
@@ -117,7 +144,9 @@ impl History {
             user_ids,
             issued_at_ms,
         } = request;
-        if self.instance != instance {
+        let mut clock = self.clock.lock().expect("session clock poisoned");
+        let current = clock.advance(now());
+        if clock.instance != instance {
             return Err(Status::failed_precondition("core instance changed"));
         }
         let nonce = key
@@ -143,7 +172,8 @@ impl History {
         users.dedup();
         let mut entries = self.entries.lock().expect("session history poisoned");
         if let Some(previous) = entries.get(&key) {
-            if previous.birth.elapsed() >= RETENTION {
+            if previous.instance != instance || previous.birth.elapsed() >= RETENTION
+            {
                 return Err(Status::deadline_exceeded("expired session operation"));
             }
             if previous.users != users {
@@ -151,8 +181,8 @@ impl History {
             }
             return Ok(previous.clone());
         }
-        let age = self.logical_time(now()).saturating_sub(issued_at_ms);
-        if issued_at_ms < self.started || !(-5_000..=MAX_AGE_MS).contains(&age) {
+        let age = current.saturating_sub(issued_at_ms);
+        if issued_at_ms < clock.started || !(-5_000..=MAX_AGE_MS).contains(&age) {
             return Err(Status::deadline_exceeded("stale session operation"));
         }
         if panel.scopes.values().all(Option::is_none) {
@@ -163,6 +193,7 @@ impl History {
             return Err(Status::resource_exhausted("session history full"));
         }
         let snapshot = Arc::new(Snapshot {
+            instance,
             key: key.clone(),
             birth: Instant::now(),
             users,
@@ -178,6 +209,7 @@ impl History {
         });
         entries.insert(key, snapshot.clone());
         drop(entries);
+        drop(clock);
         interrupt(&snapshot.selected);
         Ok(snapshot)
     }
@@ -191,7 +223,7 @@ fn has_capacity(entries: &mut HashMap<String, Arc<Snapshot>>, extra: usize) -> b
 }
 
 impl Snapshot {
-    pub async fn report(&self, instance: &str, wait: Duration) -> Operation {
+    pub async fn report(&self, wait: Duration) -> Operation {
         let _ = tokio::time::timeout(wait, async {
             for signal in &self.selected {
                 signal.exited.cancelled().await;
@@ -225,7 +257,7 @@ impl Snapshot {
             })
             .collect();
         Operation {
-            instance: instance.to_owned(),
+            instance: self.instance.clone(),
             operation_id: self.key.clone(),
             counts,
             unsupported_tags: self.unsupported.clone(),
@@ -249,15 +281,19 @@ mod tests {
         let h = &panel.history;
         let at = now();
         let req = DropUsersRequest {
-            instance: h.instance.clone(),
+            instance: h.instance(),
             issued_at_ms: at,
             operation_id: format!("{at}-{:032x}", 1),
             user_ids: vec!["1".into()],
         };
         drop(h.manual(&panel, req.clone()).unwrap());
         let late = at + 310_000;
-        assert_eq!(h.logical_time(late), late);
-        assert!(h.logical_time(at - 100) >= late);
+        let old_instance = req.instance.clone();
+        {
+            let mut clock = h.clock.lock().unwrap();
+            assert_eq!(clock.advance(late), late);
+            assert!(clock.advance(late - 100) >= late);
+        }
         {
             let mut entries = h.entries.lock().unwrap();
             Arc::get_mut(entries.get_mut(&req.operation_id).unwrap())
@@ -270,6 +306,18 @@ mod tests {
         let _fresh = scope.handshake().register("one", "vless", "1").unwrap();
         assert!(h.manual(&panel, req).is_err());
         assert!(!panel.index.select(&[1])[0].cancel.is_cancelled());
+        let instance = h.instance();
+        assert_ne!(old_instance, instance);
+        let issued_at_ms = now();
+        let fresh = DropUsersRequest {
+            instance: instance.clone(),
+            issued_at_ms,
+            operation_id: format!("{issued_at_ms}-{:032x}", 2),
+            user_ids: vec!["1".into()],
+        };
+        let accepted = h.manual(&panel, fresh).unwrap();
+        assert_eq!(accepted.instance, instance);
+        assert!(panel.index.select(&[1])[0].cancel.is_cancelled());
     }
 
     #[tokio::test]
@@ -289,15 +337,12 @@ mod tests {
         }
         assert!(selected[0].cancel.is_cancelled());
         let snapshot = h.revoke(grant, selected);
-        let r = snapshot.report(&h.instance, Duration::ZERO).await;
+        let r = snapshot.report(Duration::ZERO).await;
         assert!(!r.retained);
-        assert!(h.get(&h.instance, &r.operation_id).is_err());
+        assert!(h.get(&h.instance(), &r.operation_id).is_err());
         assert_eq!(r.counts[0].closed, 0);
         drop(lease);
-        assert_eq!(
-            snapshot.report(&h.instance, Duration::ZERO).await.counts[0].closed,
-            1
-        );
+        assert_eq!(snapshot.report(Duration::ZERO).await.counts[0].closed, 1);
     }
 
     #[tokio::test]
@@ -309,14 +354,14 @@ mod tests {
         let h = &panel.history;
         let at = now();
         let req = DropUsersRequest {
-            instance: h.instance.clone(),
+            instance: h.instance(),
             issued_at_ms: at,
             operation_id: format!("{at}-{:032x}", 42),
             user_ids: vec!["1".into(), "1".into(), "2".into()],
         };
         let a = scope.handshake().register("one", "vless", "1").unwrap();
         let first = h.manual(&panel, req.clone()).unwrap();
-        let pending = first.report(&h.instance, Duration::ZERO).await;
+        let pending = first.report(Duration::ZERO).await;
         assert_eq!(pending.unsupported_tags, ["unknown"]);
         assert_eq!(pending.unmatched_user_ids, ["2"]);
         assert_eq!(pending.counts[0].matched, 1);
@@ -326,16 +371,13 @@ mod tests {
         let second = h.manual(&panel, req.clone()).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!panel.index.select(&[1])[0].cancel.is_cancelled());
-        let saved = h.get(&h.instance, &req.operation_id).unwrap();
-        assert_eq!(
-            saved.report(&h.instance, Duration::ZERO).await.counts[0].closed,
-            1
-        );
+        let saved = h.get(&h.instance(), &req.operation_id).unwrap();
+        assert_eq!(saved.report(Duration::ZERO).await.counts[0].closed, 1);
         let mut conflict = req.clone();
         conflict.user_ids = vec!["2".into()];
         assert!(h.manual(&panel, conflict).is_err());
         let mut stale = req.clone();
-        stale.issued_at_ms = h.started - 1;
+        stale.issued_at_ms = h.clock.lock().unwrap().started - 1;
         stale.operation_id = format!("{}-{:032x}", stale.issued_at_ms, 43);
         assert!(h.manual(&panel, stale).is_err());
         assert!(History::default().manual(&panel, req).is_err());
