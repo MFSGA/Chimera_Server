@@ -3817,6 +3817,35 @@ async fn handler_alter_inbound_adds_and_removes_trojan_users() {
 
 #[cfg(feature = "shadowsocks")]
 #[test]
+fn shadowsocks_query_preserves_accepted_method_aliases_for_grant_comparison() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    for (method, expected) in [
+        ("aead_aes_128_gcm", 5),
+        (" AEAD_AES_256_GCM ", 6),
+        ("aead_chacha20_poly1305", 7),
+        ("Aead_Xchacha20_Poly1305", 8),
+        ("chacha20-poly1305", 7),
+        ("xchacha20-ietf-poly1305", 8),
+    ] {
+        let protocol = ServerProxyConfig::Shadowsocks {
+            users: vec![ShadowsocksUser {
+                method: method.into(),
+                password: "test-password".into(),
+                email: "42".into(),
+                user_level: 0,
+            }],
+            identity: None,
+        };
+        let users = service.get_user_manager_users(&protocol).unwrap();
+        let bytes = &users[0].account.as_ref().unwrap().value;
+        let account = ShadowsocksAccountPayload::decode(bytes.as_slice()).unwrap();
+        assert_eq!(account.cipher_type, expected, "{method}");
+    }
+    assert!(HandlerServiceImpl::shadowsocks_cipher_type("invalid").is_err());
+}
+
+#[cfg(feature = "shadowsocks")]
+#[test]
 fn shadowsocks_user_mutations_match_xray_legacy_and_2022_semantics() {
     let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
     let legacy_user = |email: &str, level: u32, cipher_type: i32, password: &str| {

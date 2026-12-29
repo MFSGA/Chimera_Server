@@ -448,14 +448,23 @@ impl HandlerServiceImpl {
 
     #[cfg(feature = "shadowsocks")]
     pub(super) fn shadowsocks_cipher_type(method: &str) -> Result<i32, Status> {
-        match method {
+        // Report the same account for every spelling the inbound accepts.
+        // A zero cipher would make a retained grant look like a replacement.
+        let cipher =
+            crate::shadowsocks_credentials::ShadowsocksCipher::parse(method)
+                .map_err(|_| {
+                    Status::failed_precondition(
+                        "unsupported legacy shadowsocks cipher",
+                    )
+                })?;
+        match cipher.name {
             "aes-128-gcm" => Ok(5),
             "aes-256-gcm" => Ok(6),
-            "chacha20-ietf-poly1305" | "chacha20-poly1305" => Ok(7),
-            "xchacha20-ietf-poly1305" | "xchacha20-poly1305" => Ok(8),
-            other => Err(Status::failed_precondition(format!(
-                "unsupported legacy shadowsocks cipher {other}"
-            ))),
+            "chacha20-ietf-poly1305" => Ok(7),
+            "xchacha20-ietf-poly1305" => Ok(8),
+            _ => Err(Status::failed_precondition(
+                "unsupported legacy shadowsocks cipher",
+            )),
         }
     }
 
