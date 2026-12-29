@@ -888,6 +888,9 @@ pub struct ApiConfig {
     pub tag: Option<String>,
     #[serde(default)]
     pub services: Vec<String>,
+    /// Tags owned by the local panel. Only used with the private SessionService.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_inbounds: Vec<String>,
     #[serde(default)]
     pub listen: Option<String>,
 }

@@ -959,6 +959,7 @@ mod tests {
     #[test]
     fn resolve_api_config_prefers_explicit_listen() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("api".into()),
             services: vec!["StatsService".into()],
             listen: Some("127.0.0.1:7000".into()),
@@ -988,6 +989,7 @@ mod tests {
     #[test]
     fn resolve_api_config_rejects_api_tag_without_routing() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("chimera-api".into()),
             services: vec!["StatsService".into()],
             listen: None,
@@ -1007,6 +1009,7 @@ mod tests {
     #[test]
     fn resolve_api_config_rejects_unreferenced_api_tag() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("chimera-api".into()),
             services: vec!["StatsService".into()],
             listen: None,
@@ -1035,6 +1038,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn resolve_api_config_uses_abstract_tunnel_for_api_tag() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("chimera-api".into()),
             services: vec!["StatsService".into(), "HandlerService".into()],
             listen: None,
@@ -1062,6 +1066,7 @@ mod tests {
     #[test]
     fn resolve_api_config_uses_tcp_tunnel_for_api_tag() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("api".into()),
             services: vec!["HandlerService".into(), "StatsService".into()],
             listen: None,
@@ -1104,6 +1109,7 @@ mod tests {
     #[test]
     fn resolve_api_config_uses_routing_rule_for_api_tag() {
         let api = ApiConfig {
+            session_inbounds: Vec::new(),
             tag: Some("REMNAWAVE_API".into()),
             services: vec!["HandlerService".into()],
             listen: None,

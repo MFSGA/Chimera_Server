@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package chimera.app.session.command;
+
+// Private, local management API. One runtime serves one panel.
+// Counts refer to logical sessions, never addresses or open file descriptors.
+service SessionService {
+  rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+  rpc DropUsers(DropUsersRequest) returns (Operation);
+  rpc GetOperation(OperationRequest) returns (Operation);
+}
+
+message CapabilitiesRequest {}
+message Inbound {
+  string tag = 1;
+  string protocol = 2;
+  uint64 generation = 3;
+  // Empty for unsupported inbounds. Not a claim about standalone UDP.
+  string scope = 4;
+}
+message Capabilities {
+  string instance = 1;
+  uint32 version = 2;
+  repeated Inbound inbounds = 3;
+}
+
+message DropUsersRequest {
+  string instance = 1;
+  string operation_id = 2;
+  repeated string user_ids = 3;
+  int64 issued_at_ms = 4;
+}
+message OperationRequest {
+  string instance = 1;
+  string operation_id = 2;
+}
+
+message SessionCount {
+  string user_id = 1;
+  string tag = 2;
+  uint64 inbound_generation = 3;
+  uint64 grant_generation = 4;
+  uint64 matched = 5;
+  uint64 closed = 6;
+}
+message Operation {
+  string instance = 1;
+  string operation_id = 2;
+  repeated SessionCount counts = 3;
+  repeated string unsupported_tags = 4;
+  repeated string unmatched_user_ids = 5;
+  bool revocation = 6;
+}

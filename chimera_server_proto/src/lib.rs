@@ -52,6 +52,9 @@ pub mod xray {
 
 pub mod chimera {
     pub mod app {
+        pub mod sessions {
+            tonic::include_proto!("chimera.app.session.command");
+        }
         pub mod user_domain_access {
             tonic::include_proto!("chimera.app.userdomain.command");
         }
