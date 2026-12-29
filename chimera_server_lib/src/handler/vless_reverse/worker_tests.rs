@@ -621,3 +621,50 @@ async fn revocation_releases_blocked_tcp_route_without_shared_mux_shutdown() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn peer_fin_then_local_shutdown_and_immediate_drop_drains_every_byte() {
+    let (worker, mut peer) = worker_with_peer(13, 8192, SessionLimits::default());
+    worker.control_session_became_active().unwrap();
+    timeout(Duration::from_secs(2), async {
+        let mut stream = worker.open_tcp_session(target(81), None, None).unwrap();
+        stream.write_all(b"start").await.unwrap();
+        let first = read_frame(&mut peer).await.unwrap();
+        let id = first.metadata.session_id;
+        write_remote_frame(
+            &mut peer,
+            MuxFrame {
+                metadata: FrameMetadata {
+                    session_id: id,
+                    status: SessionStatus::End,
+                    option: FrameOption::default().with_half_close(),
+                    target: None,
+                    source: None,
+                    local: None,
+                    global_id: None,
+                },
+                payload: Bytes::new(),
+            },
+        )
+        .await;
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        let message = vec![0x51; 12000];
+        stream.write_all(&message).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        let mut received = vec![];
+        loop {
+            let next = read_frame(&mut peer).await.unwrap();
+            assert_eq!(next.metadata.session_id, id);
+            if next.metadata.status == SessionStatus::End {
+                assert!(next.metadata.option.has_half_close());
+                break;
+            }
+            received.extend_from_slice(&next.payload);
+        }
+        assert_eq!(received, message);
+        assert_eq!(worker.active_connections(), 0);
+    })
+    .await
+    .unwrap();
+}

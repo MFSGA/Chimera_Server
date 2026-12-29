@@ -15,14 +15,29 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 #[derive(Debug)]
 pub(crate) struct ReverseSessionStream {
     inner: DuplexStream,
-    _cancel: Option<tokio_util::sync::DropGuard>,
+    cancel: Option<tokio_util::sync::DropGuard>,
+    read_eof: bool,
+    write_fin: bool,
 }
 
 impl ReverseSessionStream {
+    fn allow_drain(&mut self) {
+        // DuplexStream shutdown queues a FIN behind buffered application
+        // data. Dropping after a normal two-way FIN must not cancel that
+        // queued write. Forced revocation still wakes the owner directly.
+        if self.read_eof
+            && self.write_fin
+            && let Some(guard) = self.cancel.take()
+        {
+            guard.disarm();
+        }
+    }
     pub(crate) fn new(inner: DuplexStream) -> Self {
         Self {
             inner,
-            _cancel: None,
+            cancel: None,
+            read_eof: false,
+            write_fin: false,
         }
     }
 
@@ -32,7 +47,9 @@ impl ReverseSessionStream {
     ) -> Self {
         Self {
             inner,
-            _cancel: Some(token.drop_guard()),
+            cancel: Some(token.drop_guard()),
+            read_eof: false,
+            write_fin: false,
         }
     }
 }
@@ -43,7 +60,16 @@ impl AsyncRead for ReverseSessionStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.remaining();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(())))
+            && before > 0
+            && before == buf.remaining()
+        {
+            self.read_eof = true;
+            self.allow_drain();
+        }
+        result
     }
 }
 
@@ -67,7 +93,12 @@ impl AsyncWrite for ReverseSessionStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let result = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.write_fin = true;
+            self.allow_drain();
+        }
+        result
     }
 }
 
