@@ -21,7 +21,7 @@ cargo test --manifest-path bench/chimera_perf/Cargo.toml
 cargo build --release --manifest-path bench/chimera_perf/Cargo.toml
 ```
 
-The ignored `user_domain::tests::policy_check_contention_probe` unit probe measures policy-decision throughput across thread counts. It is separate from this streaming TCP harness; see [the recorded results and limitations](USER_DOMAIN_POLICY_CONTENTION.md).
+The ignored `tests::policy_check_contention_probe` unit probe in `chimera_user_domain` measures policy-decision throughput across thread counts. It is separate from this streaming TCP harness; see [the recorded results and limitations](USER_DOMAIN_POLICY_CONTENTION.md).
 
 ## Hysteria2 QUIC runtime diagnostics
 
@@ -177,7 +177,7 @@ Current fallback values are:
 
 These fields make `auto` suitable for controlled production observation: operators can aggregate actual splice hit rate and fallback causes instead of assuming the configured backend was used.
 
-A September 2026 slot-scope review found that the original `auto` guard was acquired before `copy_until_raw_ready`, so protocol-wrapped connections that were still in the handoff prelude consumed the same global limit as relays already holding a splice pipe. Under the default limit of eight, eight slow prelude sessions could therefore force a ninth raw-ready long flow onto userspace copy even though none of the first eight used splice resources. The production guard now reserves a slot only after both streams report raw TCP readiness, before preserving the existing fd/fallback classification order; the reservation itself is atomic, so an over-limit contender immediately releases its increment instead of relying on a separate load. A focused unit test covers zero-limit, exact-limit, over-limit, and release behavior.
+A [September 2026 review of slot lifetime, limits and contention](TCP_AUTO_SLOT_SCOPE.md) found that the original `auto` guard was acquired before `copy_until_raw_ready`, so protocol-wrapped connections that were still in the handoff prelude consumed the same global limit as relays already holding a splice pipe. Under the default limit of eight, eight slow prelude sessions could therefore force a ninth raw-ready long flow onto userspace copy even though none of the first eight used splice resources. The production guard now reserves a slot only after both streams report raw TCP readiness, before preserving the existing fd/fallback classification order; the reservation itself is atomic, so an over-limit contender immediately releases its increment instead of relying on a separate load. A focused unit test covers zero-limit, exact-limit, over-limit, and release behavior.
 
 The change is supported by the existing production-shaped short-flow relay probe rather than by atomic microbenchmarks. Ten CPU-0-7-pinned c64 independent-process pairs at 256 KiB/flow alternated `copy` and `splice-downlink`. Splice-downlink used less CPU in **10/10** pairs; the paired CPU/flow ratio had a **0.792x median** (range **0.736x-0.927x**), with medians of about **289.5 us/flow** versus **363.3 us/flow** for copy. Wall-time/throughput remained scheduler-noisy and is not used for the decision. The optimization therefore targets a policy misclassification that can discard an already-measured CPU-efficient relay path once a flow is in the splice benefit range; it does not claim that the slot counter itself is a data-plane CPU hotspot.
 

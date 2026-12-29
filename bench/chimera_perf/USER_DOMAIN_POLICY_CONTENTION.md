@@ -7,12 +7,12 @@ This probe measures repeated in-memory decisions against one active policy. It e
 Run from the repository root:
 
 ```bash
-cargo test -p chimera_server_lib --lib --release policy_check_contention_probe -- --ignored --nocapture
+cargo test -p chimera_user_domain --locked --lib --release tests::policy_check_contention_probe -- --ignored --exact --nocapture
 ```
 
 The test uses one allowed suffix rule and performs 50,000 decisions per worker, five times at each worker count (1, 2, 4, 8, 16). It reports the median operations per second. The release profile uses LTO and one codegen unit. The baseline production implementation was `5bc06bf`; the ignored probe itself was temporarily added as test-only code because that commit did not contain the benchmark. The candidate measurements used the same probe in the changed checkout. Both used rustc `1.98.0` on an AMD Ryzen 7 5800 with 8 cores / 16 threads and 16 online logical CPUs.
 
-To reproduce the historical baseline, apply [`USER_DOMAIN_POLICY_CONTENTION_BASELINE.patch`](USER_DOMAIN_POLICY_CONTENTION_BASELINE.patch) to a clean `5bc06bf` checkout, then run the command above. The patch adds only the ignored test harness and does not change production code.
+To reproduce the historical baseline, apply [`USER_DOMAIN_POLICY_CONTENTION_BASELINE.patch`](USER_DOMAIN_POLICY_CONTENTION_BASELINE.patch) to a clean `cc36154` checkout (same probe source as the original `5bc06bf`, before the crate split). On that checkout use `cargo test -p chimera_server_lib --lib --release policy_check_contention_probe -- --ignored --nocapture`. The patch adds only the ignored test harness and does not change production code.
 
 ## Results
 

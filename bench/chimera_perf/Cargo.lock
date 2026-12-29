@@ -191,14 +191,14 @@ dependencies = [
 
 [[package]]
 name = "chimera_address"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "chimera_geodata"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_mkcp"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "serde",
 ]
@@ -233,11 +233,11 @@ dependencies = [
 
 [[package]]
 name = "chimera_proxy_protocol"
-version = "26.12.4"
+version = "26.12.28"
 
 [[package]]
 name = "chimera_resolver"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "chimera_address",
  "futures",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_config"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "chimera_mkcp",
  "chimera_resolver",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_lib"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_socket"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "libc",
  "socket2",
@@ -323,21 +323,21 @@ dependencies = [
 
 [[package]]
 name = "chimera_stream"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "chimera_tls_wire"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "chimera_traffic"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "chimera_stream",
  "slab",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_user_domain"
-version = "26.12.4"
+version = "26.12.28"
 dependencies = [
  "hex",
  "idna",
