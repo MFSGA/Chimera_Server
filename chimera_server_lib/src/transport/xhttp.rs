@@ -978,7 +978,7 @@ fn spawn_handler_stream(
                 close();
             }
             stream.cancel();
-        }) as Box<dyn FnOnce(crate::session::control::Lease) + Send>
+        }) as Box<dyn FnOnce(Arc<crate::session::control::Lease>) + Send>
     });
     let _ = runtime.spawn_inbound_connection(async move {
         tokio::select! {

@@ -135,7 +135,8 @@ pub(super) async fn handle_request(
             Box::new(move |lease| {
                 cancelled.store(true, Ordering::Release);
                 let _ = end.send(lease);
-            }) as Box<dyn FnOnce(crate::session::control::Lease) + Send>
+            })
+                as Box<dyn FnOnce(Arc<crate::session::control::Lease>) + Send>
         });
         let context = stream_connection_context(&runtime, Some(logical_local_addr));
         let relay = process_stream_with_options(

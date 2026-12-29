@@ -54,6 +54,11 @@ pub(crate) async fn run_session_based_udp(
                     }
                     Err(error) => break Err(error),
                 };
+                // Cross-carrier GlobalID adoption is not an authenticated
+                // ownership boundary. Managed XUDP keeps the wire format but
+                // binds the socket strictly to this authenticated carrier.
+                #[cfg(feature = "api")]
+                let global_id = global_id.filter(|_| runtime.session_scope().is_none());
                 let payload_length = payload.len();
                 if is_new && sessions.contains_key(&session_id) {
                     expire_session_udp_worker(&mut sessions, session_id).await;

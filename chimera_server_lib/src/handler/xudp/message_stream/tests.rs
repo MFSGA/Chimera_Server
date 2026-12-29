@@ -1506,3 +1506,88 @@ impl AsyncPing for TestStream {
 }
 
 impl AsyncStream for TestStream {}
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn managed_global_ids_are_local_to_the_authenticated_carrier() {
+    use crate::session::{
+        control::Index,
+        udp::{OWNER, global_xudp::global_xudp_workers},
+    };
+    let echo = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = echo.local_addr().unwrap();
+    let target = NetLocation::from_ip_addr(addr.ip(), addr.port());
+    let global = [95, 13, 95, 13, 95, 13, 95, 13];
+    let index = Index::default();
+    let scope =
+        index.attach("panel", 1, "vless", std::collections::HashSet::from([1, 2]));
+    let open = |user: &str| {
+        let lease =
+            Arc::new(scope.handshake().register("panel", "vless", user).unwrap());
+        let (client, server) = duplex(4096);
+        let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+        let relay = run_session_based_udp(
+            Box::new(stream),
+            RuntimeState::new(Vec::new(), Vec::new())
+                .data_plane()
+                .with_session_scope(Some(scope.clone())),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 43025)),
+            None,
+            None,
+        );
+        let join = tokio::spawn(async move {
+            tokio::select! {
+                _ = OWNER.scope(lease.clone(),relay)=> {}
+                _ = lease.interrupted()=> {}
+            }
+        });
+        (client, join)
+    };
+    let (mut a, task_a) = open("1");
+    let (mut b, task_b) = open("2");
+    let mut buf = [0u8; 64];
+    let mut peers = vec![];
+    for stream in [&mut a, &mut b] {
+        stream
+            .write_all(&encode_data_frame_with_global_id(
+                SessionStatus::New,
+                24,
+                Some(target.clone()),
+                b"start",
+                Some(global),
+            ))
+            .await
+            .unwrap();
+        let (n, from) = timeout(Duration::from_secs(2), echo.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        echo.send_to(&buf[..n], from).await.unwrap();
+        peers.push(from);
+        assert_eq!(read_response_frame(stream).await.1, b"start");
+    }
+    assert_ne!(peers[0], peers[1]);
+    assert!(
+        !global_xudp_workers()
+            .lock()
+            .await
+            .workers
+            .contains_key(&global)
+    );
+    let (_, old) = scope.revoke(1);
+    timeout(Duration::from_secs(2), old[0].exited.cancelled())
+        .await
+        .unwrap();
+    task_a.await.unwrap();
+    assert_eq!(a.read(&mut buf).await.unwrap(), 0);
+    echo.send_to(b"still open", peers[1]).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), read_response_frame(&mut b))
+            .await
+            .unwrap()
+            .1,
+        b"still open"
+    );
+    scope.revoke(2);
+    task_b.await.unwrap();
+}

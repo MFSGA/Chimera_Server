@@ -32,6 +32,31 @@ use crate::{
     },
 };
 
+#[cfg(feature = "api")]
+tokio::task_local! {
+    // Scoped to the forwarding future. No user lookup or cross-connection
+    // registry at worker startup, including when the future changes threads.
+    pub(crate) static OWNER: Arc<super::control::Lease>;
+}
+
+// Capture synchronously, before spawn. Forced interruption cancels child
+// sockets, and the owner cannot acknowledge exit before the last one drops.
+fn owned_worker(task: impl Future<Output = ()>) -> impl Future<Output = ()> {
+    #[cfg(feature = "api")]
+    let owner = OWNER.try_with(Arc::clone).ok();
+    async move {
+        #[cfg(feature = "api")]
+        if let Some(owner) = owner {
+            return tokio::select! {
+                biased;
+                _ = owner.interrupted() => {}
+                _ = task => {}
+            };
+        }
+        task.await
+    }
+}
+
 const UDP_BUFFER_SIZE: usize = 64 * 1024;
 const VMESS_UDP_MESSAGE_BUFFER_SIZE: usize = 8192;
 const UDP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);

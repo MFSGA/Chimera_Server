@@ -198,7 +198,8 @@ pub(crate) struct TcpRelayOptions {
     pub(crate) sniffing: Option<InboundSniffingConfig>,
     pub(crate) shutdown_policy: RelayShutdown,
     #[cfg(feature = "api")]
-    pub(crate) on_interrupt: Option<Box<dyn FnOnce(super::control::Lease) + Send>>,
+    pub(crate) on_interrupt:
+        Option<Box<dyn FnOnce(Arc<super::control::Lease>) + Send>>,
 }
 
 pub(crate) async fn process_stream_with_options<AS>(
@@ -288,6 +289,12 @@ where
         #[cfg(feature = "api")]
         on_interrupt,
     } = options;
+    #[cfg(feature = "api")]
+    let owns_udp = matches!(
+        &outcome,
+        TcpServerSetupOutcome::SessionBasedUdp { .. }
+            | TcpServerSetupOutcome::MultiDirectionalUdp { .. }
+    );
     let relay = forward(
         outcome,
         resolver,
@@ -301,10 +308,17 @@ where
     if let Some(lease) = lease {
         // Drop the entire forwarding future (including both streams and
         // RelayProgressReporter) before the lease signals completion.
+        let lease = Arc::new(lease);
+        let owned = async {
+            if owns_udp {
+                return super::udp::OWNER.scope(Arc::clone(&lease), relay).await;
+            }
+            relay.await
+        };
         tokio::select! {
             biased;
             _ = lease.interrupted() => {}
-            result = relay => return result,
+            result = owned => return result,
         }
         if let Some(interrupt) = on_interrupt {
             interrupt(lease);

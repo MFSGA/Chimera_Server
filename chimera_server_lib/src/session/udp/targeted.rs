@@ -325,7 +325,7 @@ async fn start_trojan_targeted_udp_session(
     let (sender, mut receiver) =
         mpsc::channel::<Vec<u8>>(UDP_SESSION_CHANNEL_CAPACITY);
 
-    session_tasks.spawn(async move {
+    session_tasks.spawn(super::owned_worker(async move {
         let mut response_buffer = vec![0u8; VMESS_UDP_MESSAGE_BUFFER_SIZE];
         let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
@@ -390,7 +390,7 @@ async fn start_trojan_targeted_udp_session(
             }
         }
         let _ = shutdown_targeted_message(&mut proxy).await;
-    });
+    }));
 
     Ok(sender)
 }
@@ -410,7 +410,7 @@ async fn start_targeted_udp_session(
     let (sender, mut receiver) =
         mpsc::channel::<Vec<u8>>(UDP_SESSION_CHANNEL_CAPACITY);
 
-    session_tasks.spawn(async move {
+    session_tasks.spawn(super::owned_worker(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut idle = std::pin::pin!(sleep(UDP_SESSION_IDLE_TIMEOUT));
         loop {
@@ -472,7 +472,7 @@ async fn start_targeted_udp_session(
                 }
             }
         }
-    });
+    }));
 
     Ok(sender)
 }

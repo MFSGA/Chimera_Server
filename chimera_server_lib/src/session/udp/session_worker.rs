@@ -508,7 +508,7 @@ async fn start_vless_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -559,7 +559,7 @@ async fn start_vless_session_udp_session(
                 has_error,
             })
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -600,7 +600,7 @@ fn start_reverse_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
             .run_until_cancelled(async {
@@ -666,7 +666,7 @@ fn start_reverse_session_udp_session(
                 has_error,
             })
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -703,7 +703,7 @@ async fn start_local_session_udp_session(
     let worker_key = key.clone();
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -783,7 +783,7 @@ async fn start_local_session_udp_session(
                 has_error,
             })
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
@@ -844,7 +844,7 @@ async fn start_trojan_session_udp_session(
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
 
-    let join = tokio::spawn(async move {
+    let join = tokio::spawn(owned_worker(async move {
         let mut response_buffer = vec![0u8; VMESS_UDP_MESSAGE_BUFFER_SIZE];
         let mut idle = Box::pin(sleep(idle_timeout));
         let has_error = task_cancellation
@@ -926,7 +926,7 @@ async fn start_trojan_session_udp_session(
                 has_error,
             })
             .await;
-    });
+    }));
 
     Ok(SessionUdpWorker {
         key: worker_key,
