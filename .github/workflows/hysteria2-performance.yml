@@ -6,7 +6,13 @@ on:
     paths:
       - "chimera_server_lib/src/handler/hysteria2/**"
       - "chimera_server_lib/src/config/**"
+      - "chimera_server_config/src/**"
+      - "chimera_server_lib/src/transport/quic.rs"
+      - "vendor/quinn*/src/**"
+      - "!**/*.md"
       - "bench/hysteria2_netem.py"
+      - "bench/proxy_io.py"
+      - "bench/test_proxy_io.py"
       - "bench/.xray-version"
       - "bench/.xray-linux-64.sha256"
       - ".github/actions/**"
@@ -75,7 +81,7 @@ jobs:
 
       - name: Validate benchmark harness
         run: |
-          python3 -m py_compile bench/hysteria2_netem.py
+          python3 -m unittest discover -s bench -p test_proxy_io.py
           python3 bench/hysteria2_netem.py --self-test
 
       - uses: ./.github/actions/setup-pinned-xray
@@ -83,15 +89,14 @@ jobs:
       - name: Build Chimera release
         run: cargo build --release --locked --package chimera_server_app --all-features
 
-      - name: Resolve benchmark matrix
-        id: matrix
+      - name: Run RTT/loss benchmark
         env:
-          INPUT_RTTS: ${{ inputs.rtts }}
-          INPUT_LOSSES: ${{ inputs.losses }}
-          INPUT_MODES: ${{ inputs.modes }}
-          INPUT_BANDWIDTH: ${{ inputs.bandwidth_mbps }}
-          INPUT_PAYLOAD_MIB: ${{ inputs.payload_mib }}
-          INPUT_RUNS: ${{ inputs.runs }}
+          RTTS: ${{ inputs.rtts }}
+          LOSSES: ${{ inputs.losses }}
+          MODES: ${{ inputs.modes }}
+          BANDWIDTH: ${{ inputs.bandwidth_mbps }}
+          PAYLOAD_MIB: ${{ inputs.payload_mib }}
+          RUNS: ${{ inputs.runs }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
@@ -101,37 +106,21 @@ jobs:
             BANDWIDTH="200"
             PAYLOAD_MIB="4"
             RUNS="1"
-          else
-            RTTS="$INPUT_RTTS"
-            LOSSES="$INPUT_LOSSES"
-            MODES="$INPUT_MODES"
-            BANDWIDTH="$INPUT_BANDWIDTH"
-            PAYLOAD_MIB="$INPUT_PAYLOAD_MIB"
-            RUNS="$INPUT_RUNS"
           fi
-
-          echo "rtts=$RTTS" >> "$GITHUB_OUTPUT"
-          echo "losses=$LOSSES" >> "$GITHUB_OUTPUT"
-          echo "modes=$MODES" >> "$GITHUB_OUTPUT"
-          echo "bandwidth=$BANDWIDTH" >> "$GITHUB_OUTPUT"
-          echo "payload_bytes=$((PAYLOAD_MIB * 1024 * 1024))" >> "$GITHUB_OUTPUT"
-          echo "runs=$RUNS" >> "$GITHUB_OUTPUT"
-
-          printf 'RTTs=%s\nLosses per direction=%s\nModes=%s\nBandwidth=%s Mbps\nPayload=%s MiB\nRuns=%s\n' \
-            "$RTTS" "$LOSSES" "$MODES" "$BANDWIDTH" "$PAYLOAD_MIB" "$RUNS"
-
-      - name: Run RTT/loss benchmark
-        run: |
+          if [[ ! "$PAYLOAD_MIB" =~ ^[0-9]+$ || "$PAYLOAD_MIB" =~ ^0+$ ]]; then
+            echo "payload_mib must be a positive integer" >&2
+            exit 1
+          fi
           sudo -n true
           python3 bench/hysteria2_netem.py \
             --chimera-bin ./target/release/chimera_server_app \
             --xray-bin ./xray/xray \
-            --rtts '${{ steps.matrix.outputs.rtts }}' \
-            --losses '${{ steps.matrix.outputs.losses }}' \
-            --modes '${{ steps.matrix.outputs.modes }}' \
-            --bandwidth-mbps '${{ steps.matrix.outputs.bandwidth }}' \
-            --payload-size '${{ steps.matrix.outputs.payload_bytes }}' \
-            --runs '${{ steps.matrix.outputs.runs }}' \
+            --rtts "$RTTS" \
+            --losses "$LOSSES" \
+            --modes "$MODES" \
+            --bandwidth-mbps "$BANDWIDTH" \
+            --payload-size "$((10#$PAYLOAD_MIB * 1024 * 1024))" \
+            --runs "$RUNS" \
             --output target/hysteria2-netem.jsonl \
             --summary target/hysteria2-netem.md \
             --verbose \

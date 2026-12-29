@@ -68,9 +68,9 @@ Vision framing 只应存在于连接初期。进入 `CMD_DIRECT` 后，长期流
 
 ### 2.2 第一项高收益工作是建立可信基准
 
-当前仓库已经有 `bench/throughput.py` 和 `bench/baseline-throughput.json`，但现有数据不能用于宣布性能结论：
+本节记录 2026 年 8 月的 Python 探针。当时的 SOCKS 基线已移除。现行[压测流程](../.github/WORKFLOWS.md#benchmark-contract)使用分阶段计时和完整回包校验。下列限制描述的是当时的版本。
 
-- 当前基线只有 `socks-direct` 一项；
+- 旧基线只有 `socks-direct` 一项；
 - 每项仅 3 次运行；
 - 32 MiB 负载可能不足以进入稳定态；
 - 基线标准差非常大；

@@ -4,9 +4,28 @@ on:
   pull_request:
     branches: ["master"]
     paths:
-      - "chimera_server_app/**"
-      - "chimera_server_lib/src/**"
-      - "bench/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "chimera_*/Cargo.toml"
+      - "chimera_*/build.rs"
+      - "chimera_*/src/**"
+      - "chimera_*/proto/**"
+      - "!chimera_cli/**"
+      - "!chimera_hysteria2_server/**"
+      - "!chimera_tcp_reality_server/**"
+      - "vendor/*/src/**"
+      - "vendor/*/Cargo.toml"
+      - "vendor/*/build.rs"
+      - "!**/*.md"
+      - "bench/proxy_io.py"
+      - "bench/test_proxy_io.py"
+      - "bench/.xray-version"
+      - "bench/.xray-linux-64.sha256"
+      - "bench/configs/socks-direct.json5"
+      - "bench/configs/vless-direct.json5"
+      - "bench/configs/vless-reality.json5"
+      - "bench/throughput.py"
+      - "bench/format_throughput.py"
       - ".github/actions/**"
       - ".github/workflows/proxy-throughput.yml"
   workflow_dispatch:
@@ -32,6 +51,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check transfer protocol
+        run: python3 -m unittest discover -s bench -p test_proxy_io.py
 
       - uses: ./.github/actions/rust-ci-setup
         with:
@@ -63,7 +85,6 @@ jobs:
             --runs 3 \
             --chimera-bin ./target/release/chimera_server_app \
             --xray-bin ./xray/xray \
-            --baseline bench/baseline-throughput.json \
             --output target/throughput-results.jsonl \
             --verbose \
             2>&1 | tee target/throughput-run.log

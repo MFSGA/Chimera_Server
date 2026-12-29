@@ -197,12 +197,11 @@ def main() -> None:
                     f"⚠️ **{bad} regression(s) detected (>10% upload throughput drop)**"
                 )
             else:
-                md_lines.append("✓ All results within baseline range")
+                md_lines.append("✓ All matched results within baseline range")
             md_lines.append("")
 
-        md_lines.append(
-            f"_Ran {len(rows)} variant(s) in parallel; each direction transfers the full payload._"
-        )
+        if all(r.get("measurement") == "verified-echo-v2" for r in rows):
+            md_lines.append("_Verified echo v2. Each download starts on request and the full payload is checked._")
         md_lines.append("")
 
     md = "\n".join(md_lines)

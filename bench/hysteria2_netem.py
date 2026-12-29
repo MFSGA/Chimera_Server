@@ -27,9 +27,12 @@ import threading
 import time
 from pathlib import Path
 
+if __package__:
+    from .proxy_io import connect_echo, echo_once, measure_throughput
+else:
+    from proxy_io import connect_echo, echo_once, measure_throughput
+
 AUTH = "chimera-hysteria2-benchmark"
-SYNC_BYTE = b"\xAC"
-DOWNLOAD_GO = b"\xAD"
 DEFAULT_MODES = ("brutal", "bbr", "reno")
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 
@@ -106,57 +109,6 @@ def wait_for_port(host: str, port: int, timeout: float = 10.0) -> None:
     raise RuntimeError(f"timed out waiting for {host}:{port}")
 
 
-def socks5_connect(proxy: tuple[str, int], target: tuple[str, int], timeout: float) -> socket.socket:
-    sock = socket.create_connection(proxy, timeout=timeout)
-    sock.settimeout(timeout)
-    sock.sendall(b"\x05\x01\x00")
-    response = sock.recv(2)
-    if response != b"\x05\x00":
-        sock.close()
-        raise RuntimeError(f"SOCKS5 negotiation failed: {response!r}")
-
-    host, port = target
-    ip = socket.inet_aton(host)
-    request = b"\x05\x01\x00\x01" + ip + port.to_bytes(2, "big")
-    sock.sendall(request)
-    response = sock.recv(10)
-    if len(response) < 2 or response[:2] != b"\x05\x00":
-        sock.close()
-        raise RuntimeError(f"SOCKS5 CONNECT failed: {response!r}")
-    return sock
-
-
-def measure_throughput(sock: socket.socket, payload_size: int) -> tuple[float, float]:
-    payload = b"P" * payload_size
-
-    upload_start = time.perf_counter()
-    sock.sendall(payload)
-
-    sync = sock.recv(1)
-    if sync != SYNC_BYTE:
-        raise RuntimeError(f"missing benchmark sync byte: {sync!r}")
-    upload_end = time.perf_counter()
-
-    # Keep the echo payload behind an explicit GO byte so no response bytes can
-    # be buffered before the download timer starts. Starting before sendall()
-    # makes the directional measurements symmetric: upload includes the sync
-    # response path, download includes the GO request path.
-    download_start = time.perf_counter()
-    sock.sendall(DOWNLOAD_GO)
-    received = 0
-    while received < payload_size:
-        chunk = sock.recv(min(65536, payload_size - received))
-        if not chunk:
-            raise RuntimeError(f"connection closed after {received}/{payload_size} echoed bytes")
-        received += len(chunk)
-    download_end = time.perf_counter()
-
-    upload_seconds = max(upload_end - upload_start, 1e-9)
-    download_seconds = max(download_end - download_start, 1e-9)
-    bits = payload_size * 8
-    return bits / upload_seconds / 1_000_000, bits / download_seconds / 1_000_000
-
-
 def run_echo_server(bind: str, port: int, payload_size: int, connections: int) -> int:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -175,18 +127,12 @@ def run_echo_server(bind: str, port: int, payload_size: int, connections: int) -
             continue
         with conn:
             conn.settimeout(120)
-            data = bytearray()
-            while len(data) < payload_size:
-                chunk = conn.recv(min(65536, payload_size - len(data)))
-                if not chunk:
-                    break
-                data.extend(chunk)
-            if len(data) != payload_size:
+            try:
+                echo_once(conn, payload_size)
+            except EOFError:
                 return 3
-            conn.sendall(SYNC_BYTE)
-            if conn.recv(1) != DOWNLOAD_GO:
+            except RuntimeError:
                 return 4
-            conn.sendall(data)
         handled += 1
     return 0
 
@@ -566,13 +512,9 @@ def run_case(
                 f"mode={mode} rtt={rtt_ms:g}ms loss={loss_pct:g}% run={run_index + 1}/{runs}",
                 verbose,
             )
-            sock = socks5_connect(
-                ("127.0.0.1", socks_port), ("127.0.0.1", echo_port), timeout
-            )
-            try:
-                upload, download = measure_throughput(sock, payload_size)
-            finally:
-                sock.close()
+            with socket.create_connection(("127.0.0.1", socks_port), timeout) as sock:
+                connect_echo(sock, echo_port)
+                upload, download = measure_throughput(sock, b"P" * payload_size)
             upload_values.append(upload)
             download_values.append(download)
         measure_seconds = time.perf_counter() - measure_start

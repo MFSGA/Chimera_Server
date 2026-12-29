@@ -19,12 +19,8 @@ Protocol detail (fixed-size reads, no TCP half-close):
   2. Client sends N bytes of payload (upload)
   3. Echo server reads exactly N bytes, then sends sync byte 0xAC
   4. Client receives 0xAC -> stops upload timer (true E2E delivery)
-  5. Client starts download timer
-  6. Echo server echoes N bytes back
-  7. Client receives all bytes -> stops download timer
-
-  The echo server uses fixed-size reads (knows payload_size upfront)
-  so we never need TCP half-close (which SOCKS5 proxies don't support).
+  5. Client starts download timer and sends 0xAD to request the response
+  6. Client reads exactly N bytes, stops the timer and verifies the payload
 """
 
 import argparse
@@ -41,8 +37,12 @@ import tempfile
 import threading
 import time
 
+if __package__:
+    from .proxy_io import connect_echo, echo_once, measure_throughput
+else:
+    from proxy_io import connect_echo, echo_once, measure_throughput
+
 PORT_RANGE = (30000, 40000)
-SYNC_BYTE = b"\xAC"
 UUID = "3ac9b383-75a1-431c-8184-106c80eb2273"
 REALITY_SERVER_NAME = "www.apple.com"
 REALITY_PUBLIC_KEY = "lpaMu0U01fKbRO9mgkSiOArWZz4V0TRW7pR543Pm9Xg"
@@ -67,45 +67,14 @@ def alloc_port() -> int:
     raise RuntimeError(f"Could not find a free port in range {PORT_RANGE}")
 
 
-# ─── SOCKS5 protocol helpers ────────────────────────────────────────────────────
-
-
-def socks5_negotiate(sock: socket.socket) -> None:
-    """Perform SOCKS5 no-auth negotiation.
-
-    Wire format: send [0x05, 0x01, 0x00], expect [0x05, 0x00].
-    """
-    sock.sendall(b"\x05\x01\x00")
-    resp = sock.recv(2)
-    if resp != b"\x05\x00":
-        raise RuntimeError(f"SOCKS5 negotiation failed: {resp!r}")
-
-
-def socks5_connect(sock: socket.socket, host: str, port: int) -> None:
-    """Send SOCKS5 CONNECT request to target host:port (IPv4).
-
-    Wire format:
-      [0x05, 0x01, 0x00, 0x01, ip4[0..3], port[0..1]]
-    Expected: 10-byte response with byte[0]==0x05 and byte[1]==0x00.
-    """
-    ip = socket.gethostbyname(host)
-    ip_octets = [int(b) for b in ip.split(".")]
-    port_bytes = port.to_bytes(2, "big")
-    request = bytes([0x05, 0x01, 0x00, 0x01] + ip_octets + list(port_bytes))
-    sock.sendall(request)
-    resp = sock.recv(10)
-    if len(resp) < 2 or resp[0] != 0x05 or resp[1] != 0x00:
-        raise RuntimeError(f"SOCKS5 connect failed: {resp!r}")
-
-
-# ─── Echo server (inline thread, no subprocess) ─────────────────────────────────
+# ─── Inline echo server ──── ────────────────────────────────────────────────────
 
 
 class EchoServer:
     """Sync-byte echo server that reads exactly payload_size bytes.
 
     Runs on a background daemon thread.  No TCP half-close needed — the
-    server reads a fixed number of bytes, then sends sync byte + echo.
+    server acknowledges the upload and waits for the download signal.
     """
 
     def __init__(self, port: int, payload_size: int):
@@ -123,31 +92,18 @@ class EchoServer:
         """Accept connections and echo with sync byte."""
         while self._running:
             try:
-                conn, addr = self._server.accept()
+                conn, _ = self._server.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            # Read exactly payload_size bytes (no EOF needed)
-            data = b""
-            while len(data) < self.payload_size:
+            with conn:
+                conn.settimeout(30)
                 try:
-                    chunk = conn.recv(
-                        min(65536, self.payload_size - len(data))
-                    )
-                    if not chunk:
-                        break
-                    data += chunk
-                except OSError:
-                    break
-            # Send sync byte then echoed data
-            try:
-                conn.sendall(SYNC_BYTE)
-                conn.sendall(data)
-            except OSError:
-                pass
-            finally:
-                conn.close()
+                    echo_once(conn, self.payload_size)
+                except (EOFError, OSError, RuntimeError):
+                    # The measuring client rejects incomplete transfers.
+                    continue
 
     def start(self) -> None:
         """Start the echo server thread."""
@@ -161,64 +117,6 @@ class EchoServer:
             self._server.close()
         except OSError:
             pass
-
-
-# ─── Throughput measurement (sync-byte protocol) ────────────────────────────────
-
-
-def measure_throughput(sock: socket.socket, payload_size: int):
-    """Measure upload/download Mbps through an established connection.
-
-    Fixed-size sync-byte protocol (no TCP half-close):
-
-      1. Send N bytes through the proxy (upload)
-      2. Read sync byte 0xAC -> stop upload timer
-      3. Read remaining echoed data -> stop download timer
-
-    Returns (upload_mbps, download_mbps).
-    """
-    payload = os.urandom(payload_size)
-
-    # Upload phase: send all bytes (no shutdown — SOCKS proxies don't
-    # support half-close; the echo server reads exactly payload_size)
-    start = time.perf_counter()
-    sock.sendall(payload)
-
-    # Read until we find the sync byte
-    buf = b""
-    while True:
-        chunk = sock.recv(65536)
-        if not chunk:
-            raise RuntimeError("Connection closed before receiving sync byte")
-        buf += chunk
-        idx = buf.find(SYNC_BYTE)
-        if idx != -1:
-            upload_end = time.perf_counter()
-            echoed_data = buf[idx + 1 :]
-            break
-
-    # Download phase: read remaining echoed data
-    download_start = time.perf_counter()
-    while True:
-        chunk = sock.recv(65536)
-        if not chunk:
-            break
-        echoed_data += chunk
-    download_end = time.perf_counter()
-
-    upload_time = upload_end - start
-    download_time = download_end - download_start
-
-    # Guard against division-by-zero for degenerate timings
-    if upload_time <= 0:
-        upload_time = 1e-9
-    if download_time <= 0:
-        download_time = 1e-9
-
-    upload_mbps = (payload_size * 8) / upload_time / 1_000_000
-    download_mbps = (payload_size * 8) / download_time / 1_000_000
-
-    return upload_mbps, download_mbps
 
 
 # ─── Port readiness check ───────────────────────────────────────────────────────
@@ -265,10 +163,6 @@ class ProcManager:
         srv = EchoServer(port, payload_size)
         srv.start()
         self.echo_servers.append(srv)
-        if not wait_for_port("127.0.0.1", port):
-            raise RuntimeError(
-                f"Echo server on port {port} did not become ready in time"
-            )
         return srv
 
     def spawn_chimera(
@@ -353,6 +247,7 @@ def compare_baseline(results: list[dict], baseline_path: str) -> int:
     baseline = load_baseline(baseline_path)
     baseline_by_label = {r["label"]: r for r in baseline["results"]}
     regression_count = 0
+    compared = 0
 
     for result in results:
         label = result["label"]
@@ -364,6 +259,10 @@ def compare_baseline(results: list[dict], baseline_path: str) -> int:
             )
             continue
 
+        if any(bl.get(key) != result[key] for key in ("measurement", "total_bytes", "runs")):
+            print(f"[baseline] Incompatible measurement for {label}, skipping", file=sys.stderr)
+            continue
+        compared += 1
         bl_upload = bl["upload_mbps"]
         current_upload = result["upload_mbps"]
         if bl_upload > 0:
@@ -382,7 +281,9 @@ def compare_baseline(results: list[dict], baseline_path: str) -> int:
                 file=sys.stderr,
             )
 
-    if regression_count > 0:
+    if not compared:
+        print("[baseline] No comparable results", file=sys.stderr)
+    elif regression_count > 0:
         print(
             f"⚠️  {regression_count} regression(s) detected "
             "(>10% drop in upload throughput)",
@@ -390,7 +291,7 @@ def compare_baseline(results: list[dict], baseline_path: str) -> int:
         )
     else:
         print(
-            "✓ All results within baseline range (threshold: 10%)",
+            "✓ Matched results within baseline range (threshold: 10%)",
             file=sys.stderr,
         )
 
@@ -409,6 +310,36 @@ def compute_stats(values: list[float], runs: int):
     median = statistics.median(values)
     stdev = statistics.stdev(values)
     return median, stdev
+
+
+def measure_runs(
+    pm: ProcManager, socks_port: int, echo_port: int, payload_size: int,
+    runs: int, label: str, scenario: str,
+) -> dict:
+    uploads, downloads = [], []
+    for i in range(runs):
+        pm.log(f"  Run {i + 1}/{runs}")
+        with socket.create_connection(("127.0.0.1", socks_port), timeout=30) as sock:
+            connect_echo(sock, echo_port)
+            up, down = measure_throughput(sock, os.urandom(payload_size))
+        uploads.append(up)
+        downloads.append(down)
+        pm.log(f"    upload={up:.2f} Mbps  download={down:.2f} Mbps")
+
+    up_median, up_stdev = compute_stats(uploads, runs)
+    down_median, down_stdev = compute_stats(downloads, runs)
+    return {
+        "label": label,
+        "scenario": scenario,
+        "measurement": "verified-echo-v2",
+        "upload_mbps": round(up_median, 2),
+        "download_mbps": round(down_median, 2),
+        "upload_stdev_mbps": round(up_stdev, 2),
+        "download_stdev_mbps": round(down_stdev, 2),
+        "runs": runs,
+        "total_bytes": payload_size,
+        "engine": "chimera",
+    }
 
 
 def resolve_xray_path(xray_bin: str) -> str | None:
@@ -460,41 +391,10 @@ def run_socks_test(
         raise RuntimeError(f"Chimera SOCKS port {socks_port} did not become ready")
 
     # 5. Run throughput iterations
-    upload_results: list[float] = []
-    download_results: list[float] = []
-
-    for i in range(runs):
-        pm.log(f"  Run {i + 1}/{runs}")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(30)
-        try:
-            sock.connect(("127.0.0.1", socks_port))
-            socks5_negotiate(sock)
-            socks5_connect(sock, "127.0.0.1", echo_port)
-            up, down = measure_throughput(sock, payload_size)
-            upload_results.append(up)
-            download_results.append(down)
-            pm.log(f"    upload={up:.2f} Mbps  download={down:.2f} Mbps")
-        finally:
-            sock.close()
-
-    up_median, up_stdev = compute_stats(upload_results, runs)
-    down_median, down_stdev = compute_stats(download_results, runs)
-
-    result = {
-        "label": "socks-direct",
-        "scenario": "tier1_socks_direct",
-        "upload_mbps": round(up_median, 2),
-        "download_mbps": round(down_median, 2),
-        "upload_stdev_mbps": round(up_stdev, 2),
-        "download_stdev_mbps": round(down_stdev, 2),
-        "runs": runs,
-        "total_bytes": payload_size,
-        "engine": "chimera",
-    }
-
-    pm.log(f"SOCKS result: {json.dumps(result)}")
-    return result
+    return measure_runs(
+        pm, socks_port, echo_port, payload_size, runs,
+        "socks-direct", "tier1_socks_direct",
+    )
 
 
 # ─── Tier 2: VLESS direct test ──────────────────────────────────────────────────
@@ -600,41 +500,10 @@ def run_vless_test(
         )
 
     # 8. Run throughput iterations (through xray's SOCKS port)
-    upload_results: list[float] = []
-    download_results: list[float] = []
-
-    for i in range(runs):
-        pm.log(f"  Run {i + 1}/{runs}")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(30)
-        try:
-            sock.connect(("127.0.0.1", xray_socks_port))
-            socks5_negotiate(sock)
-            socks5_connect(sock, "127.0.0.1", echo_port)
-            up, down = measure_throughput(sock, payload_size)
-            upload_results.append(up)
-            download_results.append(down)
-            pm.log(f"    upload={up:.2f} Mbps  download={down:.2f} Mbps")
-        finally:
-            sock.close()
-
-    up_median, up_stdev = compute_stats(upload_results, runs)
-    down_median, down_stdev = compute_stats(download_results, runs)
-
-    result = {
-        "label": "vless-direct",
-        "scenario": "tier2_vless_direct",
-        "upload_mbps": round(up_median, 2),
-        "download_mbps": round(down_median, 2),
-        "upload_stdev_mbps": round(up_stdev, 2),
-        "download_stdev_mbps": round(down_stdev, 2),
-        "runs": runs,
-        "total_bytes": payload_size,
-        "engine": "chimera",
-    }
-
-    pm.log(f"VLESS result: {json.dumps(result)}")
-    return result
+    return measure_runs(
+        pm, xray_socks_port, echo_port, payload_size, runs,
+        "vless-direct", "tier2_vless_direct",
+    )
 
 
 # ─── Tier 3: VLESS Reality test ────────────────────────────────────────────────
@@ -756,41 +625,10 @@ def run_vless_reality_test(
         )
 
     # 8. Run throughput iterations (through xray's SOCKS port)
-    upload_results: list[float] = []
-    download_results: list[float] = []
-
-    for i in range(runs):
-        pm.log(f"  Run {i + 1}/{runs}")
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(30)
-        try:
-            sock.connect(("127.0.0.1", xray_socks_port))
-            socks5_negotiate(sock)
-            socks5_connect(sock, "127.0.0.1", echo_port)
-            up, down = measure_throughput(sock, payload_size)
-            upload_results.append(up)
-            download_results.append(down)
-            pm.log(f"    upload={up:.2f} Mbps  download={down:.2f} Mbps")
-        finally:
-            sock.close()
-
-    up_median, up_stdev = compute_stats(upload_results, runs)
-    down_median, down_stdev = compute_stats(download_results, runs)
-
-    result = {
-        "label": "vless-reality",
-        "scenario": "tier3_vless_reality",
-        "upload_mbps": round(up_median, 2),
-        "download_mbps": round(down_median, 2),
-        "upload_stdev_mbps": round(up_stdev, 2),
-        "download_stdev_mbps": round(down_stdev, 2),
-        "runs": runs,
-        "total_bytes": payload_size,
-        "engine": "chimera",
-    }
-
-    pm.log(f"VLESS Reality result: {json.dumps(result)}")
-    return result
+    return measure_runs(
+        pm, xray_socks_port, echo_port, payload_size, runs,
+        "vless-reality", "tier3_vless_reality",
+    )
 
 
 # ─── Main ───────────────────────────────────────────────────────────────────────
@@ -841,7 +679,7 @@ def main() -> None:
         "--baseline",
         type=str,
         default=None,
-        help="Path to baseline-throughput.json for regression comparison",
+        help="JSON baseline with a results array from matching verified runs",
         metavar="PATH",
     )
     parser.add_argument(
@@ -871,9 +709,8 @@ def main() -> None:
     pm = ProcManager(verbose=args.verbose)
     results: list[dict] = []
 
-    # Register cleanup for early exits (e.g. SIGINT, SIGTERM)
+    # Unwind through the same cleanup path on SIGINT and SIGTERM.
     def _signal_cleanup(signum, frame):
-        pm.cleanup()
         sys.exit(128 + signum)
 
     signal.signal(signal.SIGINT, _signal_cleanup)
@@ -900,11 +737,8 @@ def main() -> None:
             if result is not None:
                 results.append(result)
 
-    except Exception:
+    finally:
         pm.cleanup()
-        raise
-
-    pm.cleanup()
 
     # Baseline comparison (if requested)
     if args.baseline:

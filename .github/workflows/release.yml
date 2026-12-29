@@ -121,10 +121,12 @@ jobs:
           candidate_commit=$(git rev-parse HEAD)
           candidate_branch="release-candidate-${tag}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
-          echo "base_commit=$base_commit" >> "$GITHUB_OUTPUT"
-          echo "candidate_commit=$candidate_commit" >> "$GITHUB_OUTPUT"
-          echo "candidate_branch=$candidate_branch" >> "$GITHUB_OUTPUT"
-          echo "release_goal=$RELEASE_GOAL" >> "$GITHUB_OUTPUT"
+          {
+            echo "base_commit=$base_commit"
+            echo "candidate_commit=$candidate_commit"
+            echo "candidate_branch=$candidate_branch"
+            echo "release_goal=$RELEASE_GOAL"
+          } >> "$GITHUB_OUTPUT"
           echo "Prepared $tag from $base_commit as $candidate_commit"
 
       - name: Push release candidate to trigger required CI

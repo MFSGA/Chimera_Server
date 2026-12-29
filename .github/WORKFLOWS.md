@@ -1,13 +1,14 @@
 # GitHub Actions layout
 
-The repository uses six entry-point workflows and two shared local actions. Keep each workflow focused on one responsibility instead of copying setup and release logic between files.
+The repository uses seven entry-point workflows and two shared local actions. Keep each workflow focused on one responsibility instead of copying setup and release logic between files.
 
 ## Workflows
 
 | Workflow | Trigger | Responsibility |
 | --- | --- | --- |
 | `ci.yml` | `master` and `release-candidate-*` pushes, pull request, manual | Fast correctness gate: format, clippy, cross-platform tests, release-target builds |
-| `auto-merge.yml` | Successful `CI` completion, Dependabot PR/review updates, merged Dependabot PRs | Auto-merges eligible Cargo and GitHub Actions dependency PRs after required checks pass, then updates other eligible dependency PR branches so CI reruns on the new `master` |
+| `dependabot-state.yml` | Pull request and review events | Sends an unprivileged notification for eligible Dependabot PRs. No checkout or write permission. |
+| `auto-merge.yml` | Completion of `CI` or `Dependabot PR state` | Auto-merges eligible Cargo and GitHub Actions dependency PRs after required checks pass, then updates other eligible dependency PR branches so CI reruns on the new `master` |
 | `xray-compatibility.yml` | Manual only | Runs a small real-client smoke suite against the checksum-verified pinned Xray binary |
 | `proxy-throughput.yml` | Relevant pull requests, manual | End-to-end proxy throughput benchmark against the pinned Xray binary |
 | `hysteria2-performance.yml` | Hysteria2-relevant pull requests, manual | RTT/loss/congestion benchmark under Linux netem |
@@ -53,15 +54,14 @@ The release workflow uses `actions/rust-ci-setup/action.yml` after it creates th
 
 ## CI contract
 
-The ordinary CI workflow has three independent job classes so failures are easy to classify:
+Ordinary CI runs four job groups and one aggregate. Keep all 12 job names in sync with the checks in `.github/scripts/auto_merge_after_ci.py`.
 
 ```text
-lint            fmt + clippy
-
-test            Ubuntu + Windows workspace tests
-
-build           Linux GNU + Linux musl + Windows MSVC release-target builds
-required-checks stable aggregate over every required CI job
+lint            1    fmt, automation self-tests and Clippy
+test            2    Ubuntu and Windows workspace tests
+feature-matrix  5    default, minimal-vless, minimal-vless-tls, vless-reverse, vless-reverse-tls
+build           3    Linux GNU, Linux musl and Windows MSVC release-target builds
+required-checks 1    stable aggregate over every required CI job
 ```
 
 Jobs run in parallel. A formatting failure should not hide a Windows compile failure, and one target failure should not cancel the other matrix entries.
@@ -96,7 +96,7 @@ Dependabot checks both Cargo and GitHub Actions dependencies daily. Updates are 
 - Every expected CI job succeeded on that exact head SHA and run attempt.
 - If the Jobs API has not exposed all expected jobs yet, the script re-reads it up to five times, two seconds apart. It fails closed with the remaining job names if the list is still incomplete; completed failed or duplicate jobs are not retried.
 - `CHIMERA_AUTOMERGE_PROTECTION_CONFIRMED=true` is set. An administrator uses that variable to confirm that `CI / Required checks` still applies to the workflow token, no approval count is required on `master`, and no merge queue is configured. The configured administrator exception may remain; the Actions token must not be granted a bypass.
-- GitHub reports the PR as clean and mergeable; the workflow immediately uses the pull-request merge API pinned to the verified head SHA. If gates are still pending, it skips and retries on the next CI completion or PR event. It does not create a persistent GitHub Auto-merge request. The job uses `actions: read`, `contents: write`, and `pull-requests: write`, and executes only this trusted script from the default branch.
+- The workflow accepts a `clean` merge state or `unstable` with `mergeable=true` after the required jobs pass. The synchronous merge API checks the verified head SHA and GitHub branch rules. If gates are still pending, it skips and retries on the next CI completion or PR event. It does not create a persistent GitHub Auto-merge request. The job uses `actions: read`, `contents: write`, and `pull-requests: write`, and executes only this trusted script from the default branch.
 
 After an eligible Cargo or GitHub Actions Dependabot PR merges, the `workflow_run` refresh job waits for the merge job to finish, then checks the PR's live merged state and updates each remaining eligible Dependabot PR that is behind `master`. This handles the merge and refresh in the same workflow run; it does not rely on a `pull_request.closed` event that a `GITHUB_TOKEN` merge would suppress. The refresh step uses `ADMIN_PAT` only for the branch-update API so GitHub emits a normal `synchronize` event and starts CI on each new PR head. The job never merges those PRs; each must pass full required CI and merge checks on its updated head first. GitHub's strict required-check rule also blocks a PR that has not caught up with `master`.
 
@@ -110,7 +110,7 @@ Required CI and up-to-date branch protections remain enforced by GitHub when the
 
 Build/reference rules:
 
-- `chimera_server_lib/build.rs` uses vendored `protoc`; CI must not install a second system Protoc without a demonstrated need.
+- `chimera_server_proto/build.rs` and `chimera_geodata/build.rs` use vendored `protoc`. CI needs no system Protoc.
 - `ref/shoes`, `ref/clash-rs`, and `ref/xray-core` are behavior references, not Cargo build dependencies; ordinary CI does not fetch submodules.
 - GNU and Windows builds use native `cargo`; only musl uses `cross`.
 - CI commands use the committed lockfile.
@@ -191,6 +191,22 @@ of the validation gates.
 ## Benchmark contract
 
 Performance workflows are deliberately separate from correctness CI. They are path-filtered on pull requests and can also be dispatched manually for larger matrices.
+
+The proxy job watches the main server build inputs, its three config templates and
+Python probes. The separate Rust probe workspace, online comparison tools and
+historical reports do not trigger a proxy build. HY2 also watches the QUIC
+transport and the vendored Quinn sources. Changes to `bench/proxy_io.py` and its
+tests run both probes. Neither path filter applies to required CI.
+
+Both Python probes consume the complete SOCKS5 reply, wait for the upload
+acknowledgement, then request the download explicitly and verify the echoed
+bytes. Run `python3 -m unittest discover -s bench -p test_proxy_io.py` locally.
+The previous SOCKS-only baseline used a different timer and accepted short
+responses. It was retired. To compare matching runs from the same environment,
+wrap the first JSONL output with `jq -s '{results: .}' first.jsonl > baseline.json`
+and pass `--baseline baseline.json` to `bench/throughput.py`. Rows must match on
+label, measurement version, payload size and run count. Only comparable uploads
+receive the 10% regression warning.
 
 Both benchmark workflows:
 

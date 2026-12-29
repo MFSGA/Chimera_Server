@@ -13,6 +13,8 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20261229-001 | 2026-12-29 | Python 压测 | 截断回包被计为完整下载 | 本地回归通过 | `6c154a57`，见下方复现及 `bench/test_proxy_io.py` |
+| LESSON-20261228-001 | 2026-12-28 | XHTTP / TCP | 上传 EOF 导致活跃下行被截断 | 本地回环验证通过 | `6c154a57` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261226-002 | 2026-12-26 | Freedom / VLESS | 别名被忽略导致策略和认证偏差，错误回显配置值 | 本地回环验证通过 | `ebb0086` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261226-003 | 2026-12-26 | QUIC UDP / VLESS | 出站规则与入站用户校验须覆盖所有适配器 | 本地回环回归 | `34de33f` 与 Go Xray 26.12.22 对照 |
 | LESSON-20261225-001 | 2026-12-25 | CI / Rust | 本地旧工具链漏检了格式和 Clippy 问题 | Rust 1.101.0 本地检查通过 | [CI 51688691518](https://github.com/MFSGA/Chimera_Server/actions/runs/51688691518/job/159781511757) |
@@ -63,6 +65,14 @@
 ```
 
 ## 已确认经验
+
+### LESSON-20261228-001 上传 EOF 后仍需处理下行活动与取消
+
+- 2026-12-28 UTC，Protocol / Lifecycle，High。Linux 本机 VLESS + XHTTP / TLS / H2 stream-one。
+- 在 `6c154a57` 上补充 `xhttp_half_close_e2e` 用例后，目标写侧在干净 END_STREAM 后过早关闭，128 KiB 慢响应未传完。原有等待 FIN 的目标只验证了空响应。
+- 请求 EOF 触发响应取消。单独保留响应和目标连接后，单向计时仍会在有进度时直接返回部分结果。仅调整读取容量无法修复。
+- 修复将上传 EOF、响应取消和最终关闭分开，单向计时按周期核对活动序号。目标先发 FIN 时也需保留上传，否则客户端遇到 InactiveStreamId。仅在客户端流出错时取消响应，本地上传管道关闭时仍应排空已缓存的响应。回归覆盖两侧先后结束、收到重置、零超时和无活动回收。
+- 用 `XRAY_BIN` 指向官方 Go Xray 26.12.22，运行 `cargo test --locked -p chimera_server_app --test xhttp_half_close_e2e -- --test-threads=1`，4 项通过。`cargo test --locked -p chimera_server_lib --lib session::policy_stream::tests` 覆盖双向计时边界。本记录不变更治理规则。
 
 ### LESSON-20261211-003: API 错误数不能让已完成测量丢失汇总
 - 发现日期（UTC）：2026-12-11
@@ -502,6 +512,7 @@
 - Xray 26.12.22 拒绝 VLESS 和 VMess 的嵌套 `settings.vnext`。4 项反向代理用例因客户端没有启动而等待监听超时。相同目标和用户使用扁平 `settings` 后全部通过。两种协议的扁平配置也通过了 26.7.28 的 `xray run -test`。
 - Chimera Bridge 到 Xray Portal 的 H3 用例原先探测 TCP 端口，双方 ALPN 都写成了 `h2`。改为 UDP 和 `h3` 后从 Portal 日志确认 QUIC 监听。强杀 Portal 后要等 QUIC 检测空闲，测试端协商 5 秒超时，保留 12 秒就绪断言。默认配置的单独探针恢复时间约 32 秒。
 - 复测时显式设置 `XRAY_BIN`，核对进程启动和传输日志，避免把缺少客户端时提前返回视为互通成功。执行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- h3 --test-threads=1` 可复现 H3 组，7 项通过。当次 H2 方向有 3 项就绪超时，后续修复详见[兼容性记录](examples/xray-compatible/README.md#reverse-xhttp-retest-on-2026-12-25)。
+- 2026-12-29 在 `6c154a57` 加本地 XHTTP 修复的基线上，Xray 26.12.22 拒绝 Trojan 和 Shadowsocks 的 `settings.servers`，5 项测试在客户端启动阶段超时。改用扁平配置后，扩展组仍有 8 项被默认私网规则阻断。仅放行测试回显服务的协议、回环地址和端口，保留策略拒绝断言。设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=2 xray_client_can_proxy_tcp_through_chimera_trojan shadowsocks xray_client_trojan_domain_access_policy`，基线和清理后的服务端均通过 11 项。
 
 ### LESSON-20261226-001 反向代理的上传启动与双向背压
 
@@ -539,3 +550,9 @@
 - 本机 SS2022 AES-128-GCM 的 24 项时序用例中，旧标准版和仅协议版均只通过 11 项，Go Xray 26.12.22 服务端通过 24 项。目标已收到数据，客户端却看到 EOF。
 - Xray 的 `proxy/shadowsocks_2022/stream.go` 中 `ReadTCPResponse` 一次读取盐和固定头。原实现将盐、头和标签拆成多次写入。首响应改为预留头部后原位组帧，再一次提交，保持认证与后续流处理不变。TCP 仍可能发生短读。
 - 运行 `cargo test --locked -p chimera_server_lib --lib first_response_is_submitted_as_one_frame` 验证空、最小、普通和最大载荷；两个修复版 Release 对同一客户端各通过 24/24 次时序测试。
+
+### LESSON-20261229-001 吞吐量计时必须校验实际回传
+
+- 本地复现，Linux，`6c154a57`。给 `bench/throughput.py` 的 `measure_throughput` 输入确认字节、2 字节数据和 EOF，请求大小为 1,024 字节，旧实现仍用 1,024 字节计算下载速率。确认字节和数据合并到达时，部分下载还会发生在计时开始前。
+- 两套 Python 压测共享完整读与回显校验。回显端等下载指令后再发送，接收端按约定长度计时，内容不符或提前断开都让该轮失败。旧版数据不能直接作为新版的回归基线。
+- 验证命令为 `python3 -m unittest discover -s bench -p test_proxy_io.py`。本地 SOCKS、VLESS、VLESS REALITY 各通过三轮双向 32 MiB 回环校验，后两项使用工作流固定的 Xray 26.7.28。
