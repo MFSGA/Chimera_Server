@@ -139,7 +139,7 @@ async fn setup_routed_client_stream(
     .await
 }
 
-#[cfg(any(feature = "grpc_transport", all(test, feature = "vless-reverse")))]
+#[cfg(all(test, feature = "vless-reverse"))]
 pub(crate) async fn process_stream_with_sniffing_and_local_addr<AS>(
     stream: AS,
     server_handler: Arc<Box<dyn TcpServerHandler>>,
@@ -198,7 +198,7 @@ pub(crate) struct TcpRelayOptions {
     pub(crate) sniffing: Option<InboundSniffingConfig>,
     pub(crate) shutdown_policy: RelayShutdown,
     #[cfg(feature = "api")]
-    pub(crate) on_interrupt: Option<Box<dyn FnOnce() + Send>>,
+    pub(crate) on_interrupt: Option<Box<dyn FnOnce(super::control::Lease) + Send>>,
 }
 
 pub(crate) async fn process_stream_with_options<AS>(
@@ -301,16 +301,15 @@ where
     if let Some(lease) = lease {
         // Drop the entire forwarding future (including both streams and
         // RelayProgressReporter) before the lease signals completion.
-        return tokio::select! {
+        tokio::select! {
             biased;
-            _ = lease.interrupted() => {
-                if let Some(interrupt) = on_interrupt {
-                    interrupt();
-                }
-                Ok(())
-            }
-            result = relay => result,
-        };
+            _ = lease.interrupted() => {}
+            result = relay => return result,
+        }
+        if let Some(interrupt) = on_interrupt {
+            interrupt(lease);
+        }
+        return Ok(());
     }
     relay.await
 }

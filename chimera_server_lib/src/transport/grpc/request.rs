@@ -37,7 +37,12 @@ use crate::{
     handler::tcp::tcp_handler::TcpServerHandler,
     resolver::Resolver,
     runtime::DataPlaneRuntime,
-    session::dispatcher::process_stream_with_sniffing_and_local_addr,
+    session::{
+        dispatcher::{
+            TcpRelayOptions, process_stream_with_options, stream_connection_context,
+        },
+        policy_stream::RelayShutdown,
+    },
 };
 
 const GRPC_PIPE_CAPACITY: usize = 64 * 1024;
@@ -116,59 +121,55 @@ pub(super) async fn handle_request(
     let (handler_stream, transport_stream) = duplex(GRPC_PIPE_CAPACITY);
     let (transport_read, mut transport_write) = tokio::io::split(transport_stream);
     let timed_out = Arc::new(AtomicBool::new(false));
+    let (upload_status_tx, upload_status_rx) = mpsc::unbounded_channel();
+    let mut body = request.into_body();
+    let cancelled = timed_out.clone();
     let stream_task = tokio::spawn(async move {
-        if let Err(error) = process_stream_with_sniffing_and_local_addr(
+        // The receiver holds the interrupted lease until BOTH futures have
+        // been dropped, even if the peer never polls its response body.
+        #[cfg(feature = "api")]
+        let (end, _hold) = tokio::sync::oneshot::channel();
+        #[cfg(feature = "api")]
+        let on_interrupt = runtime.session_scope().map(|_| {
+            let cancelled = cancelled.clone();
+            Box::new(move |lease| {
+                cancelled.store(true, Ordering::Release);
+                let _ = end.send(lease);
+            }) as Box<dyn FnOnce(crate::session::control::Lease) + Send>
+        });
+        let context = stream_connection_context(&runtime, Some(logical_local_addr));
+        let relay = process_stream_with_options(
             GrpcLogicalStream(handler_stream),
             server_handler,
             resolver,
             logical_peer_addr,
-            Some(logical_local_addr),
             runtime,
-            sniffing,
-        )
-        .await
-        {
-            debug!("gRPC logical stream {logical_peer_addr} ended: {error}");
-        }
-    });
-    let stream_abort = stream_task.abort_handle();
-    let upload_stream_abort = stream_abort.clone();
-    let (upload_status_tx, upload_status_rx) = mpsc::unbounded_channel();
-    let mut body = request.into_body();
-    let upload_task = tokio::spawn(async move {
-        match decode_request_body(&mut body, &mut transport_write, multi_mode).await
-        {
-            Ok(()) => {
-                // grpc-go keeps the logical transport open after request END_STREAM;
-                // only RPC cancellation or the logical stream ending closes it.
-                futures::future::pending::<()>().await;
-            }
-            Err(error) => {
+            context,
+            TcpRelayOptions {
+                sniffing,
+                shutdown_policy: RelayShutdown::Propagate,
+                #[cfg(feature = "api")]
+                on_interrupt,
+            },
+        );
+        let upload = async move {
+            if let Err(error) =
+                decode_request_body(&mut body, &mut transport_write, multi_mode)
+                    .await
+            {
                 debug!("gRPC upload decode failed: {error}");
                 if let Some(status) = grpc_upload_status_from_error(&error) {
                     let _ = upload_status_tx.send(status);
                 }
-                upload_stream_abort.abort();
+                return;
             }
-        }
-    });
-    let upload_abort = upload_task.abort_handle();
-    let deadline_abort = grpc_deadline.map(|deadline| {
-        let upload_abort = upload_abort.clone();
-        let stream_abort = stream_abort.clone();
-        let timed_out = timed_out.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            timed_out.store(true, Ordering::Release);
-            upload_abort.abort();
-            stream_abort.abort();
-        })
-        .abort_handle()
+            // Request END_STREAM alone does not close grpc-go's stream.
+            futures::future::pending::<()>().await;
+        };
+        run_rpc(relay, upload, grpc_deadline, cancelled).await;
     });
     let task_guard = GrpcStreamTaskGuard {
-        upload_abort,
-        stream_abort,
-        deadline_abort,
+        stream_abort: stream_task.abort_handle(),
     };
 
     Ok(grpc_stream_response(
@@ -563,19 +564,34 @@ async fn decode_request_body(
     Ok(())
 }
 
+/// A logical RPC owns both directions. A flow-controlled response body
+/// must not keep a detached decoder, deadline timer or upload pipe alive.
+pub(super) async fn run_rpc(
+    relay: impl Future<Output = io::Result<()>>,
+    upload: impl Future<Output = ()>,
+    deadline: Option<tokio::time::Instant>,
+    cancelled: Arc<AtomicBool>,
+) {
+    tokio::select! {
+        biased;
+        _ = async {
+            if let Some(t) = deadline {tokio::time::sleep_until(t).await}
+            else {futures::future::pending().await}
+        } => cancelled.store(true, Ordering::Release),
+        result = relay => {
+            if let Err(error)=result {debug!("gRPC logical stream ended: {error}");}
+        }
+        _ = upload => {}
+    }
+}
+
 pub(super) struct GrpcStreamTaskGuard {
-    pub(super) upload_abort: AbortHandle,
     pub(super) stream_abort: AbortHandle,
-    pub(super) deadline_abort: Option<AbortHandle>,
 }
 
 impl Drop for GrpcStreamTaskGuard {
     fn drop(&mut self) {
-        self.upload_abort.abort();
         self.stream_abort.abort();
-        if let Some(deadline_abort) = &self.deadline_abort {
-            deadline_abort.abort();
-        }
     }
 }
 

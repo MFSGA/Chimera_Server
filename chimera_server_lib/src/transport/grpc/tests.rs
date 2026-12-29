@@ -727,15 +727,18 @@ async fn grpc_success_metadata_matches_xray_v26_2_6() {
 async fn dropping_grpc_response_aborts_logical_stream_tasks() {
     let (transport_stream, _handler_stream) = tokio::io::duplex(64);
     let (transport_read, _transport_write) = tokio::io::split(transport_stream);
-    let upload_task = tokio::spawn(futures::future::pending::<()>());
-    let stream_task = tokio::spawn(futures::future::pending::<()>());
-    let upload_abort = upload_task.abort_handle();
+    let (upload, mut dropped) = tokio::sync::oneshot::channel::<()>();
+    let stream_task = tokio::spawn(super::request::run_rpc(
+        futures::future::pending(),
+        async move {
+            let _guard = upload;
+            futures::future::pending().await
+        },
+        None,
+        Arc::new(AtomicBool::new(false)),
+    ));
     let stream_abort = stream_task.abort_handle();
-    let guard = GrpcStreamTaskGuard {
-        upload_abort,
-        stream_abort,
-        deadline_abort: None,
-    };
+    let guard = GrpcStreamTaskGuard { stream_abort };
 
     let response = grpc_stream_response(
         transport_read,
@@ -746,18 +749,45 @@ async fn dropping_grpc_response_aborts_logical_stream_tasks() {
     );
     drop(response);
 
-    assert!(
-        upload_task
-            .await
-            .expect_err("upload task must be aborted")
-            .is_cancelled()
-    );
+    assert!((&mut dropped).await.is_err());
     assert!(
         stream_task
             .await
             .expect_err("logical stream task must be aborted")
             .is_cancelled()
     );
+}
+
+#[tokio::test]
+async fn managed_rpc_cancellation_releases_upload_without_polling_body() {
+    use std::sync::atomic::Ordering;
+    let (transport, mut handler) = tokio::io::duplex(64);
+    let (reader, writer) = tokio::io::split(transport);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let response =
+        grpc_stream_response(reader, false, cancelled.clone(), None, None);
+    handler.write_all(b"queued").await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let signal = cancelled.clone();
+    super::request::run_rpc(
+        async move {
+            tokio::task::yield_now().await;
+            signal.store(true, Ordering::Release);
+            Ok(())
+        },
+        async move {
+            let _guard = (tx, writer);
+            futures::future::pending().await
+        },
+        None,
+        cancelled,
+    )
+    .await;
+    assert!(rx.await.is_err());
+    let frame = http_body_util::BodyExt::frame(&mut response.into_body())
+        .await
+        .unwrap();
+    assert_eq!(frame.unwrap_err().reason(), Some(h2::Reason::CANCEL));
 }
 
 #[tokio::test]

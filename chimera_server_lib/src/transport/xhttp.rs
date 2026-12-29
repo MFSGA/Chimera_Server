@@ -971,14 +971,14 @@ fn spawn_handler_stream(
     let on_interrupt = runtime.session_scope().map(|_| {
         let stream = shutdown.clone();
         let split = cleanup.map(SessionCleanupGuard::interrupter);
-        Box::new(move || {
+        Box::new(move |_lease| {
             // Never cancel the listener or HTTP/2 carrier. Release split
             // uploads even if the peer has stopped polling the downlink.
             if let Some(close) = split {
                 close();
             }
             stream.cancel();
-        }) as Box<dyn FnOnce() + Send>
+        }) as Box<dyn FnOnce(crate::session::control::Lease) + Send>
     });
     let _ = runtime.spawn_inbound_connection(async move {
         tokio::select! {
