@@ -5,6 +5,7 @@ mod logger;
 mod observatory;
 mod routing;
 mod server;
+mod sessions;
 mod stats;
 mod user_domain;
 

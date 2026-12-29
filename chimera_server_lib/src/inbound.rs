@@ -172,7 +172,7 @@ impl InboundManager {
             .map(InboundInstance::config_view)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "api"))]
     pub(crate) fn generation(&self, tag: &str) -> Option<u64> {
         self.state
             .read()
