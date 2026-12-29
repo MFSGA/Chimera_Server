@@ -566,3 +566,58 @@ async fn cancelled_packet_queues_one_end_even_with_no_data_permits() {
     assert_eq!(frame.metadata.status, SessionStatus::End);
     assert!(rx.try_recv().is_err());
 }
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn revocation_releases_blocked_tcp_route_without_shared_mux_shutdown() {
+    use crate::session::{control::Index, udp::OWNER};
+    let (worker, mut peer) = worker_with_peer(12, 65536, SessionLimits::default());
+    worker.control_session_became_active().unwrap();
+    let index = Index::default();
+    let scope =
+        index.attach("panel", 1, "vless", std::collections::HashSet::from([1]));
+    let owner = Arc::new(scope.handshake().register("panel", "vless", "1").unwrap());
+    let mut a = OWNER
+        .scope(owner, async {
+            worker.open_tcp_session(target(80), None, None).unwrap()
+        })
+        .await;
+    let mut b = worker.open_tcp_session(target(81), None, None).unwrap();
+    timeout(Duration::from_secs(2), async {
+        a.write_all(b"first").await.unwrap();
+        let id = read_frame(&mut peer).await.unwrap().metadata.session_id;
+        let frame = |id| MuxFrame {
+            metadata: FrameMetadata {
+                session_id: id,
+                status: SessionStatus::Keep,
+                option: FrameOption::default().with_data(),
+                target: None,
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: Bytes::from(vec![0x55; 4096]),
+        };
+        for _ in 0..6 {
+            write_remote_frame(&mut peer, frame(id)).await;
+        }
+        tokio::task::yield_now().await;
+        let (_, selected) = scope.revoke(1);
+        assert_eq!(selected.len(), 1);
+        let end = read_frame(&mut peer).await.unwrap();
+        assert_eq!(end.metadata.session_id, id);
+        assert_eq!(end.metadata.status, SessionStatus::End);
+        assert!(!end.metadata.option.has_half_close());
+        while !index.select(&[1]).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(worker.active_connections(), 1);
+        b.write_all(b"remaining").await.unwrap();
+        let next = read_frame(&mut peer).await.unwrap();
+        assert_ne!(next.metadata.session_id, id);
+        write_remote_frame(&mut peer, frame(next.metadata.session_id)).await;
+        assert_eq!(b.read_u8().await.unwrap(), 0x55);
+    })
+    .await
+    .unwrap();
+}

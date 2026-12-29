@@ -289,12 +289,6 @@ where
         #[cfg(feature = "api")]
         on_interrupt,
     } = options;
-    #[cfg(feature = "api")]
-    let owns_udp = matches!(
-        &outcome,
-        TcpServerSetupOutcome::SessionBasedUdp { .. }
-            | TcpServerSetupOutcome::MultiDirectionalUdp { .. }
-    );
     let relay = forward(
         outcome,
         resolver,
@@ -309,12 +303,7 @@ where
         // Drop the entire forwarding future (including both streams and
         // RelayProgressReporter) before the lease signals completion.
         let lease = Arc::new(lease);
-        let owned = async {
-            if owns_udp {
-                return super::udp::OWNER.scope(Arc::clone(&lease), relay).await;
-            }
-            relay.await
-        };
+        let owned = super::udp::OWNER.scope(Arc::clone(&lease), relay);
         tokio::select! {
             biased;
             _ = lease.interrupted() => {}

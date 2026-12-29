@@ -15,11 +15,25 @@ use crate::async_stream::{AsyncPing, AsyncStream};
 #[derive(Debug)]
 pub(crate) struct ReverseSessionStream {
     inner: DuplexStream,
+    _cancel: Option<tokio_util::sync::DropGuard>,
 }
 
 impl ReverseSessionStream {
     pub(crate) fn new(inner: DuplexStream) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            _cancel: None,
+        }
+    }
+
+    pub(super) fn routed(
+        inner: DuplexStream,
+        token: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        Self {
+            inner,
+            _cancel: Some(token.drop_guard()),
+        }
     }
 }
 

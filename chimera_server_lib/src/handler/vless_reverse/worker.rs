@@ -387,6 +387,7 @@ impl MuxClientWorker {
         source: Option<Destination>,
         local: Option<Destination>,
     ) -> std::io::Result<ReverseSessionStream> {
+        let end = self.outbound.reserve_end()?;
         let session_id = self.core.allocate_session()?;
         let (application, worker_side) = duplex(SESSION_DUPLEX_CAPACITY);
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_FRAME_CAPACITY);
@@ -403,8 +404,12 @@ impl MuxClientWorker {
             }
         }
 
+        let cancelled = self.cancellation.child_token();
         let task = tokio::spawn(run_tcp_session(
             session_id,
+            end,
+            #[cfg(feature = "api")]
+            crate::session::udp::OWNER.try_with(Arc::clone).ok(),
             worker_side,
             target,
             source,
@@ -413,11 +418,11 @@ impl MuxClientWorker {
             self.outbound.clone(),
             self.sessions.clone(),
             self.core.clone(),
-            self.cancellation.clone(),
+            cancelled.clone(),
         ));
         track_task(&self.tasks, task);
 
-        Ok(ReverseSessionStream::new(application))
+        Ok(ReverseSessionStream::routed(application, cancelled))
     }
 
     pub(crate) fn close(&self) {
@@ -605,6 +610,8 @@ async fn run_physical_reader<R>(
 #[allow(clippy::too_many_arguments)]
 async fn run_tcp_session(
     session_id: u16,
+    mut end: EndSlot,
+    #[cfg(feature = "api")] owner: Option<Arc<crate::session::control::Lease>>,
     stream: DuplexStream,
     target: Destination,
     source: Option<Destination>,
@@ -618,92 +625,113 @@ async fn run_tcp_session(
     let (mut uplink, mut downlink) = split(stream);
     let mut buffer = vec![0u8; STREAM_CHUNK_SIZE];
     let mut first = true;
-    let mut uplink_open = true;
-    let mut downlink_open = true;
+    // Cover writes blocked on either a slow application or a shared
+    // physical writer. A directional FIN still keeps the other half live.
+    let cancelled = async {
+        #[cfg(feature = "api")]
+        if let Some(owner) = &owner {
+            return tokio::select! {
+                _=owner.interrupted()=>(),
+                _=cancellation.cancelled()=>(),
+            };
+        }
+        cancellation.cancelled().await
+    };
+    let relay = async {
+        let mut uplink_open = true;
+        let mut downlink_open = true;
 
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            event = inbound.recv(), if downlink_open => {
-                match event {
-                    Some(InboundEvent::Data { payload, .. }) => {
-                        if downlink.write_all(&payload).await.is_err() {
+        loop {
+            tokio::select! {
+                biased;
+                event = inbound.recv(), if downlink_open => {
+                    match event {
+                        Some(InboundEvent::Data { payload, .. }) => {
+                            if downlink.write_all(&payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(InboundEvent::HalfClose) => {
+                            let _ = downlink.shutdown().await;
+                            downlink_open = false;
+                            if !uplink_open {
+                                break;
+                            }
+                        }
+                        Some(InboundEvent::End) | None => {
+                            let _ = downlink.shutdown().await;
                             break;
                         }
-                    }
-                    Some(InboundEvent::HalfClose) => {
-                        let _ = downlink.shutdown().await;
-                        downlink_open = false;
-                        if !uplink_open {
-                            break;
-                        }
-                    }
-                    Some(InboundEvent::End) | None => {
-                        let _ = downlink.shutdown().await;
-                        break;
                     }
                 }
-            }
-            read = uplink.read(&mut buffer), if uplink_open => {
-                match read {
-                    Ok(0) => {
-                        if first
-                            && send_stream_frame(
+                read = uplink.read(&mut buffer), if uplink_open => {
+                    match read {
+                        Ok(0) => {
+                            if first
+                                && send_stream_frame(
+                                    session_id,
+                                    SessionStatus::New,
+                                    FrameOption::default(),
+                                    Some(target.clone()),
+                                    source.clone(),
+                                    local.clone(),
+                                    Bytes::new(),
+                                    &outbound,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            first=false;
+                            if send_half_close_frame(session_id, &outbound).await.is_err() {
+                                break;
+                            }
+                            uplink_open = false;
+                            if !downlink_open {
+                                break;
+                            }
+                        }
+                        Ok(size) => {
+                            let status = if first {
+                                SessionStatus::New
+                            } else {
+                                SessionStatus::Keep
+                            };
+                            let frame_target = first.then(|| target.clone());
+                            let frame_source = first.then(|| source.clone()).flatten();
+                            let frame_local = first.then(|| local.clone()).flatten();
+                            if send_stream_frame(
                                 session_id,
-                                SessionStatus::New,
-                                FrameOption::default(),
-                                Some(target.clone()),
-                                source.clone(),
-                                local.clone(),
-                                Bytes::new(),
+                                status,
+                                FrameOption::default().with_data(),
+                                frame_target,
+                                frame_source,
+                                frame_local,
+                                Bytes::copy_from_slice(&buffer[..size]),
                                 &outbound,
                             )
                             .await
                             .is_err()
-                        {
-                            break;
+                            {
+                                break;
+                            }
+                            first = false;
                         }
-                        if send_half_close_frame(session_id, &outbound).await.is_err() {
-                            break;
-                        }
-                        uplink_open = false;
-                        if !downlink_open {
-                            break;
-                        }
+                        Err(_) => break,
                     }
-                    Ok(size) => {
-                        let status = if first {
-                            SessionStatus::New
-                        } else {
-                            SessionStatus::Keep
-                        };
-                        let frame_target = first.then(|| target.clone());
-                        let frame_source = first.then(|| source.clone()).flatten();
-                        let frame_local = first.then(|| local.clone()).flatten();
-                        if send_stream_frame(
-                            session_id,
-                            status,
-                            FrameOption::default().with_data(),
-                            frame_target,
-                            frame_source,
-                            frame_local,
-                            Bytes::copy_from_slice(&buffer[..size]),
-                            &outbound,
-                        )
-                        .await
-                        .is_err()
-                        {
-                            break;
-                        }
-                        first = false;
-                    }
-                    Err(_) => break,
                 }
             }
         }
+    };
+    let interrupted = tokio::select! {
+        biased;
+        _=cancelled=>true,
+        _=relay=>false,
+    };
+    if interrupted && !first && core.phase() != WorkerPhase::Closed {
+        let _ = end.close(session_id);
     }
-
     sessions
         .lock()
         .expect("Reverse routes lock poisoned")
