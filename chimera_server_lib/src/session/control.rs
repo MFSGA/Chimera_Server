@@ -8,6 +8,8 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod operations;
+
 pub(crate) fn panel_id(value: &str) -> Option<u64> {
     if value.is_empty()
         || value.starts_with('0')

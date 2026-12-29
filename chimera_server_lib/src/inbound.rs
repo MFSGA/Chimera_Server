@@ -72,7 +72,7 @@ struct InboundInstance {
 
 mod identity;
 #[cfg(feature = "api")]
-mod managed;
+pub(crate) mod managed;
 
 #[cfg(feature = "vless")]
 use identity::VlessUserStore;

@@ -14,6 +14,7 @@ use {crate::session::control::panel_id, std::collections::HashSet};
 #[derive(Debug, Default)]
 pub(crate) struct Panel {
     pub index: Index,
+    pub history: crate::session::control::operations::History,
     pub scopes: BTreeMap<String, Option<Scope>>,
     pub writes: tokio::sync::Mutex<()>,
 }
