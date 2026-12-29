@@ -46,7 +46,6 @@ enum InboundEvent {
         target: Option<NetLocation>,
     },
     HalfClose,
-    End,
 }
 
 pub(crate) struct BridgeUdpRequest {
@@ -73,7 +72,28 @@ pub(crate) struct BridgeDispatchContext {
     pub(crate) site_to_site: Option<super::site_policy::SiteToSitePolicy>,
 }
 
-type SessionRoutes = Arc<Mutex<HashMap<u16, mpsc::Sender<InboundEvent>>>>;
+type SessionRoutes = Arc<Mutex<HashMap<u16, BridgeRoute>>>;
+
+#[derive(Clone)]
+struct BridgeRoute {
+    tx: mpsc::Sender<InboundEvent>,
+    stop: CancellationToken,
+}
+
+impl BridgeRoute {
+    async fn send(&self, event: InboundEvent) -> Result<(), ()> {
+        // Preserve transient backpressure, but bound how long one blocked
+        // target can hold the shared physical reader ahead of a full END.
+        match tokio::time::timeout(Duration::from_secs(1), self.tx.send(event)).await
+        {
+            Ok(Ok(())) => Ok(()),
+            _ => {
+                self.stop.cancel();
+                Err(())
+            }
+        }
+    }
+}
 
 #[async_trait]
 pub(crate) trait BridgeTcpDispatcher: Send + Sync {
@@ -302,7 +322,7 @@ async fn run_physical_reader<R>(
                     )
                     .await
                 } else {
-                    end_session(frame.metadata.session_id, &sessions).await;
+                    end_session(frame.metadata.session_id, &sessions);
                     Ok(())
                 }
             }
@@ -425,12 +445,19 @@ async fn handle_new_tcp(
         .open_tcp(reverse_tag, target, source, local, context)
         .await?;
 
+    let cancellation = cancellation.child_token();
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_FRAME_CAPACITY);
     let route = inbound_tx.downgrade();
     sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned")
-        .insert(frame.metadata.session_id, inbound_tx);
+        .insert(
+            frame.metadata.session_id,
+            BridgeRoute {
+                tx: inbound_tx,
+                stop: cancellation.clone(),
+            },
+        );
     session_count.fetch_add(1, Ordering::Relaxed);
     let task = tokio::spawn(run_tcp_session(
         frame.metadata.session_id,
@@ -514,24 +541,39 @@ async fn handle_new_udp(
     let session = dispatcher
         .open_udp(reverse_tag, source, local, context)
         .await?;
+    let cancellation = cancellation.child_token();
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_FRAME_CAPACITY);
+    let route = inbound_tx.downgrade();
     sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned")
-        .insert(frame.metadata.session_id, inbound_tx);
+        .insert(
+            frame.metadata.session_id,
+            BridgeRoute {
+                tx: inbound_tx,
+                stop: cancellation.clone(),
+            },
+        );
     session_count.fetch_add(1, Ordering::Relaxed);
-    let task = tokio::spawn(run_udp_session(
-        frame.metadata.session_id,
+    let session_id = frame.metadata.session_id;
+    let relay = run_udp_session(
+        session_id,
         target.location.clone(),
         frame.payload,
         session,
         inbound_rx,
         outbound,
-        sessions,
-        cancellation,
         site_to_site,
         session_permit,
-    ));
+    );
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {}
+            _ = relay => {}
+        }
+        remove_current_route(session_id, &sessions, route);
+    });
     track_task(&tasks, task);
     Ok(())
 }
@@ -553,8 +595,6 @@ async fn run_udp_session(
     mut session: BridgeUdpSession,
     mut inbound: mpsc::Receiver<InboundEvent>,
     outbound: mpsc::Sender<Bytes>,
-    sessions: SessionRoutes,
-    cancellation: CancellationToken,
     site_to_site: Option<super::site_policy::SiteToSitePolicy>,
     _session_permit: Option<OwnedSemaphorePermit>,
 ) {
@@ -564,10 +604,6 @@ async fn run_udp_session(
                 Ok(target) => target,
                 Err(_) => {
                     let _ = send_end_frame(session_id, true, &outbound).await;
-                    sessions
-                        .lock()
-                        .expect("Reverse Bridge routes lock poisoned")
-                        .remove(&session_id);
                     return;
                 }
             },
@@ -583,10 +619,6 @@ async fn run_udp_session(
             .is_err()
         {
             let _ = send_end_frame(session_id, true, &outbound).await;
-            sessions
-                .lock()
-                .expect("Reverse Bridge routes lock poisoned")
-                .remove(&session_id);
             return;
         }
     }
@@ -594,7 +626,6 @@ async fn run_udp_session(
     loop {
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => break,
             event = inbound.recv() => {
                 match event {
                     Some(InboundEvent::Data { payload, target: override_target }) => {
@@ -624,7 +655,7 @@ async fn run_udp_session(
                             break;
                         }
                     }
-                    Some(InboundEvent::HalfClose | InboundEvent::End) | None => break,
+                    Some(InboundEvent::HalfClose) | None => break,
                 }
             }
             response = session.responses.recv() => {
@@ -665,10 +696,6 @@ async fn run_udp_session(
             }
         }
     }
-    sessions
-        .lock()
-        .expect("Reverse Bridge routes lock poisoned")
-        .remove(&session_id);
 }
 
 async fn run_idle_monitor(
@@ -745,13 +772,14 @@ async fn forward_keep(
     }
 }
 
-async fn end_session(session_id: u16, sessions: &SessionRoutes) {
+fn end_session(session_id: u16, sessions: &SessionRoutes) {
     let route = sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned")
         .remove(&session_id);
     if let Some(route) = route {
-        let _ = route.send(InboundEvent::End).await;
+        // END must interrupt blocked I/O even when the data FIFO is full.
+        route.stop.cancel();
     }
 }
 
@@ -818,7 +846,7 @@ async fn run_tcp_session(
                     remote_write.shutdown().await?;
                     return Ok::<_, std::io::Error>(Some(inbound));
                 }
-                Some(InboundEvent::End) | None => {
+                None => {
                     let _ = remote_write.shutdown().await;
                     return Ok(None);
                 }
@@ -857,7 +885,7 @@ async fn run_tcp_session(
                         result = &mut from_target => return result,
                         event = remaining.recv() => match event {
                             Some(InboundEvent::HalfClose) => continue,
-                            Some(InboundEvent::End) | None => return Ok(()),
+                            None => return Ok(()),
                             Some(InboundEvent::Data { .. }) => return Err(
                                 std::io::ErrorKind::InvalidData.into()
                             ),
@@ -878,15 +906,22 @@ async fn run_tcp_session(
         _ = cancellation.cancelled() => {}
         _ = finish => {}
     }
+    remove_current_route(session_id, &sessions, route);
+}
+
+fn remove_current_route(
+    session_id: u16,
+    sessions: &SessionRoutes,
+    route: mpsc::WeakSender<InboundEvent>,
+) {
     // END removes the old route immediately. The peer can already have
     // reused the same logical ID while this task was finishing.
     let mut routes = sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned");
-    if routes
-        .get(&session_id)
-        .is_some_and(|tx| route.upgrade().is_some_and(|old| old.same_channel(tx)))
-    {
+    if routes.get(&session_id).is_some_and(|tx| {
+        route.upgrade().is_some_and(|old| old.same_channel(&tx.tx))
+    }) {
         routes.remove(&session_id);
     }
 }

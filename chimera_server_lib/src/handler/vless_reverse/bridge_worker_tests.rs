@@ -609,6 +609,71 @@ impl BridgeTcpDispatcher for FinalResponseDispatcher {
     }
 }
 
+fn test_route(tx: mpsc::Sender<super::InboundEvent>) -> super::BridgeRoute {
+    super::BridgeRoute {
+        tx,
+        stop: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
+    let (portal_wire, bridge_wire) = duplex(64 * 1024);
+    let (local, mut blocked_target) = duplex(1);
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(bridge_wire)),
+        "bridge-in".into(),
+        Arc::new(FakeDispatcher::new(local)),
+    );
+    let portal = MuxClientWorker::new(
+        42,
+        Box::new(ReverseSessionStream::new(portal_wire)),
+        SessionLimits::default(),
+    );
+    portal.control_session_became_active().unwrap();
+    timeout(Duration::from_secs(2), async {
+        let mut a = portal
+            .open_tcp_session(tcp_destination(Ipv4Addr::LOCALHOST, 8080), None, None)
+            .unwrap();
+        a.write_all(b"blocked initial request").await.unwrap();
+        assert_eq!(blocked_target.read_u8().await.unwrap(), b'b');
+        let tx = bridge
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .tx
+            .clone();
+        for _ in 0..super::INBOUND_FRAME_CAPACITY {
+            tx.try_send(super::InboundEvent::Data {
+                payload: Bytes::from_static(b"unconsumed"),
+                target: None,
+            })
+            .unwrap();
+        }
+        let mut b = portal
+            .open_packet_session(
+                udp_destination(Ipv4Addr::LOCALHOST, 5300),
+                None,
+                None,
+            )
+            .unwrap();
+        b.send(Bytes::from_static(b"first"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"first".as_slice());
+        assert_eq!(bridge.active_connections(), 2);
+        drop(a);
+        tx.closed().await;
+        assert_eq!(bridge.active_connections(), 1);
+        b.send(Bytes::from_static(b"survivor"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"survivor".as_slice());
+        assert!(bridge.is_active());
+    })
+    .await
+    .expect("full END must bypass the data FIFO");
+}
+
 #[tokio::test]
 async fn mux_server_keeps_physical_worker_alive_for_closed_logical_routes() {
     let (portal_wire, bridge_wire) = duplex(64 * 1024);
@@ -628,7 +693,7 @@ async fn mux_server_keeps_physical_worker_alive_for_closed_logical_routes() {
             .sessions
             .lock()
             .expect("Reverse Bridge routes lock poisoned")
-            .insert(session_id, closed_route);
+            .insert(session_id, test_route(closed_route));
         let (status, option, payload) = match session_id {
             80 => (
                 SessionStatus::End,
@@ -713,7 +778,7 @@ async fn bridge_tcp_drains_responses_while_target_write_is_blocked() {
         let (tx, rx) = mpsc::channel(2);
         let (outbound, mut frames) = mpsc::channel(1);
         let sessions = super::SessionRoutes::default();
-        sessions.lock().unwrap().insert(1, tx.clone());
+        sessions.lock().unwrap().insert(1, test_route(tx.clone()));
         let request = Bytes::from_static(b"request");
         let first = if initial {
             request.clone()
@@ -774,7 +839,7 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
     let (tx, rx) = mpsc::channel(2);
     let (outbound, mut frames) = mpsc::channel(1);
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let slots = Arc::new(Semaphore::new(1));
     let relay = super::run_tcp_session(
         1,
@@ -784,7 +849,7 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
         tx.downgrade(),
         outbound,
         sessions.clone(),
-        tokio_util::sync::CancellationToken::new(),
+        sessions.lock().unwrap()[&1].stop.clone(),
         Some(slots.clone().try_acquire_owned().unwrap()),
     );
     tokio::pin!(relay);
@@ -794,12 +859,15 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
     assert_eq!(slots.available_permits(), 0);
     tx.try_send(super::InboundEvent::HalfClose).unwrap();
     assert!(futures::poll!(&mut relay).is_pending());
-    super::end_session(1, &sessions).await;
+    super::end_session(1, &sessions);
     let (replacement, _rx) = mpsc::channel(1);
-    sessions.lock().unwrap().insert(1, replacement.clone());
+    sessions
+        .lock()
+        .unwrap()
+        .insert(1, test_route(replacement.clone()));
     timeout(Duration::from_secs(2), &mut relay).await.unwrap();
     assert_eq!(slots.available_permits(), 1);
-    assert!(sessions.lock().unwrap()[&1].same_channel(&replacement));
+    assert!(sessions.lock().unwrap()[&1].tx.same_channel(&replacement));
     assert!(frames.try_recv().is_err());
 }
 
@@ -810,7 +878,7 @@ async fn bridge_tcp_cancellation_interrupts_blocked_target_and_mux_writes() {
     let (outbound, _frames) = mpsc::channel(1);
     outbound.try_send(Bytes::new()).unwrap();
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let cancellation = tokio_util::sync::CancellationToken::new();
     target.write_all(b"r").await.unwrap();
     let relay = super::run_tcp_session(
@@ -840,7 +908,7 @@ async fn bridge_tcp_failed_keep_reports_error_end() {
     let (tx, rx) = mpsc::channel(1);
     let (outbound, mut frames) = mpsc::channel(2);
     let sessions = super::SessionRoutes::default();
-    sessions.lock().unwrap().insert(1, tx.clone());
+    sessions.lock().unwrap().insert(1, test_route(tx.clone()));
     let relay = super::run_tcp_session(
         1,
         Box::new(ReverseSessionStream::new(stream)),
