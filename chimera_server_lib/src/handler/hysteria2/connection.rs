@@ -442,6 +442,21 @@ where
     }
 }
 
+#[cfg(feature = "api")]
+async fn guard_auth_response(
+    lease: Option<&crate::session::control::Lease>,
+    send: impl Future<Output = std::io::Result<()>>,
+) -> std::io::Result<()> {
+    let Some(lease) = lease else {
+        return send.await;
+    };
+    tokio::select! {
+        biased;
+        _ = lease.interrupted() => Err(Error::new(ErrorKind::Interrupted, "session ended")),
+        result = send => result,
+    }
+}
+
 async fn auth_hysteria2_connection(
     h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
     config: &Hysteria2ServerConfig,
@@ -506,18 +521,20 @@ async fn auth_hysteria2_connection(
                         );
                         tx_bps.store(congestion_tx, Ordering::Relaxed);
                         debug!(status = SUCCESS_STATUS, "hysteria2 auth accepted");
-                        send_auth_success(
+                        let send = send_auth_success(
                             &mut stream,
                             config.udp_enabled,
                             response_rx,
                             response_rx_auto,
                             config.xray_compat,
-                        )
-                        .await
-                        .map_err(|err| {
-                            Error::other(format!(
-                                "hysteria2 auth response failed: {err}"
-                            ))
+                        );
+                        #[cfg(feature = "api")]
+                        let send = guard_auth_response(lease.as_deref(), send);
+                        send.await.map_err(|err| {
+                            Error::new(
+                                err.kind(),
+                                format!("hysteria2 auth response failed: {err}"),
+                            )
                         })?;
                         debug!("hysteria2 auth response finished");
                         return Ok(AuthContext {
