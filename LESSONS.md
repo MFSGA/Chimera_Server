@@ -563,3 +563,8 @@
 - 2026-12-29 UTC，Linux 本地隔离网络。旧节点管理链路按在线地址清理连接。A 与 B 共用地址、各有两条 VLESS 长连接时，手动断开 A 返回成功，实际四条旧流全部退出。新建连接仍然可用。共享地址无法证明连接归属。
 - `e56992e` 及前置提交将已认证身份绑定到入站代次和授权代次，按逻辑流发信号，以最后一个持有者退出作为完成条件。调用端也必须停用按地址回退。单独更新服务端仍无法阻止旧管理端按地址断开连接。
 - 预防和验证可运行 `cargo test --locked -p chimera_server_lib --lib session::control` 和 `cargo test --locked -p chimera_server_lib --lib vless_reverse`。配合新版 rnode 和 Backend，用 Xray 26.12.22 与本地客户端保持同地址的四条流，检查 A 的已选流退出、B 的原流继续收发，再验证 A 可重连。另测同一 HTTP/2 连接复用、移出一个入站及换密。以上均已在本地通过。
+
+### LESSON-20261230-002 保留授权与对照版本
+
+- `10210cc` 前，Shadowsocks 别名用入站解析器能成功启动，但 gRPC 查询返回的算法编号是 0，预期为 5。节点据此可能将保留用户误判为换密。查询现已复用入站解析器。回归用例为 `cargo test --locked -p chimera_server_lib --lib shadowsocks_query_preserves_accepted_method_aliases`。
+- 旧对照把 Xray 绑定失败保留标签、移除入站后保留旧隧道视为固定行为。用自行编译的 v26.12.22 实测两项失败，核对上游 `2e4c13d8` 和 `760df396` 后，`38dda7c` 按版本严格断言两处变化，独立保留 Chimera 对非受管隧道的断言。设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1`，8 项通过。

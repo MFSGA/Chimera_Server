@@ -109,9 +109,21 @@ Linux, debug profile, Rust 1.101.0. Run `cargo fmt --all -- --check`,
 `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`,
 `cargo test --locked -p chimera_server_lib --lib` and set `XRAY_BIN` for
 `cargo test --locked -p chimera_server_app --test xhttp_half_close_e2e`.
-At `e56992e` the library passed 1,417 tests with four ignored and the XHTTP
-suite passed four using a source build of Xray v26.12.22. This local comparison
-does not move the repository reference. No production or WAN checks.
+At `38dda7c` the library passed 1,418 tests with four manual performance
+probes ignored. The XHTTP suite passed four using Xray v26.12.22 built
+from source. The `grpc_all_interfaces_e2e` and `grpc_external_integration`
+targets passed 29 and 3 tests respectively. Run the additional comparison
+with `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1`
+and the same `XRAY_BIN`. All eight tests passed. Its internal comparison
+report includes two skipped and two informational rows.
+
+Retained Shadowsocks methods use the same alias parser as the inbound.
+Otherwise an unchanged grant can appear to have a different cipher and
+be removed on refresh. The Xray comparison distinguishes failed listener
+publication since v26.11.9 and accepted SOCKS tunnel teardown since
+v26.12.22. Chimera rolls back a failed bind and keeps an already accepted
+unmanaged SOCKS tunnel alive after listener removal. The managed grant
+rules above remain separate. No reference pin, production or WAN changes.
 
 Before downgrading, stop new commands and remove both settings from the
 generator. Keep the node's user-by-address fallback disabled. A full core
