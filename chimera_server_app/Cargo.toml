@@ -41,6 +41,8 @@ freedom-firewall = ["chimera_server_lib/freedom-firewall"]
 freedom-default-policy = ["chimera_server_lib/freedom-default-policy"]
 freedom-protection = ["freedom-firewall", "freedom-default-policy"]
 traffic = ["chimera_server_lib/traffic"]
+# Linux only. Keep out of the normal and performance presets.
+process-routing = ["chimera_server_lib/process-routing"]
 api = ["chimera_server_lib/api"]
 monitoring = ["chimera_server_lib/monitoring"]
 remote-config = ["chimera_server_lib/remote-config"]

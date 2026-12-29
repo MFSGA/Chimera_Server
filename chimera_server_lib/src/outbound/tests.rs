@@ -5468,7 +5468,7 @@ async fn tcp_outbound_records_failed_observation() {
     assert!(!status.last_error_reason.is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "process-routing", target_os = "linux"))]
 #[tokio::test]
 async fn tcp_outbound_routes_by_local_process() {
     let inbound_listener = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -52,7 +52,7 @@ pub struct RuleConfig {
     pub local_ip: Vec<String>,
     #[serde(default)]
     pub local_port: PortListConfig,
-    #[serde(default, deserialize_with = "deserialize_string_list")]
+    #[serde(default, deserialize_with = "deserialize_process_list")]
     pub process: Vec<String>,
     #[serde(default)]
     pub webhook: Option<WebhookRuleConfig>,
@@ -208,6 +208,25 @@ fn deserialize_string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Er
 where
     D: serde::Deserializer<'de>,
 {
+    deserialize_csv_list(deserializer, false)
+}
+
+fn deserialize_process_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // Keep explicit blanks distinguishable from an omitted process condition.
+    // Dropping the last entry could silently broaden a mixed routing rule.
+    deserialize_csv_list(deserializer, true)
+}
+
+fn deserialize_csv_list<'de, D>(
+    deserializer: D,
+    keep_empty: bool,
+) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum OneOrManyStrings {
@@ -215,23 +234,26 @@ where
         Many(Vec<String>),
     }
 
+    let mut result = Vec::new();
+    let mut append = |value: &str| {
+        result.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| keep_empty || !value.is_empty())
+                .map(ToOwned::to_owned),
+        );
+    };
     match Option::<OneOrManyStrings>::deserialize(deserializer)? {
-        None => Ok(Vec::new()),
-        Some(OneOrManyStrings::One(value)) => Ok(split_csv_values(&value)),
-        Some(OneOrManyStrings::Many(values)) => Ok(values
-            .into_iter()
-            .flat_map(|value| split_csv_values(&value))
-            .collect()),
+        None => {}
+        Some(OneOrManyStrings::One(value)) => append(&value),
+        Some(OneOrManyStrings::Many(values)) => {
+            for value in values {
+                append(&value);
+            }
+        }
     }
-}
-
-fn split_csv_values(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    Ok(result)
 }
 
 #[cfg(test)]

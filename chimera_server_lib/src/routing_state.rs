@@ -17,6 +17,28 @@ pub(crate) use balancer::BalancerTargetMap;
 use balancer::*;
 use rule::*;
 
+/// Validate before publishing a new routing table. A missing condition would
+/// silently widen a rule that also matches a user, domain or inbound.
+pub(crate) fn validate_process_condition(
+    values: &[String],
+) -> Result<(), &'static str> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    if !cfg!(feature = "process-routing") {
+        return Err(
+            "routing.rules[].process is disabled (requires the \"process-routing\" feature)",
+        );
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("routing.rules[].process requires Linux");
+    }
+    if values.iter().any(|value| value.trim().is_empty()) {
+        return Err("routing.rules[].process contains an empty entry");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RoutingState {
     balancers: HashMap<String, CompiledBalancer>,
@@ -105,8 +127,11 @@ pub struct RoutingInput {
     pub target_domain: String,
     pub protocol: String,
     pub user: String,
+    #[cfg(feature = "process-routing")]
     pub process_id: u32,
+    #[cfg(feature = "process-routing")]
     pub process_name: String,
+    #[cfg(feature = "process-routing")]
     pub process_path: String,
     pub attributes: HashMap<String, String>,
     pub local_ips: Vec<Vec<u8>>,
@@ -173,6 +198,9 @@ impl RoutingState {
         should_append: bool,
         domain_strategy: Option<DomainStrategy>,
     ) -> Result<(), String> {
+        for rule in &rules {
+            validate_process_condition(&rule.process)?;
+        }
         let mut next = if should_append {
             self.clone()
         } else {
@@ -334,6 +362,7 @@ impl RoutingState {
             .collect()
     }
 
+    #[cfg(feature = "process-routing")]
     pub(crate) fn requires_process_lookup(&self) -> bool {
         self.rules.iter().any(|rule| rule.processes.configured)
     }
@@ -363,6 +392,7 @@ impl RoutingState {
         false
     }
 
+    #[cfg(feature = "process-routing")]
     pub(crate) fn needs_process_lookup(&self, input: &RoutingInput) -> bool {
         if input.process_id != 0
             || !input.process_name.is_empty()
@@ -371,7 +401,7 @@ impl RoutingState {
             return false;
         }
         for rule in &self.rules {
-            if !rule.matches_before_process(input) {
+            if !rule.matches_before_process(input, &input.target_ips) {
                 continue;
             }
             if rule.processes.configured {

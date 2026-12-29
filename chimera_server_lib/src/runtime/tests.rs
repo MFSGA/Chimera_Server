@@ -322,10 +322,11 @@ fn xray_connection_idle_policy_uses_level_override_and_default() {
 #[test]
 fn xray_relay_policy_preserves_default_and_per_level_timeouts() {
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
-    let defaults = runtime.policy_relay_timeouts(7);
-    assert_eq!(defaults.connection_idle, Some(Duration::from_secs(300)));
-    assert_eq!(defaults.uplink_only, Some(Duration::from_secs(1)));
-    assert_eq!(defaults.downlink_only, Some(Duration::from_secs(1)));
+    let policy = runtime.data_plane().traffic_policy();
+    let defaults = policy.policy_relay_timeouts(7);
+    assert_eq!(defaults.connection_idle, Duration::from_secs(300));
+    assert_eq!(defaults.uplink_only, Duration::from_secs(1));
+    assert_eq!(defaults.downlink_only, Duration::from_secs(1));
     assert_eq!(defaults.buffer_size, None);
 
     let mut levels = HashMap::new();
@@ -349,22 +350,37 @@ fn xray_relay_policy_preserves_default_and_per_level_timeouts() {
             ..PolicyLevelConfig::default()
         }),
     );
+    levels.insert(
+        9,
+        Some(PolicyLevelConfig {
+            downlink_only: Some(0),
+            buffer_size: Some(0),
+            ..PolicyLevelConfig::default()
+        }),
+    );
+    levels.insert(10, None);
     runtime.replace_policy(Some(&PolicyConfig {
         levels,
         ..PolicyConfig::default()
     }));
 
-    let configured = runtime.policy_relay_timeouts(7);
-    assert_eq!(configured.connection_idle, Some(Duration::from_secs(5)));
-    assert_eq!(configured.uplink_only, Some(Duration::from_secs(6)));
-    assert_eq!(configured.downlink_only, Some(Duration::from_secs(7)));
+    let configured = policy.policy_relay_timeouts(7);
+    assert_eq!(configured.connection_idle, Duration::from_secs(5));
+    assert_eq!(configured.uplink_only, Duration::from_secs(6));
+    assert_eq!(configured.downlink_only, Duration::from_secs(7));
     assert_eq!(configured.buffer_size, Some(64 * 1024));
 
-    let zeroed = runtime.policy_relay_timeouts(8);
-    assert_eq!(zeroed.connection_idle, Some(Duration::ZERO));
-    assert_eq!(zeroed.uplink_only, Some(Duration::ZERO));
-    assert_eq!(zeroed.downlink_only, Some(Duration::ZERO));
+    let zeroed = policy.policy_relay_timeouts(8);
+    assert_eq!(zeroed.connection_idle, Duration::ZERO);
+    assert_eq!(zeroed.uplink_only, Duration::ZERO);
+    assert_eq!(zeroed.downlink_only, Duration::ZERO);
     assert_eq!(zeroed.buffer_size, None);
+    let partial = policy.policy_relay_timeouts(9);
+    assert_eq!(partial.connection_idle, Duration::from_secs(300));
+    assert_eq!(partial.uplink_only, Duration::from_secs(1));
+    assert_eq!(partial.downlink_only, Duration::ZERO);
+    assert_eq!(partial.buffer_size, Some(1));
+    assert_eq!(policy.policy_relay_timeouts(10), defaults);
 }
 
 #[test]

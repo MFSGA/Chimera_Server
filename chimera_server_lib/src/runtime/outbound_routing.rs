@@ -195,6 +195,7 @@ impl OutboundRoutingRuntime {
         self.routing().needs_target_ip_resolution(input)
     }
 
+    #[cfg(feature = "process-routing")]
     pub(crate) fn routing_needs_process_lookup(&self, input: &RoutingInput) -> bool {
         self.routing().needs_process_lookup(input)
     }

@@ -28,6 +28,7 @@ pub(super) struct CompiledRule {
     local_ips: IpMatcher,
     local_ports: Vec<PortRangeConfig>,
     networks: Vec<String>,
+    #[cfg(feature = "process-routing")]
     pub(super) processes: ProcessMatcher,
     protocols: ProtocolMatcher,
     pub(super) rule_tag: String,
@@ -113,6 +114,7 @@ impl AttributeMatcher {
     }
 }
 
+#[cfg(feature = "process-routing")]
 #[derive(Debug, Clone, Default)]
 pub(super) struct ProcessMatcher {
     pub(super) configured: bool,
@@ -122,6 +124,7 @@ pub(super) struct ProcessMatcher {
     folders: Vec<String>,
 }
 
+#[cfg(feature = "process-routing")]
 impl ProcessMatcher {
     fn from_xray_values(values: Vec<String>) -> Self {
         let configured = !values.is_empty();
@@ -272,6 +275,7 @@ impl TryFrom<RuleConfig> for CompiledRule {
             local_ips,
             local_ports: rule.local_port.0,
             networks: normalize_networks(rule.network),
+            #[cfg(feature = "process-routing")]
             processes: ProcessMatcher::from_xray_values(rule.process),
             protocols: ProtocolMatcher::from_xray_values(rule.protocol),
             rule_tag: rule.rule_tag.unwrap_or_default(),
@@ -311,9 +315,13 @@ impl CompiledRule {
             && self.attrs.matches(&input.attributes)
     }
 
-    pub(super) fn matches_before_process(&self, input: &RoutingInput) -> bool {
+    pub(super) fn matches_before_process(
+        &self,
+        input: &RoutingInput,
+        target_ips: &[Vec<u8>],
+    ) -> bool {
         self.matches_before_target_ip(input)
-            && self.target_ips.matches(&input.target_ips)
+            && self.target_ips.matches(target_ips)
             && self.source_ips.matches(&input.source_ips)
             && self.local_ips.matches(&input.local_ips)
             && matches_domains(&self.target_domains, &input.target_domain)
@@ -324,20 +332,10 @@ impl CompiledRule {
         input: &RoutingInput,
         target_ips: &[Vec<u8>],
     ) -> bool {
-        matches_string_list(&self.inbound_tags, &input.inbound_tag)
-            && matches_networks(&self.networks, input.network)
-            && self.protocols.matches(&input.protocol)
-            && matches_ports(&self.target_ports, input.target_port)
-            && matches_ports(&self.source_ports, input.source_port)
-            && matches_ports(&self.local_ports, input.local_port)
-            && matches_ports(&self.vless_routes, input.vless_route)
-            && self.users.matches(&input.user)
-            && self.attrs.matches(&input.attributes)
-            && self.target_ips.matches(target_ips)
-            && self.source_ips.matches(&input.source_ips)
-            && self.local_ips.matches(&input.local_ips)
-            && matches_domains(&self.target_domains, &input.target_domain)
-            && self.processes.matches(input)
+        let matched = self.matches_before_process(input, target_ips);
+        #[cfg(feature = "process-routing")]
+        let matched = matched && self.processes.matches(input);
+        matched
     }
 }
 

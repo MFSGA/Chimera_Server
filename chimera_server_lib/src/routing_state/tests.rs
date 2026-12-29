@@ -503,6 +503,54 @@ fn failed_strategy_merge_preserves_previous_strategy() {
 }
 
 #[test]
+fn empty_process_list_keeps_ordinary_routing() {
+    for json in [r#"{}"#, r#"{"process":null}"#, r#"{"process":[]}"#] {
+        let mut rule: RuleConfig = serde_json::from_str(json).unwrap();
+        rule.inbound_tag = vec!["test".into()];
+        rule.outbound_tag = Some("direct".into());
+        let state = RoutingState::from_parts(vec![rule], vec![]).unwrap();
+        let input = RoutingInput {
+            inbound_tag: "test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            state
+                .route(&input, &[outbound("direct")], &HashMap::new())
+                .unwrap()
+                .outbound_tag,
+            "direct"
+        );
+    }
+}
+
+#[test]
+fn explicit_blank_process_never_broadens_a_mixed_rule() {
+    for value in [r#""""#, r#"[""]"#, r#"["  , "]"#] {
+        let json = format!(
+            r#"{{"process":{value},"inboundTag":["test"],"outboundTag":"direct"}}"#
+        );
+        let rule: RuleConfig = serde_json::from_str(&json).unwrap();
+        let err = RoutingState::from_parts(vec![rule], vec![]).unwrap_err();
+        assert!(err.contains("routing.rules[].process"), "{err}");
+    }
+}
+
+#[cfg(not(all(feature = "process-routing", target_os = "linux")))]
+#[test]
+fn process_rules_require_linux_and_explicit_opt_in() {
+    for json in [
+        r#"{"rules":[{"process":"self/","outboundTag":"direct"}]}"#,
+        r#"{"rules":[{"process":["private-app"],"user":["alice"],"outboundTag":"direct"}]}"#,
+    ] {
+        let config: RoutingConfig = serde_json::from_str(json).unwrap();
+        let err = RoutingState::from_config(Some(&config)).unwrap_err();
+        assert!(err.contains("routing.rules[].process"), "{err}");
+        assert!(!err.contains("private-app"));
+    }
+}
+
+#[cfg(all(feature = "process-routing", target_os = "linux"))]
+#[test]
 fn process_condition_matches_xray_name_path_folder_and_self_forms() {
     let state = RoutingState::from_parts(
         vec![
@@ -583,6 +631,7 @@ fn process_condition_matches_xray_name_path_folder_and_self_forms() {
     );
 }
 
+#[cfg(feature = "process-routing")]
 #[test]
 fn routing_without_process_rules_skips_process_lookup() {
     let state = RoutingState::from_parts(

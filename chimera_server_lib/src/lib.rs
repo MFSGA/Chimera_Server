@@ -55,6 +55,7 @@ pub mod hysteria2_server;
 mod routing_matcher;
 #[cfg(feature = "monitoring")]
 mod routing_observer;
+#[cfg(feature = "process-routing")]
 mod routing_process;
 mod routing_state;
 #[cfg(feature = "monitoring")]

@@ -137,6 +137,8 @@ tuic = ["dashmap", "lru", "uuid", "dep:quinn", "dep:quinn-proto", "chimera_serve
 monitoring = ["dep:axum", "dep:chimera_mcp", "reqwest/blocking"]
 remote-config = ["reqwest/blocking"]
 traffic = ["chimera_traffic/traffic"]
+# Experimental Linux local-process matching. Deliberately excluded from all presets.
+process-routing = []
 api = ["dep:chimera_server_proto", "tonic", "tokio-stream"]
 
 # Positive features keep the private-address policy independent of the

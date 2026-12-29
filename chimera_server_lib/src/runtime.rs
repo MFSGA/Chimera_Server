@@ -56,20 +56,24 @@ pub(crate) struct PolicySystemStats {
     pub outbound_downlink: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Fully resolved TCP policy. Missing configuration uses the defaults below,
+/// while an explicit zero remains a zero-duration timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PolicyRelayTimeouts {
-    pub connection_idle: Option<Duration>,
-    pub uplink_only: Option<Duration>,
-    pub downlink_only: Option<Duration>,
+    pub connection_idle: Duration,
+    pub uplink_only: Duration,
+    pub downlink_only: Duration,
     pub buffer_size: Option<usize>,
 }
 
-impl PolicyRelayTimeouts {
-    pub const fn is_empty(self) -> bool {
-        self.connection_idle.is_none()
-            && self.uplink_only.is_none()
-            && self.downlink_only.is_none()
-            && self.buffer_size.is_none()
+impl Default for PolicyRelayTimeouts {
+    fn default() -> Self {
+        Self {
+            connection_idle: Duration::from_secs(300),
+            uplink_only: Duration::from_secs(1),
+            downlink_only: Duration::from_secs(1),
+            buffer_size: None,
+        }
     }
 }
 
@@ -304,12 +308,6 @@ impl RuntimeState {
         self.data_plane
             .traffic_policy()
             .apply_traffic_stats_policy(context);
-    }
-
-    pub(crate) fn policy_relay_timeouts(&self, level: u32) -> PolicyRelayTimeouts {
-        self.data_plane
-            .traffic_policy()
-            .policy_relay_timeouts(level)
     }
 
     pub(crate) fn inbound_manager(&self) -> Arc<InboundManager> {

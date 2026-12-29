@@ -7,7 +7,6 @@ use std::{
 use crate::{
     address::{Address, NetLocation},
     resolver::{Resolver, resolve_single_address},
-    routing_process::enrich_routing_input,
     routing_state::{DomainStrategy, RoutingInput},
     runtime::{OutboundRoutingRuntime, OutboundSummary},
     user_domain::UserDomainAccessAuditContext,
@@ -213,8 +212,9 @@ pub(crate) async fn select_direct_outbound_for_location(
     runtime: &OutboundRoutingRuntime,
     context: OutboundRoutingContext<'_>,
 ) -> std::io::Result<(DirectOutboundAction, Option<SocketAddr>)> {
-    let policy_identities = context.metadata.policy_identities.clone();
-    let inbound_protocol = context.metadata.inbound_protocol.clone();
+    let mut metadata = context.metadata;
+    let policy_identities = std::mem::take(&mut metadata.policy_identities);
+    let inbound_protocol = metadata.inbound_protocol.take();
     let network = context.network;
     let mut route_input = apply_routing_metadata(
         unresolved_connection_routing_input(
@@ -224,7 +224,7 @@ pub(crate) async fn select_direct_outbound_for_location(
             context.source_addr,
             remote_location,
         ),
-        context.metadata,
+        metadata,
     );
     let target_summary = remote_location.to_string();
     let audit_context = UserDomainAccessAuditContext {
@@ -268,7 +268,8 @@ pub(crate) async fn select_direct_outbound_for_location(
         route_input.target_ips_are_resolved = true;
         resolved_for_routing = Some(addresses);
     }
-    route_input = enrich_route_input_if_needed(runtime, route_input).await;
+    #[cfg(feature = "process-routing")]
+    enrich_route_input_if_needed(runtime, &mut route_input).await;
 
     let selected = if domain_strategy == DomainStrategy::IpIfNonMatch
         && !route_input.target_domain.is_empty()
@@ -286,8 +287,8 @@ pub(crate) async fn select_direct_outbound_for_location(
                 route_input.target_ips = encode_target_ips(&addresses);
                 route_input.target_ips_are_resolved = true;
                 resolved_for_routing = Some(addresses);
-                route_input =
-                    enrich_route_input_if_needed(runtime, route_input).await;
+                #[cfg(feature = "process-routing")]
+                enrich_route_input_if_needed(runtime, &mut route_input).await;
                 runtime
                     .select_outbound_checked(&route_input)
                     .map_err(invalid_routing_error)?
@@ -443,14 +444,14 @@ fn routing_resolution_location(
     remote_location.clone()
 }
 
+#[cfg(feature = "process-routing")]
 async fn enrich_route_input_if_needed(
     runtime: &OutboundRoutingRuntime,
-    mut input: RoutingInput,
-) -> RoutingInput {
-    if runtime.routing_needs_process_lookup(&input) {
-        enrich_routing_input(&mut input).await;
+    input: &mut RoutingInput,
+) {
+    if runtime.routing_needs_process_lookup(input) {
+        crate::routing_process::enrich_routing_input(input).await;
     }
-    input
 }
 
 #[cfg(any(test, feature = "hysteria", feature = "tuic"))]

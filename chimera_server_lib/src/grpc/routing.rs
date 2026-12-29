@@ -13,7 +13,6 @@ use crate::{
     },
     outbound::USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
     resolver::Resolver,
-    routing_process::enrich_routing_input,
     routing_state::{RouteMatch, RoutingEvent, RoutingInput},
     runtime::RuntimeState,
     user_domain::UserDomainAccessAuditContext,
@@ -293,8 +292,9 @@ impl RoutingServiceImpl {
         {
             self.resolve_target_ips(&mut input).await?;
         }
+        #[cfg(feature = "process-routing")]
         if routing.requires_process_lookup() {
-            enrich_routing_input(&mut input).await;
+            crate::routing_process::enrich_routing_input(&mut input).await;
         }
         let outbounds = self.runtime.outbounds();
         let overrides = self.runtime.balancer_overrides();
@@ -306,8 +306,9 @@ impl RoutingServiceImpl {
             && !input.target_ips_are_resolved
         {
             self.resolve_target_ips(&mut input).await?;
+            #[cfg(feature = "process-routing")]
             if routing.requires_process_lookup() {
-                enrich_routing_input(&mut input).await;
+                crate::routing_process::enrich_routing_input(&mut input).await;
             }
             route = routing.route(&input, &outbounds, &overrides);
         }
@@ -387,8 +388,11 @@ fn routing_input_from_context(
         target_domain: context.target_domain.clone(),
         protocol: context.protocol.clone(),
         user: context.user.clone(),
+        #[cfg(feature = "process-routing")]
         process_id: 0,
+        #[cfg(feature = "process-routing")]
         process_name: String::new(),
+        #[cfg(feature = "process-routing")]
         process_path: String::new(),
         attributes: context.attributes.clone(),
         local_ips: context.local_i_ps.clone(),
@@ -592,6 +596,9 @@ fn convert_least_load_settings(
 }
 
 fn convert_rule_payload(rule: RoutingRulePayload) -> Result<RuleConfig, Status> {
+    // Reject before with_routing_mut acquires the update lock and publishes.
+    crate::routing_state::validate_process_condition(&rule.process)
+        .map_err(Status::invalid_argument)?;
     let (outbound_tag, balancer_tag) = match rule.target_tag {
         Some(routing_rule_payload::TargetTag::Tag(tag)) => (Some(tag), None),
         Some(routing_rule_payload::TargetTag::BalancingTag(tag)) => {
@@ -1540,20 +1547,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routing_add_rule_preserves_process_webhook_and_balancer_strategy() {
+    async fn routing_add_rule_checks_process_before_publication() {
+        let runtime = build_runtime(&["direct", "backup"]);
+        let service = RoutingServiceImpl::new(runtime.clone());
+        let rule = RoutingRulePayload {
+            target_tag: Some(routing_rule_payload::TargetTag::Tag("direct".into())),
+            inbound_tag: vec!["api-in".into()],
+            rule_tag: "original".into(),
+            ..Default::default()
+        };
+        let request = |rule, should_append| {
+            Request::new(proto::xray::app::router::command::AddRuleRequest {
+                config: Some(encode_router_config(RouterConfigPayload {
+                    rule: vec![rule],
+                    ..Default::default()
+                })),
+                should_append,
+            })
+        };
+        service
+            .add_rule(request(rule.clone(), false))
+            .await
+            .unwrap();
+        let restricted = RoutingRulePayload {
+            rule_tag: "restricted".into(),
+            process: vec!["self/".into()],
+            ..rule
+        };
+        for append in [true, false] {
+            let before = runtime.routing();
+            let result = service.add_rule(request(restricted.clone(), append)).await;
+            if cfg!(all(feature = "process-routing", target_os = "linux")) {
+                result.expect("explicitly enabled process rule should install");
+                assert_eq!(
+                    runtime.routing().list_rules().len(),
+                    if append { 2 } else { 1 }
+                );
+                assert_eq!(
+                    runtime.routing().list_rules().last().unwrap().rule_tag,
+                    "restricted"
+                );
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), Code::InvalidArgument);
+                assert!(err.message().contains("routing.rules[].process"));
+                assert!(Arc::ptr_eq(&before, &runtime.routing()));
+                assert_eq!(runtime.routing().list_rules()[0].rule_tag, "original");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_add_rule_preserves_webhook_and_balancer_strategy() {
         let runtime = build_runtime(&["direct", "backup"]);
         let service = RoutingServiceImpl::new(runtime.clone());
         let least_load = StrategyLeastLoadConfigPayload {
             expected: 1,
             ..Default::default()
         };
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "monitoring"))]
         let webhook = Some(WebhookConfigPayload {
             url: "/tmp/chimera-routing-test.sock:/routing".into(),
             deduplication: 10,
             headers: HashMap::from([("x-test".into(), "ok".into())]),
         });
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, feature = "monitoring")))]
         let webhook = None;
         let router_config = RouterConfigPayload {
             domain_strategy: RouterDomainStrategyPayload::AsIs as i32,
@@ -1561,8 +1619,8 @@ mod tests {
                 target_tag: Some(routing_rule_payload::TargetTag::BalancingTag(
                     "auto".into(),
                 )),
-                rule_tag: "process-rule".into(),
-                process: vec!["self/".into()],
+                rule_tag: "balanced-rule".into(),
+                inbound_tag: vec!["api-in".into()],
                 webhook,
                 ..RoutingRulePayload::default()
             }],
@@ -1587,7 +1645,6 @@ mod tests {
             ))
             .await
             .expect("dynamic rule with Xray-only fields should install");
-        assert!(runtime.routing().requires_process_lookup());
 
         runtime.record_outbound_observation(
             "direct",

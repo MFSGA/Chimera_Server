@@ -18,13 +18,47 @@ enforce the default Freedom private-address filter. See the
 | `traffic` | Byte counters and online registry. Needed for `stats`, enabled statistics flags and `StatsService`. |
 | `monitoring` | Required for `mcp`, `metrics`, `observatory`, `burstObservatory` and rule `webhook` objects. MCP listeners also require `traffic`. |
 | `remote-config` | Required for HTTP, HTTPS and HTTP over Unix socket configuration sources. Platform restrictions still apply. |
+| `process-routing` | Experimental Linux local-process matching. All presets leave it off. Nonempty `routing.rules[].process` conditions require this feature and Linux. |
 | `freedom-default-policy` | Default private-address restrictions on applicable inbounds. |
 | `freedom-firewall` | Explicit Freedom rules including private-destination allow exceptions. |
+
+### Local process routing
+
+The default, `full`, `full-core` and `full-performance` builds omit local process
+lookup. A nonempty `routing.rules[].process` condition fails configuration checks
+and startup. RoutingService rejects the entire AddRule request with
+`InvalidArgument` before changing existing routes, including when appending.
+This also applies to rules combining process and user, domain or inbound filters.
+An omitted field, `null` or `[]` adds no process condition. Blank entries are
+rejected. Removing only the process filter from a mixed rule can broaden access.
+
+For development on Linux, `cargo build -p chimera_server_app --features process-routing`
+enables the existing local lookup. Cargo `--all-features` also selects it.
+Lookup can miss local sockets when stale entries share the local address and
+port. It cannot identify an application on a remote client. No protocol,
+traffic accounting or management feature depends on this option.
 
 To reproduce the earlier performance profile, add
 `traffic,api,monitoring,remote-config`. The raw app `protocols` and
 `minimal-*-core` profiles also omit monitoring and remote configuration.
 Only opt into these capabilities when required by the service configuration.
+
+## TCP relay timeouts and XHTTP stream-one
+
+For TCP forwarding, `policy.levels` selects `connIdle` while both directions
+are open. After one side ends, `downlinkOnly` (upload ended) or `uplinkOnly`
+(download ended) replaces it. The defaults remain 300, 1 and 1 seconds.
+The relay checks for activity at each one-way interval and stops after
+an interval with no progress. Successful reads and writes both count as
+activity. Under backpressure a pending write can therefore extend the timer
+when it completes. Zero ends the relay immediately on that
+half-close. A busy transfer can last longer than the configured interval.
+
+A clean end of the XHTTP `stream-one` request body allows the response to
+continue. If the target sends a FIN first, the client can still upload. The
+relay defers both write shutdowns until the session ends. A reset or abandoned response cancels the session. Targets
+that wait for a TCP FIN before replying can therefore reach the one-way
+timeout. Other transports retain their usual TCP shutdown behavior.
 
 ## mKCP transport feature
 
