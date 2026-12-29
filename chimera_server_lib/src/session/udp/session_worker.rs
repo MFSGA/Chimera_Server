@@ -561,12 +561,14 @@ async fn start_vless_session_udp_session(
             })
             .await;
         let has_error = has_error.unwrap_or(false);
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
     }));
 
@@ -673,12 +675,14 @@ fn start_reverse_session_udp_session(
             debug!("VLESS Reverse session UDP close failed: {}", error);
             has_error = true;
         }
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
     }));
 
@@ -790,12 +794,14 @@ async fn start_local_session_udp_session(
         let Some(has_error) = has_error else {
             return;
         };
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
     }));
 
@@ -933,12 +939,14 @@ async fn start_trojan_session_udp_session(
         let Some(has_error) = has_error else {
             return;
         };
-        let _ = response_sender
-            .send(SessionUdpEvent::End {
+        // The carrier may be joining this task with a full response
+        // channel. Cancellation must release the join without a receiver.
+        let _ = task_cancellation
+            .run_until_cancelled(response_sender.send(SessionUdpEvent::End {
                 session_id,
                 generation,
                 has_error,
-            })
+            }))
             .await;
     }));
 

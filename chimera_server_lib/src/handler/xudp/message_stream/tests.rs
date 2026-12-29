@@ -1613,3 +1613,68 @@ async fn managed_global_ids_are_local_to_the_authenticated_carrier() {
     scope.revoke(2);
     task_b.await.unwrap();
 }
+
+#[tokio::test]
+async fn fixed_vless_targets_preserve_replies_across_keep_switches() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let outbound=crate::outbound::compile_static_outbound(
+        &serde_json::from_value(serde_json::json!({
+            "protocol":"vless","tag":"vless-udp",
+            "settings":{"address":"127.0.0.1","port":listener.local_addr().unwrap().port(),
+            "id":"3ac9b383-75a1-431c-8184-106c80eb2273","encryption":"none"}
+        })).unwrap()
+    ).unwrap();
+    let (mut client, server) = duplex(4096);
+    let stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let relay = tokio::spawn(run_session_based_udp(
+        Box::new(stream),
+        RuntimeState::new(Vec::new(), vec![outbound]).data_plane(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 43026)),
+        None,
+        None,
+    ));
+    timeout(Duration::from_secs(5), async {
+        for (status, port, byte) in [
+            (SessionStatus::New, 53, 1),
+            (SessionStatus::Keep, 54, 2),
+            (SessionStatus::Keep, 53, 3),
+        ] {
+            let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), port);
+            client
+                .write_all(&encode_data_frame(status, 31, Some(target), &[byte]))
+                .await
+                .unwrap();
+        }
+        let mut tunnels = HashMap::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut header = [0; 26];
+            s.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[18], 2);
+            let port = u16::from_be_bytes([header[19], header[20]]);
+            assert_eq!(s.read_u16().await.unwrap(), 1);
+            assert_eq!(s.read_u8().await.unwrap(), if port == 53 { 1 } else { 2 });
+            s.write_all(&[0, 0]).await.unwrap();
+            tunnels.insert(port, s);
+        }
+        let first = tunnels.get_mut(&53).unwrap();
+        assert_eq!(first.read_u16().await.unwrap(), 1);
+        assert_eq!(first.read_u8().await.unwrap(), 3);
+        for (port, byte) in [(54, 2), (53, 1), (53, 3)] {
+            tunnels
+                .get_mut(&port)
+                .unwrap()
+                .write_all(&[0, 1, byte])
+                .await
+                .unwrap();
+            let (meta, body) = read_response_frame(&mut client).await;
+            assert_eq!(meta.session_id, 31);
+            assert_eq!(meta.target.unwrap().port(), port);
+            assert_eq!(body, [byte]);
+        }
+        drop(client);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .expect("two delayed VLESS replies must share the XUDP carrier");
+}
