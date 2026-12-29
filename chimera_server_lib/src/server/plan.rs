@@ -529,7 +529,7 @@ impl ValidatedServerPlan {
                 }
             }
             if enabled
-                && (!cfg!(target_os = "linux")
+                && (!crate::SESSION_SERVICE_SUPPORTED
                     || !matches!(
                         resolved_api.listen,
                         Some(ApiListen::AbstractUnix(_))

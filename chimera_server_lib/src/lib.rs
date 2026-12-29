@@ -15,6 +15,11 @@ use user_domain::UserDomainAccessPublication;
 
 pub use config::{ConfigError, Error};
 
+/// Whether this build can host the private session RPC on a managed Unix API.
+/// The active configuration and per-inbound scopes still require a live check.
+pub const SESSION_SERVICE_SUPPORTED: bool =
+    cfg!(all(feature = "api", target_os = "linux"));
+
 mod address;
 
 mod async_stream;

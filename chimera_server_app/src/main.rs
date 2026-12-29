@@ -29,6 +29,10 @@ struct Cli {
 
     #[arg(long, default_value_t = false)]
     check: bool,
+
+    /// Print compiled capabilities as JSON without loading a configuration.
+    #[arg(long, exclusive = true)]
+    capabilities_json: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -48,6 +52,13 @@ impl From<CliConfigFormat> for ConfigFormat {
 
 fn main() {
     let cli = Cli::parse_from(normalized_args());
+    if cli.capabilities_json {
+        println!(
+            r#"{{"schema":1,"sessionService":{}}}"#,
+            chimera::SESSION_SERVICE_SUPPORTED
+        );
+        return;
+    }
     let base_dir = cli
         .directory
         .clone()

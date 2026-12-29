@@ -5,6 +5,27 @@ Removing a credential instead invalidates that grant and interrupts its old sess
 Both actions work on the authenticated identity, including when two users share a
 source address or an HTTP/2 transport. This is a private extension to Chimera.
 
+## Check the binary before enabling sessions
+
+Run `chimera_server_app --capabilities-json` by itself. It prints a single line
+such as `{"schema":1,"sessionService":true}` and exits before resolving a config
+source, creating a runtime or opening listeners. The flag conflicts with server
+and validation arguments. Only Linux binaries whose linked server library
+includes `api` report true. Cargo may unify library features across packages.
+
+A nonzero exit, malformed reply, unknown schema or false flag cannot justify
+injecting either session setting. Leave both absent when session control is
+disabled. If it is required, refuse the change until a compatible build is
+available. Check the proposed plan with `--check` and verify the instance and
+inbound scopes with `GetCapabilities` after startup. A build report alone
+cannot confirm runtime coverage.
+
+Legacy Linux builds v26.10.26, v26.12.4 and v26.12.28 accepted a synthetic
+VLESS plan with both `HandlerService` and `SessionService` in `--check`.
+In local isolated tests the running servers returned gRPC `UNIMPLEMENTED`
+for `GetCapabilities`. The standalone flag also exited with status 2 on
+those builds. Do not infer support from a version number.
+
 ## Enablement
 
 Use one runtime per panel, a dedicated service account and the `api` feature.
