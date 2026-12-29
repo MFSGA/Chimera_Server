@@ -30,6 +30,7 @@ fn now() -> i64 {
 pub(crate) struct History {
     pub instance: String,
     started: i64,
+    anchor: Mutex<(i64, Instant)>,
     entries: Mutex<HashMap<String, Arc<Snapshot>>>,
 }
 
@@ -38,6 +39,7 @@ impl Default for History {
         Self {
             instance: format!("{:032x}", rand::random::<u128>()),
             started: now(),
+            anchor: Mutex::new((now(), Instant::now())),
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -51,9 +53,27 @@ pub(crate) struct Snapshot {
     revoked: Option<Grant>,
     selected: Selection,
     unsupported: Vec<String>,
+    retained: bool,
 }
 
 impl History {
+    // Wall time can advance abruptly or run backwards. After admission the
+    // age of a command must grow at least as fast as cache eviction does.
+    fn logical_time(&self, wall: i64) -> i64 {
+        let mut anchor = self.anchor.lock().expect("session clock poisoned");
+        let elapsed = anchor
+            .1
+            .elapsed()
+            .as_millis()
+            .try_into()
+            .unwrap_or(i64::MAX);
+        let lower_bound = anchor.0.saturating_add(elapsed);
+        if wall > lower_bound {
+            *anchor = (wall, Instant::now());
+        }
+        wall.max(lower_bound)
+    }
+
     pub fn get(&self, instance: &str, key: &str) -> Result<Arc<Snapshot>, Status> {
         if instance != self.instance {
             return Err(Status::failed_precondition("core instance changed"));
@@ -69,7 +89,9 @@ impl History {
 
     pub fn revoke(&self, grant: Grant, selected: Selection) -> Arc<Snapshot> {
         let key = format!("rev-{:032x}", rand::random::<u128>());
+        let mut entries = self.entries.lock().expect("session history poisoned");
         let result = Arc::new(Snapshot {
+            retained: has_capacity(&mut entries, selected.len()),
             key: key.clone(),
             birth: Instant::now(),
             users: vec![grant.user],
@@ -77,9 +99,8 @@ impl History {
             selected,
             unsupported: vec![],
         });
-        let mut entries = self.entries.lock().expect("session history poisoned");
         // Revocation must work even when there is no room for history.
-        if has_capacity(&mut entries, result.selected.len()) {
+        if result.retained {
             entries.insert(key, result.clone());
         }
         result
@@ -122,12 +143,15 @@ impl History {
         users.dedup();
         let mut entries = self.entries.lock().expect("session history poisoned");
         if let Some(previous) = entries.get(&key) {
+            if previous.birth.elapsed() >= RETENTION {
+                return Err(Status::deadline_exceeded("expired session operation"));
+            }
             if previous.users != users {
                 return Err(Status::already_exists("operation ID reused"));
             }
             return Ok(previous.clone());
         }
-        let age = now().saturating_sub(issued_at_ms);
+        let age = self.logical_time(now()).saturating_sub(issued_at_ms);
         if issued_at_ms < self.started || !(-5_000..=MAX_AGE_MS).contains(&age) {
             return Err(Status::deadline_exceeded("stale session operation"));
         }
@@ -142,6 +166,7 @@ impl History {
             key: key.clone(),
             birth: Instant::now(),
             users,
+            retained: true,
             revoked: None,
             selected,
             unsupported: panel
@@ -206,6 +231,7 @@ impl Snapshot {
             unsupported_tags: self.unsupported.clone(),
             unmatched_user_ids,
             revocation: self.revoked.is_some(),
+            retained: self.retained,
         }
     }
 }
@@ -214,6 +240,65 @@ impl Snapshot {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn eviction_and_clock_rollback_never_rearm_a_snapshot() {
+        let mut panel = Panel::default();
+        let scope = panel.index.attach("one", 1, "vless", HashSet::from([1]));
+        panel.scopes.insert("one".into(), Some(scope.clone()));
+        let h = &panel.history;
+        let at = now();
+        let req = DropUsersRequest {
+            instance: h.instance.clone(),
+            issued_at_ms: at,
+            operation_id: format!("{at}-{:032x}", 1),
+            user_ids: vec!["1".into()],
+        };
+        drop(h.manual(&panel, req.clone()).unwrap());
+        let late = at + 310_000;
+        assert_eq!(h.logical_time(late), late);
+        assert!(h.logical_time(at - 100) >= late);
+        {
+            let mut entries = h.entries.lock().unwrap();
+            Arc::get_mut(entries.get_mut(&req.operation_id).unwrap())
+                .unwrap()
+                .birth = Instant::now() - RETENTION;
+        }
+        assert!(h.get(&req.instance, &req.operation_id).is_err());
+        assert!(h.manual(&panel, req.clone()).is_err());
+        assert!(has_capacity(&mut h.entries.lock().unwrap(), 0));
+        let _fresh = scope.handshake().register("one", "vless", "1").unwrap();
+        assert!(h.manual(&panel, req).is_err());
+        assert!(!panel.index.select(&[1])[0].cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn full_history_still_interrupts_and_discloses_untracked_exit() {
+        let h = History::default();
+        let index = crate::session::control::Index::default();
+        let scope = index.attach("one", 1, "vless", HashSet::from([1]));
+        let lease = scope.handshake().register("one", "vless", "1").unwrap();
+        let (grant, selected) = scope.revoke(1);
+        let grant = grant.unwrap();
+        let stub = h.revoke(grant.clone(), vec![]);
+        {
+            let mut entries = h.entries.lock().unwrap();
+            for i in 1..MAX_OPERATIONS {
+                entries.insert(i.to_string(), stub.clone());
+            }
+        }
+        assert!(selected[0].cancel.is_cancelled());
+        let snapshot = h.revoke(grant, selected);
+        let r = snapshot.report(&h.instance, Duration::ZERO).await;
+        assert!(!r.retained);
+        assert!(h.get(&h.instance, &r.operation_id).is_err());
+        assert_eq!(r.counts[0].closed, 0);
+        drop(lease);
+        assert_eq!(
+            snapshot.report(&h.instance, Duration::ZERO).await.counts[0].closed,
+            1
+        );
+    }
 
     #[tokio::test]
     async fn retry_and_poll_follow_only_first_selection() {

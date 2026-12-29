@@ -50,4 +50,6 @@ message Operation {
   repeated string unsupported_tags = 4;
   repeated string unmatched_user_ids = 5;
   bool revocation = 6;
+  // False on best-effort revoke if history is full. Do not promise polling.
+  bool retained = 7;
 }

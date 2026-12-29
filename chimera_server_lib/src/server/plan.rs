@@ -510,6 +510,24 @@ impl ValidatedServerPlan {
                 .services
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case("SessionService"));
+            let mut seen = std::collections::HashSet::new();
+            for tag in &api.session_inbounds {
+                if tag.is_empty()
+                    || tag.len() > 256
+                    || !seen.insert(tag)
+                    || resolved_api.inbound_tag.as_ref() == Some(tag)
+                    || inbounds
+                        .iter()
+                        .filter(|inbound| &inbound.tag == tag)
+                        .count()
+                        != 1
+                {
+                    return Err(Error::InvalidConfig(
+                        "sessionInbounds must name distinct existing data inbounds"
+                            .into(),
+                    ));
+                }
+            }
             if enabled
                 && (!cfg!(target_os = "linux")
                     || !matches!(
@@ -841,4 +859,31 @@ fn unavailable_api_cannot_reserve_a_listener_with_a_tag_only() {
         message.contains("api") && message.contains("feature"),
         "{message}"
     );
+}
+
+#[cfg(all(test, feature = "api", feature = "vless", target_os = "linux"))]
+#[test]
+fn session_ownership_is_checked_before_launch() {
+    let plan = |tags: Vec<&str>| {
+        ValidatedServerPlan::compile(serde_json::from_value(serde_json::json!({
+        "inbounds":[
+            {"tag":"private","listen":"@managed-plan","protocol":"tunnel"},
+            {"tag":"users","listen":"127.0.0.1","port":31732,"protocol":"vless",
+             "settings":{"clients":[],"decryption":"none"}}
+        ],
+        "outbounds":[{"tag":"direct","protocol":"freedom"}],
+        "routing":{"rules":[{"type":"field","inboundTag":["private"],"outboundTag":"api"}]},
+        "api":{"tag":"api","services":["SessionService"], "sessionInbounds":tags}
+    })).unwrap())
+    };
+    plan(vec!["users"]).unwrap();
+    for invalid in [
+        vec![""],
+        vec![],
+        vec!["users", "users"],
+        vec!["absent"],
+        vec!["private"],
+    ] {
+        assert!(plan(invalid).is_err());
+    }
 }
