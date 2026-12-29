@@ -771,6 +771,8 @@ where
         local_addr,
         RelayShutdown::DeferUntilSessionEnd,
         session.clone(),
+        #[cfg(feature = "api")]
+        None,
     );
 
     let upload = session.clone();
@@ -852,21 +854,23 @@ fn handle_stream_down(
     session.fully_connected.store(true, Ordering::Release);
 
     let (stream, reader) = session.new_downlink_connection();
+    let shutdown = state.shutdown.child_token();
+    let cleanup = SessionCleanupGuard {
+        sessions: state.sessions.clone(),
+        session_id,
+        session,
+    };
     spawn_handler_stream(
         stream,
         state.clone(),
         peer_addr,
         local_addr,
         RelayShutdown::Propagate,
-        state.shutdown.clone(),
+        shutdown.clone(),
+        #[cfg(feature = "api")]
+        Some(&cleanup),
     );
-
-    let cleanup = SessionCleanupGuard {
-        sessions: state.sessions.clone(),
-        session_id,
-        session,
-    };
-    stream_down_response(reader, state.no_sse_header, cleanup)
+    stream_down_response(reader, state.no_sse_header, cleanup, shutdown)
 }
 
 async fn handle_packet_up<B>(
@@ -960,8 +964,22 @@ fn spawn_handler_stream(
     local_addr: std::net::SocketAddr,
     shutdown_policy: RelayShutdown,
     shutdown: CancellationToken,
+    #[cfg(feature = "api")] cleanup: Option<&SessionCleanupGuard>,
 ) {
     let runtime = state.runtime.clone();
+    #[cfg(feature = "api")]
+    let on_interrupt = runtime.session_scope().map(|_| {
+        let stream = shutdown.clone();
+        let split = cleanup.map(SessionCleanupGuard::interrupter);
+        Box::new(move || {
+            // Never cancel the listener or HTTP/2 carrier. Release split
+            // uploads even if the peer has stopped polling the downlink.
+            if let Some(close) = split {
+                close();
+            }
+            stream.cancel();
+        }) as Box<dyn FnOnce() + Send>
+    });
     let _ = runtime.spawn_inbound_connection(async move {
         tokio::select! {
             _ = shutdown.cancelled() => {}
@@ -972,7 +990,12 @@ fn spawn_handler_stream(
                 peer_addr,
                 state.runtime.clone(),
                 stream_connection_context(&state.runtime, Some(local_addr)),
-                TcpRelayOptions { sniffing: state.sniffing.clone(), shutdown_policy },
+                TcpRelayOptions {
+                    sniffing: state.sniffing.clone(),
+                    shutdown_policy,
+                    #[cfg(feature = "api")]
+                    on_interrupt,
+                },
             ) => {
                 if let Err(err) = result {
                     error!("xhttp logical stream {} failed: {}", peer_addr, err);

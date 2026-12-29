@@ -187,6 +187,8 @@ where
         TcpRelayOptions {
             sniffing,
             shutdown_policy: RelayShutdown::Propagate,
+            #[cfg(feature = "api")]
+            on_interrupt: None,
         },
     )
     .await
@@ -195,6 +197,8 @@ where
 pub(crate) struct TcpRelayOptions {
     pub(crate) sniffing: Option<InboundSniffingConfig>,
     pub(crate) shutdown_policy: RelayShutdown,
+    #[cfg(feature = "api")]
+    pub(crate) on_interrupt: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub(crate) async fn process_stream_with_options<AS>(
@@ -209,11 +213,9 @@ pub(crate) async fn process_stream_with_options<AS>(
 where
     AS: AsyncStream + 'static,
 {
-    let TcpRelayOptions {
-        sniffing,
-        shutdown_policy,
-    } = options;
-    let traffic_policy = runtime.traffic_policy();
+    // Take the fence before the handler obtains its credential snapshot.
+    #[cfg(feature = "api")]
+    let ticket = runtime.session_scope().map(|scope| scope.handshake());
     let local_addr = connection_context.local_addr;
     let handler_manages_handshake_timeout =
         server_handler.manages_handshake_timeout();
@@ -249,9 +251,81 @@ where
             }
         }
     };
-    let (mut peer_addr, mut setup_outcome) =
+    let (peer_addr, outcome) =
         normalize_setup_result(setup_result, peer_addr, local_addr)?;
+    #[cfg(feature = "api")]
+    let lease = if let Some(ticket) = ticket {
+        // These values come from a successful account lookup, before policy
+        // or statistics transformation. Fallbacks carry no user context.
+        match &outcome {
+            TcpServerSetupOutcome::TcpForward {
+                traffic_context: Some(ctx),
+                ..
+            }
+            | TcpServerSetupOutcome::BidirectionalUdp {
+                traffic_context: Some(ctx),
+                ..
+            }
+            | TcpServerSetupOutcome::MultiDirectionalUdp {
+                traffic_context: Some(ctx),
+                ..
+            }
+            | TcpServerSetupOutcome::SessionBasedUdp {
+                traffic_context: Some(ctx),
+                ..
+            } => {
+                let (tag, identity) = routing_identity(Some(ctx));
+                Some(ticket.register(tag, ctx.protocol, identity)?)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let TcpRelayOptions {
+        sniffing,
+        shutdown_policy,
+        #[cfg(feature = "api")]
+        on_interrupt,
+    } = options;
+    let relay = forward(
+        outcome,
+        resolver,
+        peer_addr,
+        runtime,
+        connection_context,
+        sniffing,
+        shutdown_policy,
+    );
+    #[cfg(feature = "api")]
+    if let Some(lease) = lease {
+        // Drop the entire forwarding future (including both streams and
+        // RelayProgressReporter) before the lease signals completion.
+        return tokio::select! {
+            biased;
+            _ = lease.interrupted() => {
+                if let Some(interrupt) = on_interrupt {
+                    interrupt();
+                }
+                Ok(())
+            }
+            result = relay => result,
+        };
+    }
+    relay.await
+}
 
+async fn forward(
+    mut setup_outcome: TcpServerSetupOutcome,
+    resolver: Arc<dyn Resolver>,
+    mut peer_addr: SocketAddr,
+    runtime: DataPlaneRuntime,
+    connection_context: TcpServerConnectionContext,
+    sniffing: Option<InboundSniffingConfig>,
+    shutdown_policy: RelayShutdown,
+) -> std::io::Result<()> {
+    let traffic_policy = runtime.traffic_policy();
+    let local_addr = connection_context.local_addr;
     while matches!(
         &setup_outcome,
         TcpServerSetupOutcome::HttpPlainForward { .. }

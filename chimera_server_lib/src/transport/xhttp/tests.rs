@@ -1964,3 +1964,33 @@ async fn closed_xhttp_session_releases_ttl_cleanup_task_immediately() {
 
     wait_for_tracked_xhttp_tasks(&runtime, 0).await;
 }
+
+#[cfg(feature = "api")]
+#[tokio::test]
+async fn forced_split_cleanup_frees_unpolled_queues_and_preserves_reused_id() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let shutdown = CancellationToken::new();
+    let state = pending_xhttp_state(runtime.clone(), shutdown.clone());
+    let old = state.sessions.get_or_create("same-id");
+    let guard = SessionCleanupGuard {
+        sessions: state.sessions.clone(),
+        session_id: "same-id".into(),
+        session: old.clone(),
+    };
+    let interrupt = guard.interrupter();
+    let (_stream, reader) = old.new_downlink_connection();
+    let child = shutdown.child_token();
+    let response = stream_down_response(reader, true, guard, child.clone());
+    interrupt();
+    child.cancel();
+    assert!(old.closed.is_cancelled());
+    assert!(old.upload_queue.closed.load(Ordering::Acquire));
+    let new = state.sessions.get_or_create("same-id");
+    assert!(!Arc::ptr_eq(&old, &new));
+    drop(response);
+    assert!(!shutdown.is_cancelled());
+    assert!(Arc::ptr_eq(&new, &state.sessions.get_or_create("same-id")));
+    assert!(!new.closed.is_cancelled());
+    shutdown.cancel();
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
+}
