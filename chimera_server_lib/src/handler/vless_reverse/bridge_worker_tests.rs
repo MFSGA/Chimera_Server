@@ -746,6 +746,63 @@ fn abort_lookahead_never_crosses_id_reuse_or_a_graceful_end() {
 }
 
 #[tokio::test]
+async fn physical_eof_is_ordered_after_completed_frames_behind_blocked_keep() {
+    let (mut portal, wire) = duplex(32 * 1024);
+    let (local, mut slow) = duplex(1);
+    let dispatcher = Arc::new(FakeDispatcher::new(local));
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(wire)),
+        "bridge-in".into(),
+        dispatcher.clone(),
+    );
+    let mut frames = Vec::new();
+    let mut push = |session_id, status, target, payload: &'static [u8]| {
+        let frame = MuxFrame {
+            metadata: FrameMetadata {
+                session_id,
+                status,
+                option: if payload.is_empty() {
+                    FrameOption::default()
+                } else {
+                    FrameOption::default().with_data()
+                },
+                target,
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: Bytes::from_static(payload),
+        };
+        frames.extend_from_slice(&encode_frame(&frame).unwrap());
+    };
+    push(
+        3,
+        SessionStatus::New,
+        Some(tcp_destination(Ipv4Addr::LOCALHOST, 80)),
+        b"ab",
+    );
+    for _ in 0..=super::INBOUND_FRAME_CAPACITY {
+        push(3, SessionStatus::Keep, None, b"k");
+    }
+    push(
+        4,
+        SessionStatus::New,
+        Some(udp_destination(Ipv4Addr::LOCALHOST, 53)),
+        b"complete",
+    );
+    push(3, SessionStatus::End, None, b"");
+    portal.write_all(&frames).await.unwrap();
+    portal.shutdown().await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(slow.read_u8().await.unwrap(), b'a');
+        bridge.wait_closed().await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(dispatcher.udp_calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
     let (portal_wire, bridge_wire) = duplex(64 * 1024);
     let (local, mut blocked_target) = duplex(1);

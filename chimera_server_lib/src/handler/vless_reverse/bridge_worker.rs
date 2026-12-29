@@ -264,6 +264,7 @@ async fn deliver_with_lookahead(
     session_id: u16,
     sessions: &SessionRoutes,
     queued: &mut VecDeque<MuxFrame>,
+    read_error: &mut Option<std::io::Error>,
     source: &mut (impl Stream<Item = std::io::Result<MuxFrame>> + Unpin),
     cancellation: &CancellationToken,
 ) -> std::io::Result<()> {
@@ -273,8 +274,14 @@ async fn deliver_with_lookahead(
             biased;
             _ = cancellation.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
             result = &mut delivery => return result,
-            frame = source.next(), if queued.len()<BRIDGE_LOOKAHEAD => {
-                queued.push_back(frame.ok_or(std::io::ErrorKind::UnexpectedEof)??);
+            frame = source.next(), if read_error.is_none() && queued.len()<BRIDGE_LOOKAHEAD => {
+                // EOF and malformed frames are ordered behind every complete
+                // frame already accepted. Never poll the failed reader again.
+                match frame {
+                    Some(Ok(frame)) => queued.push_back(frame),
+                    Some(Err(error)) => *read_error=Some(error),
+                    None => *read_error=Some(std::io::ErrorKind::UnexpectedEof.into()),
+                }
             }
         }
         if take_abort(queued, session_id) {
@@ -307,9 +314,12 @@ async fn run_physical_reader<R>(
     });
     futures::pin_mut!(source);
     let mut queued = VecDeque::new();
+    let mut read_error = None;
     while !cancellation.is_cancelled() {
         let frame = if let Some(frame) = queued.pop_front() {
             Ok(frame)
+        } else if let Some(error) = read_error.take() {
+            Err(error)
         } else {
             tokio::select! {
                 biased;
@@ -392,6 +402,7 @@ async fn run_physical_reader<R>(
                     session_id,
                     &sessions,
                     &mut queued,
+                    &mut read_error,
                     &mut source,
                     &cancellation,
                 )
