@@ -1113,15 +1113,59 @@ fn grpc_inbound_failure_status_compat_with_xray_core() {
     assert_eq!(chimera_alter.grpc_code, xray_alter.grpc_code);
 }
 
+// Official release boundaries for 2e4c13d8 (failed tag rollback) and
+// 760df396 (cancel a removed inbound). Do not infer a pass from a probe
+// failure. The selected reference version determines a strict expectation.
+fn lifecycle_version(version: &str) -> (u32, u32, u32) {
+    let mut fields = version.split_whitespace();
+    assert_eq!(fields.next(), Some("Xray"), "unexpected version: {version}");
+    let mut parts = fields.next().expect("Xray version number").split('.');
+    let mut num = || {
+        parts
+            .next()
+            .unwrap()
+            .parse()
+            .expect("numeric release version")
+    };
+    (num(), num(), num())
+}
+
+#[test]
+fn lifecycle_release_boundaries() {
+    assert!(lifecycle_version("Xray 26.7.28 (Xray)") < (26, 11, 9));
+    assert_eq!(lifecycle_version("Xray 26.11.9"), (26, 11, 9));
+    assert_eq!(
+        lifecycle_version("Xray 26.12.22 (Xray) Custom"),
+        (26, 12, 22)
+    );
+}
+
 #[test]
 #[ignore = "compares RemoveInbound behavior for an already accepted SOCKS TCP tunnel"]
-fn grpc_remove_inbound_preserves_existing_tcp_tunnel_like_xray() {
+fn grpc_remove_inbound_checks_versioned_unmanaged_tunnel_lifetime() {
     trace_step(
-        "==== test grpc_remove_inbound_preserves_existing_tcp_tunnel_like_xray start ====",
+        "==== test grpc_remove_inbound_checks_versioned_unmanaged_tunnel_lifetime start ====",
     );
     let _guard = acquire_global_test_lock();
 
-    fn run_target(target: TargetKind) -> io::Result<()> {
+    fn require_close(stream: &mut TcpStream) -> io::Result<()> {
+        match stream.read(&mut [0u8; 1]) {
+            Ok(0) => Ok(()),
+            Ok(_) => Err(io::Error::other("unexpected bytes after removal")),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn run_target(target: TargetKind, expect_close: bool) -> io::Result<()> {
         let grpc_port = free_localhost_port()?;
         let mut socks_port = free_localhost_port()?;
         while socks_port == grpc_port {
@@ -1134,16 +1178,17 @@ fn grpc_remove_inbound_preserves_existing_tcp_tunnel_like_xray() {
             let (mut stream, _) = echo_listener.accept()?;
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
-            let mut buf = [0u8; 64];
-            for _ in 0..2 {
-                let len = stream.read(&mut buf)?;
-                if len == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "echo tunnel closed",
-                    ));
+            for payload in [b"before-remove".as_slice(), b"after-remove".as_slice()]
+            {
+                if expect_close && payload == b"after-remove" {
+                    return require_close(&mut stream);
                 }
-                stream.write_all(&buf[..len])?;
+                let mut buf = vec![0; payload.len()];
+                stream.read_exact(&mut buf)?;
+                if buf != payload {
+                    return Err(io::Error::other("unexpected echo request"));
+                }
+                stream.write_all(&buf)?;
             }
             Ok(())
         });
@@ -1228,6 +1273,10 @@ fn grpc_remove_inbound_preserves_existing_tcp_tunnel_like_xray() {
                         "removed SOCKS listener still accepts new TCP connections",
                     ));
                 }
+                if expect_close {
+                    require_close(&mut stream)?;
+                    break;
+                }
             }
             stream.write_all(payload)?;
             let mut echoed = vec![0u8; payload.len()];
@@ -1245,10 +1294,11 @@ fn grpc_remove_inbound_preserves_existing_tcp_tunnel_like_xray() {
         Ok(())
     }
 
-    run_target(TargetKind::Xray)
-        .expect("xray should preserve accepted SOCKS tunnel after RemoveInbound");
-    run_target(TargetKind::Chimera)
-        .expect("chimera should preserve accepted SOCKS tunnel after RemoveInbound");
+    let version = lifecycle_version(&xray_version(&resolve_xray_bin()));
+    run_target(TargetKind::Xray, version >= (26, 12, 22))
+        .expect("Xray tunnel lifetime should match the selected release");
+    run_target(TargetKind::Chimera, false)
+        .expect("Chimera preserves an unmanaged SOCKS tunnel after RemoveInbound");
 }
 
 #[test]
@@ -1301,8 +1351,14 @@ fn grpc_add_inbound_bind_failure_rollback_baseline() {
         probe(TargetKind::Chimera).expect("probe chimera bind-failure behavior");
     eprintln!("bind failure baseline: xray={xray:?} chimera={chimera:?}");
     assert_eq!(xray.0, Code::Unknown);
-    assert!(xray.1, "fixed Xray baseline retains the failed handler tag");
-    assert_eq!(xray.2, Code::Unknown);
+    let version = lifecycle_version(&xray_version(&resolve_xray_bin()));
+    if version >= (26, 11, 9) {
+        assert!(!xray.1, "Xray rolls back a failed registration");
+        assert_eq!(xray.2, Code::Ok);
+    } else {
+        assert!(xray.1, "older Xray retains the failed handler tag");
+        assert_eq!(xray.2, Code::Unknown);
+    }
     assert_eq!(chimera.0, Code::Unknown);
     assert!(
         !chimera.1,
