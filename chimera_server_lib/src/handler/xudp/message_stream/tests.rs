@@ -437,6 +437,47 @@ fn keepalive_payload_is_discarded_before_next_data_frame() {
 }
 
 #[tokio::test]
+async fn local_end_invalidates_buffered_keep_and_permits_a_fresh_new() {
+    let (mut client, server) = duplex(2048);
+    let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53);
+    let mut frames =
+        encode_data_frame(SessionStatus::New, 61, Some(target.clone()), b"first");
+    frames.extend_from_slice(&encode_data_frame(
+        SessionStatus::Keep,
+        61,
+        None,
+        b"late",
+    ));
+    frames.extend_from_slice(&encode_data_frame(
+        SessionStatus::New,
+        61,
+        Some(target),
+        b"fresh",
+    ));
+    client.write_all(&frames).await.unwrap();
+    let mut stream = XudpMessageStream::new(Box::new(TestStream(server)));
+    let first = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(first, SessionMessage::Data {is_new:true,payload,..} if payload == b"first")
+    );
+    poll_fn(|cx| Pin::new(&mut stream).poll_write_session_end(cx, 61, true))
+        .await
+        .unwrap();
+    let late = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert_eq!(late, SessionMessage::End { session_id: 61 });
+    let fresh = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(fresh, SessionMessage::Data {is_new:true,payload,..} if payload == b"fresh")
+    );
+}
+
+#[tokio::test]
 async fn unknown_keep_writes_end_reply_and_keeps_stream_open() {
     let (mut client, server) = duplex(2048);
     let target = NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53);

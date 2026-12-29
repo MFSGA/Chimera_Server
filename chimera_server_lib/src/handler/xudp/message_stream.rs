@@ -28,24 +28,15 @@ const MAX_FRAME_SIZE: usize = 2 + 512 + 2 + u16::MAX as usize;
 const CHANNEL_CAPACITY: usize = 16;
 const MAX_CONSECUTIVE_CONTROL_FRAMES: usize = 1024;
 
-type IncomingResult = std::io::Result<IncomingMessage>;
-
-enum IncomingMessage {
-    Data {
-        session_id: u16,
-        payload: BytesMut,
-        target: NetLocation,
-        global_id: Option<[u8; 8]>,
-        is_new: bool,
-    },
-    End {
-        session_id: u16,
-        reply: bool,
-    },
-}
+type IncomingResult = std::io::Result<BytesMut>;
 
 pub(crate) struct XudpMessageStream {
     receiver: mpsc::Receiver<IncomingResult>,
+    // Decode only on delivery. A local END must invalidate even those
+    // KEEP frames that were read ahead from the physical stream.
+    buffer: BytesMut,
+    sessions: HashMap<u16, XudpSessionState>,
+    consecutive_control_frames: usize,
     writer: WriteHalf<Box<dyn AsyncStream>>,
     pending_write: BytesMut,
     pending_write_offset: usize,
@@ -83,6 +74,9 @@ impl XudpMessageStream {
         let reader_task = tokio::spawn(run_reader(reader, sender));
         Self {
             receiver,
+            buffer: BytesMut::new(),
+            sessions: HashMap::new(),
+            consecutive_control_frames: 0,
             writer,
             pending_write: BytesMut::new(),
             pending_write_offset: 0,
@@ -196,41 +190,55 @@ impl AsyncReadSessionMessage for XudpMessageStream {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Pending => return Poll::Pending,
         }
-        match Pin::new(&mut this.receiver).poll_recv(cx) {
-            Poll::Ready(Some(Ok(IncomingMessage::Data {
-                session_id,
-                payload,
-                target,
-                global_id,
-                is_new,
-            }))) => Poll::Ready(Ok(SessionMessage::Data {
-                session_id,
-                target,
-                payload: payload.to_vec(),
-                global_id,
-                is_new,
-            })),
-            Poll::Ready(Some(Ok(IncomingMessage::End { session_id, reply }))) => {
-                if reply {
-                    this.pending_end_reply = Some((session_id, false));
-                    match this.poll_pending_end_reply(cx) {
-                        Poll::Ready(Ok(Some(message))) => Poll::Ready(Ok(message)),
-                        Poll::Ready(Ok(None)) => unreachable!(
-                            "pending XUDP End reply disappeared before completion"
-                        ),
-                        Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                        Poll::Pending => Poll::Pending,
+        loop {
+            match decode_frame_with_control_count(
+                &mut this.buffer,
+                &mut this.sessions,
+                &mut this.consecutive_control_frames,
+            )? {
+                Some(DecodedFrame::Data {
+                    session_id,
+                    payload,
+                    target,
+                    global_id,
+                    is_new,
+                }) => {
+                    return Poll::Ready(Ok(SessionMessage::Data {
+                        session_id,
+                        payload: payload.to_vec(),
+                        target,
+                        global_id,
+                        is_new,
+                    }));
+                }
+                Some(DecodedFrame::End { session_id, reply }) => {
+                    if reply {
+                        this.pending_end_reply = Some((session_id, false));
+                        return this.poll_pending_end_reply(cx).map(|result| result.map(|msg|
+                            msg.expect("pending XUDP End reply disappeared before completion")
+                        ));
                     }
-                } else {
-                    Poll::Ready(Ok(SessionMessage::End { session_id }))
+                    return Poll::Ready(Ok(SessionMessage::End { session_id }));
+                }
+                None if this.buffer.len() >= MAX_FRAME_SIZE => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "XUDP frame exceeds maximum size",
+                    )));
+                }
+                None => {}
+            }
+            match std::task::ready!(this.receiver.poll_recv(cx)) {
+                Some(Ok(bytes)) if this.buffer.is_empty() => this.buffer = bytes,
+                Some(Ok(bytes)) => this.buffer.extend_from_slice(&bytes),
+                Some(Err(error)) => return Poll::Ready(Err(error)),
+                None => {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "XUDP reader stopped",
+                    )));
                 }
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Err(error)),
-            Poll::Ready(None) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "XUDP reader stopped",
-            ))),
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -278,6 +286,7 @@ impl AsyncWriteSessionMessage for XudpMessageStream {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         if this.pending_write.is_empty() {
+            this.sessions.remove(&session_id);
             if let Some(prefix) = this.write_prefix.take() {
                 this.pending_write.extend_from_slice(&prefix);
             }
@@ -351,76 +360,19 @@ async fn run_reader<R>(mut reader: R, sender: mpsc::Sender<IncomingResult>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut buffer = BytesMut::with_capacity(READ_CHUNK_SIZE);
-    let mut sessions = HashMap::<u16, XudpSessionState>::new();
-    let mut consecutive_control_frames = 0usize;
-
     loop {
-        match decode_frame_with_control_count(
-            &mut buffer,
-            &mut sessions,
-            &mut consecutive_control_frames,
-        ) {
-            Ok(Some(DecodedFrame::Data {
-                session_id,
-                payload,
-                target,
-                global_id,
-                is_new,
-            })) => {
-                let result = Ok(IncomingMessage::Data {
-                    session_id,
-                    payload,
-                    target,
-                    global_id,
-                    is_new,
-                });
-                if sender.send(result).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            Ok(Some(DecodedFrame::End { session_id, reply })) => {
-                if sender
-                    .send(Ok(IncomingMessage::End { session_id, reply }))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = sender.send(Err(error)).await;
-                break;
-            }
-        }
-
-        if buffer.len() >= MAX_FRAME_SIZE {
-            let _ = sender
-                .send(Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "XUDP frame exceeds maximum size",
-                )))
-                .await;
-            break;
-        }
-        match reader.read_buf(&mut buffer).await {
-            Ok(0) => {
-                let _ = sender
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "XUDP stream closed",
-                    )))
-                    .await;
-                break;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = sender.send(Err(error)).await;
-                break;
-            }
+        let mut buffer = BytesMut::with_capacity(READ_CHUNK_SIZE);
+        let result = match reader.read_buf(&mut buffer).await {
+            Ok(0) => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "XUDP stream closed",
+            )),
+            Ok(_) => Ok(buffer),
+            Err(error) => Err(error),
+        };
+        let finished = result.is_err();
+        if sender.send(result).await.is_err() || finished {
+            return;
         }
     }
 }
