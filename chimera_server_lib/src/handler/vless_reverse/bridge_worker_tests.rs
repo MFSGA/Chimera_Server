@@ -979,6 +979,62 @@ async fn mux_tcp_relay_repeatedly_returns_final_data_after_client_half_close() {
 }
 
 #[tokio::test]
+async fn portal_udp_keeps_return_target_and_releases_bridge_on_cancellation() {
+    let (portal_wire, bridge_wire) = duplex(8192);
+    let (local, _peer) = duplex(1024);
+    let dispatcher = Arc::new(FakeDispatcher::new(local));
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(bridge_wire)),
+        "bridge-in".into(),
+        dispatcher,
+    );
+    let portal = MuxClientWorker::new(
+        41,
+        Box::new(ReverseSessionStream::new(portal_wire)),
+        SessionLimits::default(),
+    );
+    portal.control_session_became_active().unwrap();
+    let open = || {
+        portal
+            .open_packet_session(
+                udp_destination(Ipv4Addr::LOCALHOST, 5300),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let mut a = open();
+    let mut b = open();
+    timeout(Duration::from_secs(2), async {
+        for session in [&mut b, &mut a] {
+            for port in [5300, 5301, 5300] {
+                let target = udp_destination(Ipv4Addr::LOCALHOST, port);
+                session
+                    .send(Bytes::from_static(b"hello"), Some(target.clone()))
+                    .await
+                    .unwrap();
+                let (_, source) = session.recv().await.unwrap().unwrap();
+                assert_eq!(source, Some(target));
+            }
+        }
+        assert_eq!(bridge.active_connections(), 2);
+        drop(a);
+        while bridge.active_connections() != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(portal.active_connections(), 1);
+        b.send(Bytes::from_static(b"survivor"), None).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"survivor".as_slice());
+        drop(b);
+        while bridge.active_connections() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mux_server_routes_udp_packets_and_target_overrides() {
     let (physical, mut portal) = duplex(16 * 1024);
     let (local, _local_peer) = duplex(4096);

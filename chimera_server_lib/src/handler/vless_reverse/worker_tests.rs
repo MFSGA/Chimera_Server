@@ -497,3 +497,72 @@ async fn runtime_picker_uses_least_loaded_active_worker_only() {
         .expect_err("DRAIN/CLOSED workers must not be selected");
     assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
 }
+
+#[tokio::test]
+async fn saturated_route_dropped_during_keep_preserves_second_session() {
+    let (worker, mut peer) = worker_with_peer(11, 8192, SessionLimits::default());
+    worker.control_session_became_active().unwrap();
+    let open = || {
+        worker
+            .open_packet_session(udp_target(Ipv4Addr::LOCALHOST, 53), None, None)
+            .unwrap()
+    };
+    let mut a = open();
+    let mut b = open();
+    let frame = |id| MuxFrame {
+        metadata: FrameMetadata {
+            session_id: id,
+            status: SessionStatus::Keep,
+            option: FrameOption::default().with_data(),
+            target: None,
+            source: None,
+            local: None,
+            global_id: None,
+        },
+        payload: Bytes::from_static(b"echo"),
+    };
+    timeout(Duration::from_secs(2), async {
+        a.send(Bytes::from_static(b"a"), None).await.unwrap();
+        b.send(Bytes::from_static(b"b"), None).await.unwrap();
+        let aid = read_frame(&mut peer).await.unwrap().metadata.session_id;
+        let bid = read_frame(&mut peer).await.unwrap().metadata.session_id;
+        for _ in 0..=super::INBOUND_FRAME_CAPACITY {
+            write_remote_frame(&mut peer, frame(aid)).await;
+        }
+        // The reader holds the second sender while waiting on the full route.
+        while a.inbound.len() != super::INBOUND_FRAME_CAPACITY
+            || a.inbound.sender_strong_count() < 2
+        {
+            tokio::task::yield_now().await;
+        }
+        drop(a);
+        let end = read_frame(&mut peer).await.unwrap();
+        assert_eq!(end.metadata.session_id, aid);
+        assert_eq!(end.metadata.status, SessionStatus::End);
+        write_remote_frame(&mut peer, frame(bid)).await;
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"echo".as_slice());
+        assert_eq!(worker.active_connections(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_packet_queues_one_end_even_with_no_data_permits() {
+    let (queue, mut rx) = super::FrameQueue::new();
+    let mut end = queue.reserve_end().unwrap();
+    for _ in 0..super::OUTBOUND_FRAME_CAPACITY {
+        queue.send(Bytes::from_static(b"queued")).await.unwrap();
+    }
+    assert_eq!(queue.data.available_permits(), 0);
+    end.close(3).unwrap();
+    end.close(3).unwrap();
+    for _ in 0..super::OUTBOUND_FRAME_CAPACITY {
+        drop(rx.try_recv().unwrap());
+    }
+    let bytes = rx.try_recv().unwrap().0;
+    let frame = read_frame(&mut bytes.as_ref()).await.unwrap();
+    assert_eq!(frame.metadata.session_id, 3);
+    assert_eq!(frame.metadata.status, SessionStatus::End);
+    assert!(rx.try_recv().is_err());
+}

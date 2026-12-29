@@ -622,7 +622,7 @@ fn start_reverse_session_udp_session(
                             };
                             let payload_length = payload.payload.len();
                             let target = payload.target_addr;
-                            let destination = (target != fallback_source).then(|| Destination {
+                            let destination = Some(Destination {
                                 network: TargetNetwork::Udp,
                                 location: NetLocation::from_ip_addr(target.ip(), target.port()),
                             });
