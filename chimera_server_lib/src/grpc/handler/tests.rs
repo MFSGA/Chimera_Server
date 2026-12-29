@@ -4632,3 +4632,91 @@ async fn handler_alters_wireguard_peers_without_restarting_inbound() {
     assert!(!abort_handle.is_finished());
     assert!(runtime.stop_inbound_tasks(&inbound_tag).await);
 }
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn removal_receipt_tracks_old_grant_even_after_identical_readd() {
+    use proto::chimera::app::sessions::Operation;
+    use proto::xray::app::proxyman::command::{
+        AddUserOperation, AlterInboundRequest, RemoveUserOperation,
+    };
+    let tag = "panel";
+    let inbound = ServerConfig {
+        tag: tag.into(),
+        bind_location: BindLocation::Address(NetLocation::new(
+            Address::Ipv4(Ipv4Addr::LOCALHOST),
+            0,
+        )),
+        protocol: ServerProxyConfig::Vless {
+            users: vec![],
+            fallbacks: vec![],
+        },
+        transport: Transport::Tcp,
+        quic_settings: None,
+        sniffing: None,
+        tcp_socket_policy: None,
+    };
+    let service = HandlerServiceImpl::new(RuntimeState::new(vec![inbound], vec![]));
+    let manager = &service.inbound_manager;
+    manager.enable_panel(&[tag.into()]).unwrap();
+    let scope = manager.scope(tag).unwrap();
+    let history = &manager.panel.get().unwrap().history;
+    let alter = |op| {
+        service.alter_inbound(Request::new(AlterInboundRequest {
+            tag: tag.into(),
+            operation: Some(op),
+        }))
+    };
+    let add = |id: &str| {
+        let mut user = vision_test_user("9199ca5b-1850-4ae6-a4fa-fd6384073692", "");
+        user.email = id.into();
+        HandlerServiceImpl::typed_message(
+            TYPE_ADD_USER_OPERATION,
+            AddUserOperation { user: Some(user) },
+        )
+    };
+    let remove = |id: &str| {
+        HandlerServiceImpl::typed_message(
+            TYPE_REMOVE_USER_OPERATION,
+            RemoveUserOperation { email: id.into() },
+        )
+    };
+    alter(add("12")).await.unwrap();
+    let lease = scope.handshake().register(tag, "vless", "12").unwrap();
+    let late = scope.handshake();
+    assert!(alter(add("13")).await.is_err());
+    assert!(alter(remove(" 12")).await.is_err());
+    assert!(alter(remove("13")).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), lease.interrupted())
+            .await
+            .is_err()
+    );
+    let response = alter(remove("12")).await.unwrap();
+    let bytes = response
+        .metadata()
+        .get_bin("chimera-session-bin")
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let receipt = Operation::decode(bytes).unwrap();
+    assert!(receipt.revocation);
+    assert_eq!(receipt.counts[0].matched, 1);
+    assert_eq!(receipt.counts[0].closed, 0);
+    alter(add("12")).await.unwrap();
+    let fresh = scope.handshake().register(tag, "vless", "12").unwrap();
+    assert!(late.register(tag, "vless", "12").is_err());
+    drop(lease);
+    let poll = history
+        .get(&receipt.instance, &receipt.operation_id)
+        .unwrap();
+    assert_eq!(
+        poll.report(&receipt.instance, Duration::ZERO).await.counts[0].closed,
+        1
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), fresh.interrupted())
+            .await
+            .is_err()
+    );
+}

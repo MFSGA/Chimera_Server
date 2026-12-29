@@ -48,6 +48,7 @@ use prost::Message;
 use super::proto;
 
 mod inbound_adapter;
+mod managed;
 mod outbound_adapter;
 mod user_management;
 mod wire;
@@ -152,6 +153,10 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
         Status,
     > {
         let request = request.into_inner();
+        let _guard = match self.inbound_manager.panel.get() {
+            Some(panel) => Some(panel.writes.lock().await),
+            None => None,
+        };
         self.inbound_manager
             .remove_started(&request.tag)
             .await
@@ -181,6 +186,14 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
             ));
         }
 
+        // Serialize managed changes across concurrent HandlerService callers.
+        // The data plane never acquires this async writer lock.
+        let _guard = match self.inbound_manager.panel.get() {
+            Some(panel) => Some(panel.writes.lock().await),
+            None => None,
+        };
+        let change = self.managed_change(&request.tag, &operation)?;
+
         #[cfg(feature = "wireguard")]
         if self.runtime.wireguard_peer_store(&request.tag).is_some() {
             self.runtime
@@ -189,9 +202,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                 })
                 .await
                 .map_err(Self::map_alter_inbound_error)?;
-            return Ok(Response::new(
-                proto::xray::app::proxyman::command::AlterInboundResponse {},
-            ));
+            return self.published(change).await;
         }
 
         #[cfg(feature = "shadowsocks")]
@@ -214,9 +225,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                 )
                 .await
                 .map_err(Self::map_alter_inbound_error)?;
-            return Ok(Response::new(
-                proto::xray::app::proxyman::command::AlterInboundResponse {},
-            ));
+            return self.published(change).await;
         }
 
         #[cfg(feature = "hysteria")]
@@ -237,9 +246,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                 )
                 .await
                 .map_err(Self::map_alter_inbound_error)?;
-            return Ok(Response::new(
-                proto::xray::app::proxyman::command::AlterInboundResponse {},
-            ));
+            return self.published(change).await;
         }
 
         #[cfg(feature = "trojan")]
@@ -260,9 +267,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                 )
                 .await
                 .map_err(Self::map_alter_inbound_error)?;
-            return Ok(Response::new(
-                proto::xray::app::proxyman::command::AlterInboundResponse {},
-            ));
+            return self.published(change).await;
         }
 
         #[cfg(feature = "vmess")]
@@ -283,9 +288,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
                 )
                 .await
                 .map_err(Self::map_alter_inbound_error)?;
-            return Ok(Response::new(
-                proto::xray::app::proxyman::command::AlterInboundResponse {},
-            ));
+            return self.published(change).await;
         }
 
         #[cfg(feature = "vless")]
@@ -324,9 +327,7 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
 
         alter_result.map_err(Self::map_alter_inbound_error)?;
 
-        Ok(Response::new(
-            proto::xray::app::proxyman::command::AlterInboundResponse {},
-        ))
+        self.published(change).await
     }
 
     async fn list_inbounds(
