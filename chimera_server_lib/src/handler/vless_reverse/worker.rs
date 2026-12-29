@@ -89,13 +89,17 @@ impl FrameQueue {
 struct EndSlot(Option<(mpsc::OwnedPermit<QueuedFrame>, OwnedSemaphorePermit)>);
 
 impl EndSlot {
-    fn close(&mut self, session_id: u16) -> std::io::Result<()> {
+    fn close(&mut self, session_id: u16, interrupted: bool) -> std::io::Result<()> {
         if let Some((slot, permit)) = self.0.take() {
             let end = encode_frame(&MuxFrame {
                 metadata: FrameMetadata {
                     session_id,
                     status: SessionStatus::End,
-                    option: FrameOption::default(),
+                    option: if interrupted {
+                        FrameOption::default().with_error()
+                    } else {
+                        FrameOption::default()
+                    },
                     target: None,
                     source: None,
                     local: None,
@@ -184,7 +188,7 @@ impl ReversePacketSession {
         if self.first || self.core.phase() == WorkerPhase::Closed {
             return Ok(());
         }
-        self.end.close(self.session_id)
+        self.end.close(self.session_id, false)
     }
 
     pub(crate) async fn recv(
@@ -202,7 +206,7 @@ impl ReversePacketSession {
 impl Drop for ReversePacketSession {
     fn drop(&mut self) {
         if !self.first && self.core.phase() != WorkerPhase::Closed {
-            let _ = self.end.close(self.session_id);
+            let _ = self.end.close(self.session_id, true);
         }
         self.sessions
             .lock()
@@ -730,7 +734,7 @@ async fn run_tcp_session(
         _=relay=>false,
     };
     if interrupted && !first && core.phase() != WorkerPhase::Closed {
-        let _ = end.close(session_id);
+        let _ = end.close(session_id, true);
     }
     sessions
         .lock()

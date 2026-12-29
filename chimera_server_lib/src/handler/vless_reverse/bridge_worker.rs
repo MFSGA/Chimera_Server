@@ -80,21 +80,6 @@ struct BridgeRoute {
     stop: CancellationToken,
 }
 
-impl BridgeRoute {
-    async fn send(&self, event: InboundEvent) -> Result<(), ()> {
-        // Preserve transient backpressure, but bound how long one blocked
-        // target can hold the shared physical reader ahead of a full END.
-        match tokio::time::timeout(Duration::from_secs(1), self.tx.send(event)).await
-        {
-            Ok(Ok(())) => Ok(()),
-            _ => {
-                self.stop.cancel();
-                Err(())
-            }
-        }
-    }
-}
-
 #[async_trait]
 pub(crate) trait BridgeTcpDispatcher: Send + Sync {
     async fn open_tcp(
@@ -314,7 +299,9 @@ async fn run_physical_reader<R>(
             }
             SessionStatus::Keep => forward_keep(frame, &sessions, &outbound).await,
             SessionStatus::End => {
-                if frame.metadata.option.has_half_close() {
+                if frame.metadata.option.has_half_close()
+                    && !frame.metadata.option.has_error()
+                {
                     half_close_session(
                         frame.metadata.session_id,
                         &sessions,
@@ -322,7 +309,11 @@ async fn run_physical_reader<R>(
                     )
                     .await
                 } else {
-                    end_session(frame.metadata.session_id, &sessions);
+                    end_session(
+                        frame.metadata.session_id,
+                        &sessions,
+                        frame.metadata.option.has_error(),
+                    );
                     Ok(())
                 }
             }
@@ -754,6 +745,7 @@ async fn forward_keep(
         Some(route) => {
             if frame.metadata.option.has_data()
                 && route
+                    .tx
                     .send(InboundEvent::Data {
                         payload: frame.payload,
                         target: frame.metadata.target.map(|target| target.location),
@@ -772,13 +764,17 @@ async fn forward_keep(
     }
 }
 
-fn end_session(session_id: u16, sessions: &SessionRoutes) {
+fn end_session(session_id: u16, sessions: &SessionRoutes, interrupted: bool) {
     let route = sessions
         .lock()
         .expect("Reverse Bridge routes lock poisoned")
         .remove(&session_id);
-    if let Some(route) = route {
-        // END must interrupt blocked I/O even when the data FIFO is full.
+    // Normal END drops the last sender. The receiver then drains every
+    // preceding NEW/KEEP before EOF, even if not scheduled yet. Only
+    // an error END is allowed to interrupt a blocked target write.
+    if let Some(route) = route
+        && interrupted
+    {
         route.stop.cancel();
     }
 }
@@ -794,7 +790,7 @@ async fn half_close_session(
         .get(&session_id)
         .cloned();
     if let Some(route) = route
-        && route.send(InboundEvent::HalfClose).await.is_err()
+        && route.tx.send(InboundEvent::HalfClose).await.is_err()
     {
         // The task ended between route lookup and delivery. Treat the late
         // directional close as a per-session close, never a physical-link

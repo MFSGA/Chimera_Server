@@ -617,6 +617,59 @@ fn test_route(tx: mpsc::Sender<super::InboundEvent>) -> super::BridgeRoute {
 }
 
 #[tokio::test]
+async fn coalesced_new_keep_and_normal_end_preserve_all_bytes_on_a_slow_target() {
+    let (mut portal, wire) = duplex(32 * 1024);
+    let (local, mut target) = duplex(1);
+    let bridge = MuxServerWorker::new(
+        Box::new(ReverseSessionStream::new(wire)),
+        "bridge-in".into(),
+        Arc::new(FakeDispatcher::new(local)),
+    );
+    let mut frames = Vec::new();
+    let count = super::INBOUND_FRAME_CAPACITY + 4;
+    for id in 0..=count {
+        let end = id == count;
+        let frame = MuxFrame {
+            metadata: FrameMetadata {
+                session_id: 3,
+                status: if end {
+                    SessionStatus::End
+                } else if id == 0 {
+                    SessionStatus::New
+                } else {
+                    SessionStatus::Keep
+                },
+                option: if end {
+                    FrameOption::default()
+                } else {
+                    FrameOption::default().with_data()
+                },
+                target: (id == 0).then(|| tcp_destination(Ipv4Addr::LOCALHOST, 80)),
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: if end {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![id as u8])
+            },
+        };
+        frames.extend_from_slice(&encode_frame(&frame).unwrap());
+    }
+    portal.write_all(&frames).await.unwrap();
+    assert_eq!(target.read_u8().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let mut received = Vec::new();
+    timeout(Duration::from_secs(2), target.read_to_end(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, (1..count as u8).collect::<Vec<_>>());
+    assert!(bridge.is_active());
+}
+
+#[tokio::test]
 async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
     let (portal_wire, bridge_wire) = duplex(64 * 1024);
     let (local, mut blocked_target) = duplex(1);
@@ -859,7 +912,7 @@ async fn bridge_tcp_full_end_after_fin_releases_slot_and_preserves_reused_id() {
     assert_eq!(slots.available_permits(), 0);
     tx.try_send(super::InboundEvent::HalfClose).unwrap();
     assert!(futures::poll!(&mut relay).is_pending());
-    super::end_session(1, &sessions);
+    super::end_session(1, &sessions, true);
     let (replacement, _rx) = mpsc::channel(1);
     sessions
         .lock()

@@ -323,6 +323,7 @@ async fn udp_packet_session_matches_xray_reverse_mux_packet_frames() {
     let end = read_frame(&mut peer).await.expect("read UDP END frame");
     assert_eq!(end.metadata.session_id, session_id);
     assert_eq!(end.metadata.status, SessionStatus::End);
+    assert!(!end.metadata.option.has_error());
     assert!(end.payload.is_empty());
 }
 
@@ -538,6 +539,7 @@ async fn saturated_route_dropped_during_keep_preserves_second_session() {
         drop(a);
         let end = read_frame(&mut peer).await.unwrap();
         assert_eq!(end.metadata.session_id, aid);
+        assert!(end.metadata.option.has_error());
         assert_eq!(end.metadata.status, SessionStatus::End);
         write_remote_frame(&mut peer, frame(bid)).await;
         assert_eq!(b.recv().await.unwrap().unwrap().0, b"echo".as_slice());
@@ -555,8 +557,8 @@ async fn cancelled_packet_queues_one_end_even_with_no_data_permits() {
         queue.send(Bytes::from_static(b"queued")).await.unwrap();
     }
     assert_eq!(queue.data.available_permits(), 0);
-    end.close(3).unwrap();
-    end.close(3).unwrap();
+    end.close(3, true).unwrap();
+    end.close(3, true).unwrap();
     for _ in 0..super::OUTBOUND_FRAME_CAPACITY {
         drop(rx.try_recv().unwrap());
     }
@@ -608,6 +610,7 @@ async fn revocation_releases_blocked_tcp_route_without_shared_mux_shutdown() {
         assert_eq!(end.metadata.session_id, id);
         assert_eq!(end.metadata.status, SessionStatus::End);
         assert!(!end.metadata.option.has_half_close());
+        assert!(end.metadata.option.has_error());
         while !index.select(&[1]).is_empty() {
             tokio::task::yield_now().await;
         }
