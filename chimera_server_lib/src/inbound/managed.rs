@@ -107,9 +107,19 @@ impl InboundInstance {
             return Some(attach("shadowsocks", ids));
         }
         #[cfg(feature = "hysteria")]
-        if let Some(store) = &self.hysteria_users {
-            let users = store.snapshot();
-            if users.iter().any(|user| !user.xray_uuid_route) {
+        if let crate::config::server_config::ServerProxyConfig::Hysteria2 {
+            config,
+        } = &self.config.protocol
+        {
+            let users = &config.clients;
+            let mut masked = HashSet::new();
+            if users.iter().any(|user| {
+                !user.xray_uuid_route
+                    || crate::handler::hysteria2::connection::xray_uuid_auth_key(
+                        &user.password,
+                    )
+                    .is_some_and(|(key, _)| !masked.insert(key))
+            }) {
                 return None;
             }
             let ids = distinct(

@@ -68,6 +68,9 @@ static NEXT_QUIC_DIAG_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct AuthContext {
+    // TCP stream tasks keep the QUIC lease alive until their futures drop.
+    #[cfg(feature = "api")]
+    lease: Option<Arc<crate::session::control::Lease>>,
     client: Hysteria2Client,
     udp_enabled: bool,
     vless_route: u32,
@@ -249,6 +252,8 @@ pub async fn process_hysteria2_connection(
             user_store.as_deref(),
             tx_bps.clone(),
             xray_proxy_transport.as_deref(),
+            #[cfg(feature = "api")]
+            runtime.session_scope(),
         ),
         config.xray_compat,
     )
@@ -280,6 +285,8 @@ pub async fn process_hysteria2_connection(
         .map(Duration::from_secs);
     let peer_addr = connection.remote_address();
     let diagnostics_connection = connection.clone();
+    #[cfg(feature = "api")]
+    let close = connection.clone();
     let forwarding = async {
         if auth_ctx.udp_enabled {
             tokio::try_join!(
@@ -313,7 +320,20 @@ pub async fn process_hysteria2_connection(
             .await
         }
     };
-    run_with_optional_quic_stats(diagnostics_connection, forwarding).await
+    let relay = run_with_optional_quic_stats(diagnostics_connection, forwarding);
+    #[cfg(feature = "api")]
+    if let Some(lease) = &auth_ctx.lease {
+        // Hysteria authenticates one principal for the whole QUIC connection.
+        return tokio::select! {
+            biased;
+            _ = lease.interrupted() => {
+                close.close(CLOSE_ERR_CODE_OK.into(), b"session ended");
+                Ok(())
+            }
+            result = relay => result,
+        };
+    }
+    relay.await
 }
 
 async fn wait_for_quic_diag_log_slot_with(
@@ -428,6 +448,7 @@ async fn auth_hysteria2_connection(
     user_store: Option<&HysteriaUserStore>,
     tx_bps: Arc<AtomicU64>,
     xray_proxy_transport: Option<&XrayProxyTransport>,
+    #[cfg(feature = "api")] scope: Option<&crate::session::control::Scope>,
 ) -> std::io::Result<AuthContext> {
     loop {
         match h3_conn.accept().await.map_err(map_h3_error)? {
@@ -442,6 +463,8 @@ async fn auth_hysteria2_connection(
                 let request_method = req.method().clone();
                 let request_uri = req.uri().clone();
                 let request_headers = req.headers().clone();
+                #[cfg(feature = "api")]
+                let ticket = scope.map(|s| s.handshake());
                 let auth_result = match user_store {
                     Some(store) => validate_auth_request_with_store(
                         req,
@@ -456,6 +479,21 @@ async fn auth_hysteria2_connection(
                 };
                 match auth_result {
                     Ok(auth_info) => {
+                        #[cfg(feature = "api")]
+                        let lease = match (scope, ticket) {
+                            (Some(scope), Some(ticket)) => Some(Arc::new(
+                                ticket.register(
+                                    &scope.tag,
+                                    "hysteria2",
+                                    auth_info
+                                        .client
+                                        .email
+                                        .as_deref()
+                                        .unwrap_or_default(),
+                                )?,
+                            )),
+                            _ => None,
+                        };
                         let (actual_tx, response_rx, response_rx_auto) =
                             resolve_bandwidth_settings(
                                 config,
@@ -483,6 +521,8 @@ async fn auth_hysteria2_connection(
                         })?;
                         debug!("hysteria2 auth response finished");
                         return Ok(AuthContext {
+                            #[cfg(feature = "api")]
+                            lease,
                             client: auth_info.client,
                             udp_enabled: config.udp_enabled,
                             vless_route: auth_info.vless_route,
@@ -742,7 +782,7 @@ fn match_hysteria_auth(
         .map(|client| (client, 0))
 }
 
-fn xray_uuid_auth_key(auth: &str) -> Option<([u8; 16], u32)> {
+pub(crate) fn xray_uuid_auth_key(auth: &str) -> Option<([u8; 16], u32)> {
     let uuid = uuid::Uuid::parse_str(auth).ok()?;
     let mut key = *uuid.as_bytes();
     let vless_route = u16::from_be_bytes([key[6], key[7]]) as u32;

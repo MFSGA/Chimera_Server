@@ -355,6 +355,8 @@ pub(super) async fn drive_udp_datagrams(
             session_id,
             connection.clone(),
             auth_ctx.xray_compat,
+            #[cfg(feature = "api")]
+            auth_ctx.lease.as_ref(),
         )?;
 
         session
@@ -493,6 +495,7 @@ impl UdpSession {
         session_id: u32,
         connection: quinn::Connection,
         xray_compat: bool,
+        #[cfg(feature = "api")] lease: Option<&Arc<crate::session::control::Lease>>,
     ) -> std::io::Result<()> {
         if self.socket.is_some() {
             return Ok(());
@@ -509,7 +512,11 @@ impl UdpSession {
         let fallback_context = self.base_context.clone();
         let connection_guard = register_connection(Some(&self.base_context));
 
+        #[cfg(feature = "api")]
+        let lease = lease.cloned();
         let remote_task = tokio::spawn(async move {
+            #[cfg(feature = "api")]
+            let _lease = lease;
             if let Err(err) = run_udp_remote_to_local_loop(
                 session_id,
                 connection_for_task,
