@@ -670,6 +670,82 @@ async fn coalesced_new_keep_and_normal_end_preserve_all_bytes_on_a_slow_target()
 }
 
 #[tokio::test]
+async fn ordinary_end_before_task_scheduling_still_delivers_initial_tcp_and_udp() {
+    for udp in [false, true] {
+        let (tx, rx) = mpsc::channel(1);
+        let sessions = super::SessionRoutes::default();
+        let route = test_route(tx);
+        let weak = route.tx.downgrade();
+        let stop = route.stop.clone();
+        sessions.lock().unwrap().insert(1, route);
+        super::end_session(1, &sessions, false);
+        assert!(!stop.is_cancelled());
+        let (outbound, _frames) = mpsc::channel(2);
+        let initial = Bytes::from_static(b"first");
+        if udp {
+            let (requests, mut peer) = mpsc::channel(2);
+            let (_tx, responses) = mpsc::channel(1);
+            let session = super::run_udp_session(
+                1,
+                NetLocation::from_ip_addr(Ipv4Addr::LOCALHOST.into(), 53),
+                initial.clone(),
+                BridgeUdpSession {
+                    requests,
+                    responses,
+                },
+                rx,
+                outbound,
+                None,
+                None,
+            );
+            timeout(Duration::from_secs(2), session).await.unwrap();
+            assert_eq!(peer.recv().await.unwrap().payload, initial);
+        } else {
+            let (a, mut b) = duplex(64);
+            let session = super::run_tcp_session(
+                1,
+                Box::new(ReverseSessionStream::new(a)),
+                initial.clone(),
+                rx,
+                weak,
+                outbound,
+                sessions,
+                stop,
+                None,
+            );
+            timeout(Duration::from_secs(2), session).await.unwrap();
+            let mut received = Vec::new();
+            b.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, initial);
+        }
+    }
+}
+
+#[test]
+fn abort_lookahead_never_crosses_id_reuse_or_a_graceful_end() {
+    for boundary in [SessionStatus::End, SessionStatus::New] {
+        let frame = |status, option| MuxFrame {
+            metadata: FrameMetadata {
+                session_id: 4,
+                status,
+                option,
+                target: None,
+                source: None,
+                local: None,
+                global_id: None,
+            },
+            payload: Bytes::new(),
+        };
+        let mut queued = std::collections::VecDeque::from([
+            frame(boundary, FrameOption::default()),
+            frame(SessionStatus::End, FrameOption::default().with_error()),
+        ]);
+        assert!(!super::take_abort(&mut queued, 4));
+        assert_eq!(queued.len(), 2);
+    }
+}
+
+#[tokio::test]
 async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
     let (portal_wire, bridge_wire) = duplex(64 * 1024);
     let (local, mut blocked_target) = duplex(1);
@@ -716,8 +792,18 @@ async fn full_bridge_queue_cannot_hide_an_end_or_block_another_user() {
         b.send(Bytes::from_static(b"first"), None).await.unwrap();
         assert_eq!(b.recv().await.unwrap().unwrap().0, b"first".as_slice());
         assert_eq!(bridge.active_connections(), 2);
+        // Block the reader in KEEP before the abort is sent. Also place
+        // another user's frame between KEEP and the abort on the wire.
+        a.write_all(b"blocked KEEP").await.unwrap();
+        while tx.strong_count() < 3 {
+            tokio::task::yield_now().await;
+        }
+        b.send(Bytes::from_static(b"preceding"), None)
+            .await
+            .unwrap();
         drop(a);
         tx.closed().await;
+        assert_eq!(b.recv().await.unwrap().unwrap().0, b"preceding".as_slice());
         assert_eq!(bridge.active_connections(), 1);
         b.send(Bytes::from_static(b"survivor"), None).await.unwrap();
         assert_eq!(b.recv().await.unwrap().unwrap().0, b"survivor".as_slice());

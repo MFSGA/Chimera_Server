@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -10,6 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::{Stream, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -230,9 +231,62 @@ impl Drop for MuxServerWorker {
     }
 }
 
+// The portal queues at most 16 normal frames. Keep a bounded lookahead
+// while a logical DATA/FIN dispatch waits for space. An error END may
+// overtake its own undelivered data but never a normal END or a new grant
+// reusing that ID. A slow peer otherwise keeps ordinary TCP backpressure.
+const BRIDGE_LOOKAHEAD: usize = 32;
+
+fn take_abort(queued: &mut VecDeque<MuxFrame>, session_id: u16) -> bool {
+    let boundary = queued.iter().position(|frame| {
+        let meta = &frame.metadata;
+        meta.session_id == session_id
+            && (meta.status == SessionStatus::New
+                || (meta.status == SessionStatus::End
+                    && (!meta.option.has_half_close() || meta.option.has_error())))
+    });
+    if let Some(index) = boundary
+        && queued[index].metadata.status == SessionStatus::End
+        && queued[index].metadata.option.has_error()
+    {
+        for position in (0..=index).rev() {
+            if queued[position].metadata.session_id == session_id {
+                queued.remove(position);
+            }
+        }
+        return true;
+    }
+    false
+}
+
+async fn deliver_with_lookahead(
+    delivery: impl Future<Output = std::io::Result<()>>,
+    session_id: u16,
+    sessions: &SessionRoutes,
+    queued: &mut VecDeque<MuxFrame>,
+    source: &mut (impl Stream<Item = std::io::Result<MuxFrame>> + Unpin),
+    cancellation: &CancellationToken,
+) -> std::io::Result<()> {
+    tokio::pin!(delivery);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+            result = &mut delivery => return result,
+            frame = source.next(), if queued.len()<BRIDGE_LOOKAHEAD => {
+                queued.push_back(frame.ok_or(std::io::ErrorKind::UnexpectedEof)??);
+            }
+        }
+        if take_abort(queued, session_id) {
+            end_session(session_id, sessions, true);
+            return Ok(());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_physical_reader<R>(
-    mut reader: R,
+    reader: R,
     reverse_tag: String,
     dispatcher: Arc<dyn BridgeTcpDispatcher>,
     sessions: SessionRoutes,
@@ -246,11 +300,22 @@ async fn run_physical_reader<R>(
 ) where
     R: AsyncRead + Unpin,
 {
-    loop {
-        let frame = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            frame = read_frame_with_source_and_local(&mut reader, true) => frame,
+    // Keep a partially read frame alive when a pending delivery becomes writable.
+    let source = futures::stream::unfold(reader, |mut reader| async move {
+        let frame = read_frame_with_source_and_local(&mut reader, true).await;
+        Some((frame, reader))
+    });
+    futures::pin_mut!(source);
+    let mut queued = VecDeque::new();
+    while !cancellation.is_cancelled() {
+        let frame = if let Some(frame) = queued.pop_front() {
+            Ok(frame)
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => break,
+                frame = source.next() => frame.expect("frame stream is infinite"),
+            }
         };
         let frame = match frame {
             Ok(frame) => frame,
@@ -281,6 +346,15 @@ async fn run_physical_reader<R>(
         let frame_status = frame.metadata.status;
         let has_data = frame.metadata.option.has_data();
         let half_close = frame.metadata.option.has_half_close();
+        let directional_end = frame_status == SessionStatus::End
+            && half_close
+            && !frame.metadata.option.has_error();
+        if (frame_status == SessionStatus::Keep || directional_end)
+            && take_abort(&mut queued, session_id)
+        {
+            end_session(session_id, &sessions, true);
+            continue;
+        }
         let result = match frame.metadata.status {
             SessionStatus::New => {
                 handle_new_tcp(
@@ -297,25 +371,31 @@ async fn run_physical_reader<R>(
                 )
                 .await
             }
-            SessionStatus::Keep => forward_keep(frame, &sessions, &outbound).await,
-            SessionStatus::End => {
-                if frame.metadata.option.has_half_close()
-                    && !frame.metadata.option.has_error()
-                {
-                    half_close_session(
-                        frame.metadata.session_id,
-                        &sessions,
-                        &outbound,
-                    )
-                    .await
-                } else {
-                    end_session(
-                        frame.metadata.session_id,
-                        &sessions,
-                        frame.metadata.option.has_error(),
-                    );
-                    Ok(())
-                }
+            SessionStatus::End if !directional_end => {
+                end_session(
+                    session_id,
+                    &sessions,
+                    frame.metadata.option.has_error(),
+                );
+                Ok(())
+            }
+            SessionStatus::Keep | SessionStatus::End => {
+                let delivery = async {
+                    if directional_end {
+                        half_close_session(session_id, &sessions, &outbound).await
+                    } else {
+                        forward_keep(frame, &sessions, &outbound).await
+                    }
+                };
+                deliver_with_lookahead(
+                    delivery,
+                    session_id,
+                    &sessions,
+                    &mut queued,
+                    &mut source,
+                    &cancellation,
+                )
+                .await
             }
             SessionStatus::KeepAlive => Ok(()),
         };
