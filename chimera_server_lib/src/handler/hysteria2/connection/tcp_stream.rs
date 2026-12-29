@@ -160,17 +160,14 @@ pub(super) async fn handle_tcp_stream(
         }
     };
 
-    let mut context = hysteria2_traffic_context(
+    let context = hysteria2_traffic_context(
         &auth_ctx.client,
         inbound_tag.as_str(),
         peer_addr,
         &runtime.traffic_policy(),
     );
-    if let Some(tag) = connection.outbound_tag {
-        context = context.with_outbound_tag(tag);
-    }
-
-    proxy_tcp(stream, connection.stream, context).await
+    let session = MeteredConnection::new(Some(context), connection.outbound_tag);
+    proxy_tcp(stream, connection.stream, session).await
 }
 
 pub(super) struct TcpRequest {
@@ -258,19 +255,14 @@ impl TcpRequest {
 pub(super) async fn proxy_tcp(
     quic_stream: H3RawStream,
     tcp_stream: Box<dyn crate::async_stream::AsyncStream>,
-    context: TrafficContext,
+    session: MeteredConnection,
 ) -> std::io::Result<()> {
-    let _connection_guard = register_connection(Some(&context));
     let (mut quic_reader, mut quic_writer) = quic_stream.into_relay_parts();
     let (tcp_reader, mut tcp_writer) = tokio::io::split(tcp_stream);
-    let mut tcp_reader = MeteredStream::new(
-        tcp_reader,
-        Some(context.clone()),
-        TrafficDirection::Download,
-    );
+    let mut tcp_reader = session.download(tcp_reader);
 
     let result = tokio::try_join!(
-        copy_owned_chunks(&mut quic_reader, &mut tcp_writer, Some(&context)),
+        copy_owned_chunks(&mut quic_reader, &mut tcp_writer, session.context()),
         copy_tcp_to_h3(&mut tcp_reader, &mut quic_writer),
     );
     match result {

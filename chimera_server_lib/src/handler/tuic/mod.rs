@@ -25,9 +25,7 @@ use crate::{
     outbound::connect_tcp_outbound,
     resolver::Resolver,
     runtime::DataPlaneRuntime,
-    traffic::{
-        MeteredStream, TrafficContext, TrafficDirection, register_connection,
-    },
+    traffic::{MeteredConnection, TrafficContext},
     util::{allocate_vec, socket::new_socket2_udp_socket_with_buffer_size},
 };
 
@@ -537,32 +535,19 @@ async fn process_tcp_stream(
         }
     };
 
-    let mut context = context.traffic_context();
-    if let Some(tag) = connection.outbound_tag {
-        context = context.with_outbound_tag(tag);
-    }
-    let _connection_guard = register_connection(Some(&context));
-
-    let mut server_stream = MeteredStream::new(
-        QuicStream::from((send, recv)),
-        Some(context.clone()),
-        TrafficDirection::Upload,
+    let session = MeteredConnection::new(
+        Some(context.traffic_context()),
+        connection.outbound_tag,
     );
-    let mut client_stream = MeteredStream::new(
-        connection.stream,
-        Some(context),
-        TrafficDirection::Download,
-    );
+    let mut server_stream = session.upload(QuicStream::from((send, recv)));
+    let mut client_stream = session.download(connection.stream);
     let copy_result =
         tokio::io::copy_bidirectional(&mut server_stream, &mut client_stream).await;
 
     let _ = server_stream.shutdown().await;
     let _ = client_stream.shutdown().await;
 
-    match copy_result {
-        Ok(_) => Ok(()),
-        Err(err) => Err(err),
-    }
+    copy_result.map(|_| ())
 }
 
 async fn read_address(

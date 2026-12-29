@@ -1495,14 +1495,10 @@ async fn xray_client_can_proxy_tcp_through_chimera_shadowsocks() {
                         "network": "tcp,udp"
                     }
                 }],
-                "outbounds": [{
-                    "tag": "direct",
-                    "protocol": "freedom",
-                    "settings": {"finalRules": [
-                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
-                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
-                    ]}
-                }]
+                "outbounds": [loopback_freedom_outbound([
+                    ("tcp", echo_addr.port()),
+                    ("udp", udp_echo_addr.port()),
+                ])]
             }),
         );
         write_json(
@@ -1519,14 +1515,9 @@ async fn xray_client_can_proxy_tcp_through_chimera_shadowsocks() {
                 "outbounds": [{
                     "tag": "to-chimera",
                     "protocol": "shadowsocks",
-                    "settings": {
-                        "servers": [{
-                            "address": "127.0.0.1",
-                            "port": chimera_port,
-                            "method": method,
-                            "password": "chimera-shadow-password"
-                        }]
-                    },
+                    "settings": xray_shadowsocks_settings(
+                        chimera_port, method, "chimera-shadow-password"
+                    ),
                     "streamSettings": {
                         "network": "tcp",
                         "security": "none"
@@ -1589,10 +1580,10 @@ async fn xray_clients_can_use_multiple_legacy_shadowsocks_users() {
                     "network": "tcp,udp"
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_freedom_outbound([
+                ("tcp", echo_addr.port()),
+                ("udp", udp_echo_addr.port()),
+            ])]
         }),
     );
 
@@ -1621,14 +1612,9 @@ async fn xray_clients_can_use_multiple_legacy_shadowsocks_users() {
                 "outbounds": [{
                     "tag": "to-chimera",
                     "protocol": "shadowsocks",
-                    "settings": {
-                        "servers": [{
-                            "address": "127.0.0.1",
-                            "port": chimera_port,
-                            "method": method,
-                            "password": password
-                        }]
-                    }
+                    "settings": xray_shadowsocks_settings(
+                        chimera_port, method, password
+                    )
                 }]
             }),
         );
@@ -1689,10 +1675,10 @@ async fn xray_clients_can_use_shadowsocks_2022_eih_users() {
                     "network": "tcp,udp"
                 }
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom"
-            }]
+            "outbounds": [loopback_freedom_outbound([
+                ("tcp", echo_addr.port()),
+                ("udp", udp_echo_addr.port()),
+            ])]
         }),
     );
 
@@ -1718,14 +1704,9 @@ async fn xray_clients_can_use_shadowsocks_2022_eih_users() {
                 "outbounds": [{
                     "tag": "to-chimera",
                     "protocol": "shadowsocks",
-                    "settings": {
-                        "servers": [{
-                            "address": "127.0.0.1",
-                            "port": chimera_port,
-                            "method": "2022-blake3-aes-128-gcm",
-                            "password": format!("{server_psk}:{user_psk}")
-                        }]
-                    }
+                    "settings": xray_shadowsocks_settings(
+                        chimera_port, "2022-blake3-aes-128-gcm", &format!("{server_psk}:{user_psk}")
+                    )
                 }]
             }),
         );
@@ -1791,14 +1772,10 @@ async fn xray_client_can_proxy_tcp_and_aes_udp_through_chimera_shadowsocks_2022(
                         "network": network
                     }
                 }],
-                "outbounds": [{
-                    "tag": "direct",
-                    "protocol": "freedom",
-                    "settings": {"finalRules": [
-                        {"action": "allow", "network": "tcp", "port": echo_addr.port(), "ip": "127.0.0.1/32"},
-                        {"action": "allow", "network": "udp", "port": udp_echo_addr.port(), "ip": "127.0.0.1/32"}
-                    ]}
-                }]
+                "outbounds": [loopback_freedom_outbound([
+                    ("tcp", echo_addr.port()),
+                    ("udp", udp_echo_addr.port()),
+                ])]
             }),
         );
         write_json(
@@ -1815,14 +1792,9 @@ async fn xray_client_can_proxy_tcp_and_aes_udp_through_chimera_shadowsocks_2022(
                 "outbounds": [{
                     "tag": "to-chimera",
                     "protocol": "shadowsocks",
-                    "settings": {
-                        "servers": [{
-                            "address": "127.0.0.1",
-                            "port": chimera_port,
-                            "method": method,
-                            "password": key
-                        }]
-                    },
+                    "settings": xray_shadowsocks_settings(
+                        chimera_port, method, key
+                    ),
                     "streamSettings": {
                         "network": "tcp",
                         "security": "none"
@@ -2908,7 +2880,7 @@ async fn xray_client_shadowsocks_email_domain_access_policy_allows_and_rejects_t
                     "network": "tcp"
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -2935,12 +2907,9 @@ async fn xray_client_shadowsocks_email_domain_access_policy_allows_and_rejects_t
             }},
             "outbounds": [{
                 "protocol": "shadowsocks",
-                "settings": {"servers": [{
-                    "address": "127.0.0.1",
-                    "port": chimera_port,
-                    "method": "aes-128-gcm",
-                    "password": password
-                }]}
+                "settings": xray_shadowsocks_settings(
+                    chimera_port, "aes-128-gcm", password
+                )
             }]
         }),
     );
@@ -2999,7 +2968,7 @@ async fn xray_client_shadowsocks_udp_email_domain_access_policy_allows_and_rejec
                     "network": "tcp,udp"
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_freedom_outbound([("udp", udp_echo_addr.port())])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3026,12 +2995,9 @@ async fn xray_client_shadowsocks_udp_email_domain_access_policy_allows_and_rejec
             }},
             "outbounds": [{
                 "protocol": "shadowsocks",
-                "settings": {"servers": [{
-                    "address": "127.0.0.1",
-                    "port": chimera_port,
-                    "method": "aes-128-gcm",
-                    "password": password
-                }]}
+                "settings": xray_shadowsocks_settings(
+                    chimera_port, "aes-128-gcm", password
+                )
             }]
         }),
     );
@@ -3091,7 +3057,7 @@ async fn xray_client_shadowsocks_2022_eih_udp_email_domain_access_policy_allows_
                     "network": "tcp,udp"
                 }
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            "outbounds": [loopback_freedom_outbound([("udp", udp_echo_addr.port())])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3118,12 +3084,9 @@ async fn xray_client_shadowsocks_2022_eih_udp_email_domain_access_policy_allows_
             }},
             "outbounds": [{
                 "protocol": "shadowsocks",
-                "settings": {"servers": [{
-                    "address": "127.0.0.1",
-                    "port": chimera_port,
-                    "method": "2022-blake3-aes-128-gcm",
-                    "password": format!("{server_psk}:{user_psk}")
-                }]}
+                "settings": xray_shadowsocks_settings(
+                    chimera_port, "2022-blake3-aes-128-gcm", &format!("{server_psk}:{user_psk}")
+                )
             }]
         }),
     );
@@ -3460,24 +3423,10 @@ async fn xray_client_trojan_domain_access_policy_allows_and_rejects_target() {
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }],
-            "outbounds": [{
-                "tag": "direct",
-                "protocol": "freedom",
-                "settings": {"finalRules": [
-                    {
-                        "action": "allow",
-                        "network": "tcp",
-                        "port": echo_addr.port(),
-                        "ip": "127.0.0.1/32"
-                    },
-                    {
-                        "action": "allow",
-                        "network": "udp",
-                        "port": udp_echo_addr.port(),
-                        "ip": "127.0.0.1/32"
-                    }
-                ]}
-            }],
+            "outbounds": [loopback_freedom_outbound([
+                ("tcp", echo_addr.port()),
+                ("udp", udp_echo_addr.port()),
+            ])],
             "dns": {"hosts": {
                 "allowed.example": echo_ip,
                 "blocked.example": echo_ip
@@ -3505,11 +3454,9 @@ async fn xray_client_trojan_domain_access_policy_allows_and_rejects_target() {
             "outbounds": [{
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "password": password
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "password": password
                 },
                 "streamSettings": {"network": "tcp", "security": "none"}
             }]
@@ -4599,7 +4546,7 @@ async fn run_xray_client_trojan_transport_case(case: TrojanTransportCase) {
                 },
                 "streamSettings": chimera_stream
             }],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port()])]
         }),
     );
     write_json(
@@ -4615,11 +4562,9 @@ async fn run_xray_client_trojan_transport_case(case: TrojanTransportCase) {
             "outbounds": [{
                 "protocol": "trojan",
                 "settings": {
-                    "servers": [{
-                        "address": "127.0.0.1",
-                        "port": chimera_port,
-                        "password": "trojan-password"
-                    }]
+                    "address": "127.0.0.1",
+                    "port": chimera_port,
+                    "password": "trojan-password"
                 },
                 "streamSettings": xray_stream
             }]
@@ -5665,13 +5610,28 @@ fn write_json(path: &Path, value: serde_json::Value) {
     fs::write(path, content).expect("write json config");
 }
 
+fn xray_shadowsocks_settings(port: u16, method: &str, password: &str) -> Value {
+    json!({
+        "address": "127.0.0.1",
+        "port": port,
+        "method": method,
+        "password": password
+    })
+}
+
 fn loopback_tcp_freedom_outbound(ports: &[u16]) -> Value {
-    let rules: Vec<_> = ports
-        .iter()
-        .map(|port| {
+    loopback_freedom_outbound(ports.iter().map(|&port| ("tcp", port)))
+}
+
+fn loopback_freedom_outbound(
+    targets: impl IntoIterator<Item = (&'static str, u16)>,
+) -> Value {
+    let rules: Vec<_> = targets
+        .into_iter()
+        .map(|(network, port)| {
             json!({
                 "action": "allow",
-                "network": "tcp",
+                "network": network,
                 "port": port,
                 "ip": "127.0.0.1/32"
             })

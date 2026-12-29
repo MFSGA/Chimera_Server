@@ -29,7 +29,6 @@ use crate::{
     config::server_config::DokodemoDoorConfig,
     outbound::USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
     resolver::Resolver,
-    routing_process::enrich_routing_input,
     routing_state::RoutingInput,
     runtime::{DataPlaneRuntime, OutboundRoutingRuntime, OutboundSummary},
     traffic::{TrafficContext, record_transfer, record_transfer_ref},
@@ -1758,7 +1757,7 @@ pub(crate) async fn select_udp_outbound(
     target_addr: SocketAddr,
     target_location: &NetLocation,
 ) -> std::io::Result<UdpOutboundAction> {
-    let mut route_input = RoutingInput {
+    let route_input = RoutingInput {
         inbound_tag: inbound_tag.to_string(),
         network: 3,
         source_ips: vec![encode_ip(client_addr.ip())],
@@ -1789,8 +1788,11 @@ pub(crate) async fn select_udp_outbound(
             tag: USER_DOMAIN_ACCESS_BLACKHOLE_TAG.to_string(),
         });
     }
+    #[cfg(feature = "process-routing")]
+    let mut route_input = route_input;
+    #[cfg(feature = "process-routing")]
     if outbound_routing.routing_needs_process_lookup(&route_input) {
-        enrich_routing_input(&mut route_input).await;
+        crate::routing_process::enrich_routing_input(&mut route_input).await;
     }
 
     let selected = outbound_routing

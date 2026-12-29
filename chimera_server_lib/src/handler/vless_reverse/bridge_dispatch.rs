@@ -24,10 +24,7 @@ use crate::{
     runtime::DataPlaneRuntime,
     session::sniff::{build_sniffed_route_plan, sniff_stream_protocol},
     session::udp::run_multi_directional_udp,
-    traffic::{
-        ConnectionGuard, MeteredStream, TrafficContext, TrafficDirection,
-        record_transfer_ref, register_connection,
-    },
+    traffic::{MeteredConnection, TrafficContext},
 };
 
 use super::{
@@ -43,19 +40,7 @@ const SNIFFING_RELAY_CAPACITY: usize = 16 * 1024;
 
 struct BridgeTrafficStream {
     inner: Box<dyn AsyncStream>,
-    context: TrafficContext,
-    _connection_guard: ConnectionGuard,
-}
-
-impl BridgeTrafficStream {
-    fn new(inner: Box<dyn AsyncStream>, context: TrafficContext) -> Self {
-        let connection_guard = register_connection(Some(&context));
-        Self {
-            inner,
-            context,
-            _connection_guard: connection_guard,
-        }
-    }
+    session: MeteredConnection,
 }
 
 impl AsyncRead for BridgeTrafficStream {
@@ -69,7 +54,7 @@ impl AsyncRead for BridgeTrafficStream {
         if let Poll::Ready(Ok(())) = &result {
             let size = buffer.filled().len().saturating_sub(before) as u64;
             if size != 0 {
-                record_transfer_ref(Some(&self.context), 0, size);
+                self.session.record(0, size);
             }
         }
         result
@@ -85,7 +70,7 @@ impl AsyncWrite for BridgeTrafficStream {
         let result = Pin::new(&mut *self.inner).poll_write(cx, buffer);
         if let Poll::Ready(Ok(size)) = result {
             if size != 0 {
-                record_transfer_ref(Some(&self.context), size as u64, 0);
+                self.session.record(size as u64, 0);
             }
             Poll::Ready(Ok(size))
         } else {
@@ -315,16 +300,13 @@ impl BridgeTcpDispatcher for DataPlaneRuntime {
                 )
             })?;
 
-            let traffic_context = connection
-                .outbound_tag
-                .as_ref()
-                .map_or(traffic_context.clone(), |tag| {
-                    traffic_context.clone().with_outbound_tag(tag.clone())
-                });
-            return Ok(Box::new(BridgeTrafficStream::new(
-                connection.stream,
-                traffic_context,
-            )));
+            return Ok(Box::new(BridgeTrafficStream {
+                inner: connection.stream,
+                session: MeteredConnection::new(
+                    Some(traffic_context),
+                    connection.outbound_tag,
+                ),
+            }));
         };
 
         let (mux_side, route_side) = duplex(SNIFFING_RELAY_CAPACITY);
@@ -368,24 +350,9 @@ impl BridgeTcpDispatcher for DataPlaneRuntime {
                         ),
                     )
                 })?;
-                let traffic_context = connection
-                    .outbound_tag
-                    .as_ref()
-                    .map_or(traffic_context.clone(), |tag| {
-                        traffic_context.clone().with_outbound_tag(tag.clone())
-                    });
-                let _connection_guard =
-                    register_connection(Some(&traffic_context));
-                let mut sniffed_stream = MeteredStream::new(
-                    sniffed_stream,
-                    Some(traffic_context.clone()),
-                    TrafficDirection::Upload,
-                );
-                let mut remote = MeteredStream::new(
-                    connection.stream,
-                    Some(traffic_context),
-                    TrafficDirection::Download,
-                );
+                let session = MeteredConnection::new(Some(traffic_context), connection.outbound_tag);
+                let mut sniffed_stream = session.upload(sniffed_stream);
+                let mut remote = session.download(connection.stream);
                 copy_bidirectional(&mut sniffed_stream, &mut remote).await?;
                 Ok::<(), std::io::Error>(())
             }
@@ -574,10 +541,10 @@ mod tests {
             .with_inbound_tag(inbound_tag)
             .with_outbound_tag("direct")
             .with_client_ip("192.0.2.45".parse().unwrap());
-        let mut stream = BridgeTrafficStream::new(
-            Box::new(ReverseSessionStream::new(inner)),
-            context,
-        );
+        let mut stream = BridgeTrafficStream {
+            inner: Box::new(ReverseSessionStream::new(inner)),
+            session: MeteredConnection::new(Some(context), None),
+        };
 
         assert!(active_connections().iter().any(|entry| {
             entry.inbound_tag.as_deref() == Some(inbound_tag)

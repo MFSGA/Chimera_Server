@@ -37,14 +37,14 @@ impl SpliceRelay {
 
     pub(super) async fn run(
         self,
-        progress: Option<RelayProgressReporter>,
+        progress: Option<&RelayProgressReporter>,
     ) -> io::Result<(u64, u64)> {
         let Self {
             left_to_right,
             right_to_left,
         } = self;
         tokio::try_join!(
-            left_to_right.run(progress.clone(), RelayDirection::LeftToRight,),
+            left_to_right.run(progress, RelayDirection::LeftToRight,),
             right_to_left.run(progress, RelayDirection::RightToLeft),
         )
     }
@@ -89,7 +89,7 @@ impl SpliceDirection {
 
     pub(super) async fn run(
         self,
-        progress: Option<RelayProgressReporter>,
+        progress: Option<&RelayProgressReporter>,
         direction: RelayDirection,
     ) -> io::Result<u64> {
         let mut pending = 0_usize;
@@ -110,7 +110,7 @@ impl SpliceDirection {
                     Ok(Ok(written)) => {
                         pending -= written;
                         transferred = transferred.saturating_add(written as u64);
-                        if let Some(progress) = &progress {
+                        if let Some(progress) = progress {
                             progress.bypassed_bytes(direction, written);
                         }
                     }
@@ -131,7 +131,7 @@ impl SpliceDirection {
             }) {
                 Ok(Ok(0)) => {
                     shutdown_write(self.destination.get_ref().as_raw_fd())?;
-                    if let Some(progress) = &progress {
+                    if let Some(progress) = progress {
                         progress.direction_done(direction);
                     }
                     return Ok(transferred);
@@ -139,7 +139,7 @@ impl SpliceDirection {
                 Ok(Ok(read)) => {
                     pending = read;
                     if read > 0
-                        && let Some(progress) = &progress
+                        && let Some(progress) = progress
                     {
                         progress.activity();
                     }

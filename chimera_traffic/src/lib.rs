@@ -6,6 +6,7 @@ mod traffic_impl;
 pub use traffic_impl::*;
 
 use std::{
+    borrow::Borrow,
     collections::HashMap,
     pin::Pin,
     task::{Context, Poll},
@@ -36,10 +37,74 @@ pub enum TrafficDirection {
     Download,
 }
 
-pub struct MeteredStream<S> {
-    inner: S,
+/// One registration per logical TCP flow, kept through protocol-specific teardown.
+/// Readers borrow the resolved context. The protocol still owns its I/O and FINs.
+#[must_use]
+pub struct MeteredConnection {
     #[cfg(feature = "traffic")]
     context: Option<TrafficContext>,
+    _guard: ConnectionGuard,
+}
+
+impl MeteredConnection {
+    /// Follows the traffic crate's effective feature set after Cargo unification.
+    pub const ENABLED: bool = cfg!(feature = "traffic");
+
+    /// Resolve the outbound tag before registering. Dropping this owner unregisters the flow.
+    pub fn new(
+        mut context: Option<TrafficContext>,
+        outbound_tag: Option<String>,
+    ) -> Self {
+        if let Some(tag) = outbound_tag {
+            context = context.map(|ctx| ctx.with_outbound_tag(tag));
+        }
+        let guard = register_connection(context.as_ref());
+        Self {
+            #[cfg(feature = "traffic")]
+            context,
+            _guard: guard,
+        }
+    }
+
+    /// The same metadata is used for both directions, including manual transfers.
+    pub fn context(&self) -> Option<&TrafficContext> {
+        #[cfg(feature = "traffic")]
+        {
+            self.context.as_ref()
+        }
+        #[cfg(not(feature = "traffic"))]
+        {
+            None
+        }
+    }
+
+    /// Account bytes that do not pass through a metered reader.
+    pub fn record(&self, upload: u64, download: u64) {
+        record_transfer_ref(self.context(), upload, download);
+    }
+
+    /// Meter reads from the client.
+    pub fn upload<S>(&self, stream: S) -> MeteredStream<S, &TrafficContext> {
+        MeteredStream::with_context(stream, self.context(), TrafficDirection::Upload)
+    }
+
+    /// Meter reads from the target.
+    pub fn download<S>(&self, stream: S) -> MeteredStream<S, &TrafficContext> {
+        MeteredStream::with_context(
+            stream,
+            self.context(),
+            TrafficDirection::Download,
+        )
+    }
+}
+
+/// Counts successful reads against either owned or session-borrowed metadata.
+pub struct MeteredStream<S, C = TrafficContext> {
+    inner: S,
+    #[cfg(feature = "traffic")]
+    context: Option<C>,
+    #[cfg(not(feature = "traffic"))]
+    _context: std::marker::PhantomData<fn() -> C>,
     #[cfg(feature = "traffic")]
     direction: TrafficDirection,
 }
@@ -50,10 +115,23 @@ impl<S> MeteredStream<S> {
         context: Option<TrafficContext>,
         direction: TrafficDirection,
     ) -> Self {
+        Self::with_context(inner, context, direction)
+    }
+}
+
+impl<S, C: Borrow<TrafficContext>> MeteredStream<S, C> {
+    /// Accepts a borrowed context so both directions can share one session.
+    fn with_context(
+        inner: S,
+        context: Option<C>,
+        direction: TrafficDirection,
+    ) -> Self {
         #[cfg(not(feature = "traffic"))]
         let _ = (context, direction);
         Self {
             inner,
+            #[cfg(not(feature = "traffic"))]
+            _context: std::marker::PhantomData,
             #[cfg(feature = "traffic")]
             context,
             #[cfg(feature = "traffic")]
@@ -62,7 +140,9 @@ impl<S> MeteredStream<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
+impl<S: AsyncRead + Unpin, C: Borrow<TrafficContext> + Unpin> AsyncRead
+    for MeteredStream<S, C>
+{
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -79,14 +159,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for MeteredStream<S> {
                     TrafficDirection::Upload => (bytes, 0),
                     TrafficDirection::Download => (0, bytes),
                 };
-                record_transfer_ref(self.context.as_ref(), upload, download);
+                record_transfer_ref(
+                    self.context.as_ref().map(Borrow::borrow),
+                    upload,
+                    download,
+                );
             }
         }
         result
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<S> {
+impl<S: AsyncWrite + Unpin, C: Unpin> AsyncWrite for MeteredStream<S, C> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -110,7 +194,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for MeteredStream<S> {
     }
 }
 
-impl<S: AsyncPing + Unpin> AsyncPing for MeteredStream<S> {
+impl<S: AsyncPing + Unpin, C: Unpin> AsyncPing for MeteredStream<S, C> {
     fn supports_ping(&self) -> bool {
         self.inner.supports_ping()
     }
@@ -123,7 +207,9 @@ impl<S: AsyncPing + Unpin> AsyncPing for MeteredStream<S> {
     }
 }
 
-impl<S: AsyncStream> AsyncStream for MeteredStream<S> {
+impl<S: AsyncStream, C: Borrow<TrafficContext> + Unpin + Send> AsyncStream
+    for MeteredStream<S, C>
+{
     fn raw_tcp_relay_state(&self) -> RawTcpRelayState {
         self.inner.raw_tcp_relay_state()
     }
@@ -459,6 +545,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn both_readers_share_one_registration_until_session_drop() {
+        let id = "shared-metered-session";
+        let active = || {
+            active_connections()
+                .iter()
+                .filter(|entry| entry.identity.as_deref() == Some(id))
+                .count()
+        };
+        let mut context = TrafficContext::new("test")
+            .with_identity(id)
+            .with_client_ip("192.0.2.51".parse().unwrap())
+            .with_inbound_tag(id)
+            .with_outbound_tag("original");
+        context.set_user_stats_policy(true, true, true);
+        context.set_system_stats_policy(true, true, true, true);
+        let session = MeteredConnection::new(Some(context), Some(id.into()));
+        {
+            let mut upload = session.upload(b"up".as_slice());
+            let mut download = session.download(b"down".as_slice());
+            assert_eq!(active(), 1);
+            assert_eq!(upload.read_to_end(&mut Vec::new()).await.unwrap(), 2);
+            assert_eq!(user_traffic(id), Some((2, 0)));
+            assert_eq!(active(), 1);
+            assert_eq!(download.read_to_end(&mut Vec::new()).await.unwrap(), 4);
+        }
+        assert_eq!(active(), 1);
+        assert_eq!(outbound_traffic(id), Some((2, 4)));
+        drop(session);
+        assert_eq!(active(), 0);
+        assert_eq!(user_traffic(id), Some((2, 4)));
+    }
+
+    #[tokio::test]
     async fn metered_stream_records_bytes_before_stream_closes() {
         let tag = "metered-stream-live";
         let context = TrafficContext::new("test")
@@ -482,6 +601,7 @@ mod tests {
 #[cfg(all(test, not(feature = "traffic")))]
 #[test]
 fn disabled_metering_stores_only_the_stream() {
+    assert_eq!(std::mem::size_of::<MeteredConnection>(), 0);
     assert_eq!(
         std::mem::size_of::<MeteredStream<tokio::io::DuplexStream>>(),
         std::mem::size_of::<tokio::io::DuplexStream>()

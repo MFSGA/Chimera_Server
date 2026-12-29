@@ -40,10 +40,7 @@ use crate::{
     outbound::{InboundRoutingMetadata, connect_tcp_outbound_with_vless_route},
     resolver::Resolver,
     runtime::{DataPlaneRuntime, TrafficPolicyRuntime},
-    traffic::{
-        MeteredStream, TrafficContext, TrafficDirection, record_transfer_ref,
-        register_connection,
-    },
+    traffic::{MeteredConnection, TrafficContext, record_transfer_ref},
 };
 
 const AUTH_URI: &str = "https://hysteria/auth";

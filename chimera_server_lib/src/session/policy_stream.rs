@@ -1,5 +1,4 @@
 use std::{
-    future::pending,
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -7,8 +6,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::watch,
-    time::{Instant, Sleep, sleep},
+    time::{Instant, sleep},
 };
 
 use crate::{
@@ -17,28 +15,38 @@ use crate::{
 };
 
 use super::tcp_relay::{
-    self, RelayDirection, RelayProgress, RelayProgressReporter,
-    RelayTrafficAccounting, TcpRelayResult,
+    self, RelayDirection, RelayProgressReporter, TcpRelayResult,
 };
+
+/// When a relay direction reaches EOF, propagate the half-close or
+/// leave both streams open until the owning dispatcher finalizes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelayShutdown {
+    Propagate,
+    DeferUntilSessionEnd,
+}
 
 struct ActivityStream<'a, S: ?Sized> {
     inner: &'a mut S,
-    progress: RelayProgressReporter,
+    progress: &'a RelayProgressReporter,
     read_direction: RelayDirection,
     shutdown_reported: bool,
+    shutdown_policy: RelayShutdown,
 }
 
 impl<'a, S: ?Sized> ActivityStream<'a, S> {
     fn new(
         inner: &'a mut S,
-        progress: RelayProgressReporter,
+        progress: &'a RelayProgressReporter,
         read_direction: RelayDirection,
+        shutdown_policy: RelayShutdown,
     ) -> Self {
         Self {
             inner,
             progress,
             read_direction,
             shutdown_reported: false,
+            shutdown_policy,
         }
     }
 
@@ -93,7 +101,15 @@ where
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut *self.inner).poll_shutdown(cx);
+        // In stream-one, a FIN must not finish the response and cancel
+        // the pending upload. Likewise, request EOF must not send a FIN
+        // to a target that is still producing a response. Flush both
+        // directions here and let the dispatcher do final shutdown.
+        let result = if self.shutdown_policy == RelayShutdown::DeferUntilSessionEnd {
+            Pin::new(&mut *self.inner).poll_flush(cx)
+        } else {
+            Pin::new(&mut *self.inner).poll_shutdown(cx)
+        };
         if matches!(&result, Poll::Ready(Ok(()))) && !self.shutdown_reported {
             self.shutdown_reported = true;
             self.progress.direction_done(match self.read_direction {
@@ -132,30 +148,23 @@ where
     S: AsyncStream + ?Sized,
 {
     fn raw_tcp_relay_state(&self) -> RawTcpRelayState {
+        if self.shutdown_policy == RelayShutdown::DeferUntilSessionEnd {
+            return RawTcpRelayState::Unavailable;
+        }
         self.inner.raw_tcp_relay_state()
     }
 
     #[cfg(unix)]
     fn raw_tcp_fd(&self) -> Option<std::os::fd::RawFd> {
+        if self.shutdown_policy == RelayShutdown::DeferUntilSessionEnd {
+            return None;
+        }
         self.inner.raw_tcp_fd()
     }
 }
 
-async fn wait_optional_sleep(timer: &mut Option<Pin<Box<Sleep>>>) {
-    match timer {
-        Some(timer) => timer.as_mut().await,
-        None => pending().await,
-    }
-}
-
-async fn wait_for_activity(
-    receiver: &mut watch::Receiver<RelayProgress>,
-) -> Result<(), watch::error::RecvError> {
-    receiver.changed().await
-}
-
 #[cfg(test)]
-pub(crate) async fn copy_bidirectional_with_timeouts<A, B>(
+async fn copy_bidirectional_with_timeouts<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
@@ -168,7 +177,10 @@ where
         left,
         right,
         timeouts,
-        RelayTrafficAccounting::new(None),
+        &RelayProgressReporter::new(crate::traffic::MeteredConnection::new(
+            None, None,
+        )),
+        RelayShutdown::Propagate,
     )
     .await
 }
@@ -177,180 +189,128 @@ pub(crate) async fn copy_bidirectional_with_timeouts_and_accounting<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: RelayTrafficAccounting,
+    progress: &RelayProgressReporter,
+    shutdown_policy: RelayShutdown,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
-    copy_bidirectional_with_timeouts_inner(left, right, timeouts, accounting, false)
-        .await
+    relay_with_activity(
+        left,
+        right,
+        timeouts,
+        progress,
+        shutdown_policy,
+        tcp_relay::configured_relay_backend(),
+    )
+    .await
 }
 
-async fn copy_bidirectional_with_timeouts_inner<A, B>(
+async fn relay_with_activity<A, B>(
     left: &mut A,
     right: &mut B,
     timeouts: PolicyRelayTimeouts,
-    accounting: RelayTrafficAccounting,
-    force_splice_downlink: bool,
+    progress: &RelayProgressReporter,
+    shutdown_policy: RelayShutdown,
+    backend: tcp_relay::RelayBackend,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
-    if timeouts.is_empty() {
-        return tcp_relay::copy_bidirectional_with_accounting(
-            left, right, accounting,
-        )
-        .await;
-    }
-    if timeouts.connection_idle.is_none()
-        && timeouts.uplink_only.is_none()
-        && timeouts.downlink_only.is_none()
-    {
-        let size = timeouts.buffer_size.unwrap_or(1);
-        let (left_to_right, right_to_left) =
-            tokio::io::copy_bidirectional_with_sizes(left, right, size, size)
-                .await?;
-        return Ok(TcpRelayResult::policy_userspace(
-            left_to_right,
-            right_to_left,
-        ));
-    }
-
-    let (progress_sender, mut activity_receiver) =
-        watch::channel(RelayProgress::default());
-    let progress = RelayProgressReporter::new(progress_sender, accounting);
-    let mut left =
-        ActivityStream::new(left, progress.clone(), RelayDirection::LeftToRight);
-    let mut right =
-        ActivityStream::new(right, progress.clone(), RelayDirection::RightToLeft);
-    #[cfg(test)]
-    let relay = async {
-        #[cfg(target_os = "linux")]
-        {
-            if force_splice_downlink {
-                tcp_relay::copy_bidirectional_with_downlink_splice_and_progress(
-                    &mut left,
-                    &mut right,
-                    progress,
-                    timeouts.buffer_size,
-                )
-                .await
-            } else {
-                tcp_relay::copy_bidirectional_with_progress(
-                    &mut left,
-                    &mut right,
-                    progress,
-                    timeouts.buffer_size,
-                )
-                .await
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = force_splice_downlink;
-            tcp_relay::copy_bidirectional_with_progress(
-                &mut left,
-                &mut right,
-                progress,
-                timeouts.buffer_size,
-            )
-            .await
-        }
-    };
-    #[cfg(not(test))]
-    let relay = {
-        let _ = force_splice_downlink;
-        tcp_relay::copy_bidirectional_with_progress(
-            &mut left,
-            &mut right,
-            progress,
-            timeouts.buffer_size,
-        )
-    };
+    let mut activity_receiver = progress.subscribe();
+    let mut left = ActivityStream::new(
+        left,
+        progress,
+        RelayDirection::LeftToRight,
+        shutdown_policy,
+    );
+    let mut right = ActivityStream::new(
+        right,
+        progress,
+        RelayDirection::RightToLeft,
+        shutdown_policy,
+    );
+    let relay = tcp_relay::copy_bidirectional_with_backend(
+        &mut left,
+        &mut right,
+        Some(progress),
+        timeouts.buffer_size,
+        backend,
+    );
     tokio::pin!(relay);
 
-    let mut last_activity_generation = 0;
-    let mut uplink_done = false;
-    let mut downlink_done = false;
-    let mut idle_timer = timeouts
-        .connection_idle
-        .map(|duration| Box::pin(sleep(duration)));
-    let mut uplink_grace = None;
-    let mut downlink_grace = None;
+    let mut last_activity = 0;
+    let mut grace = None;
+    let timer = sleep(timeouts.connection_idle);
+    tokio::pin!(timer);
 
-    loop {
-        tokio::select! {
-            result = &mut relay => {
-                return result.map_err(|error| {
-                    tcp_relay::error_with_partial_result(
-                        error,
-                        *activity_receiver.borrow(),
-                    )
-                });
-            }
-            activity = wait_for_activity(&mut activity_receiver) => {
+    let result = loop {
+        let expired = tokio::select! {
+            result = &mut relay => break result,
+            activity = activity_receiver.changed() => {
                 if activity.is_err() {
-                    return relay.await.map_err(|error| {
-                        tcp_relay::error_with_partial_result(
-                            error,
-                            *activity_receiver.borrow(),
-                        )
-                    });
+                    break relay.await;
                 }
-                let progress = *activity_receiver.borrow_and_update();
-                if progress.activity_generation != last_activity_generation {
-                    last_activity_generation = progress.activity_generation;
-                    if let (Some(duration), Some(timer)) = (
-                        timeouts.connection_idle,
-                        idle_timer.as_mut(),
-                    ) {
-                        timer.as_mut().reset(Instant::now() + duration);
-                    }
-                }
-                if !uplink_done && progress.left_to_right_done {
-                    uplink_done = true;
-                    uplink_grace = timeouts
-                        .downlink_only
-                        .map(|duration| Box::pin(sleep(duration)));
-                }
-                if !downlink_done && progress.right_to_left_done {
-                    downlink_done = true;
-                    downlink_grace = timeouts
-                        .uplink_only
-                        .map(|duration| Box::pin(sleep(duration)));
-                }
-                if uplink_done && downlink_done {
-                    return relay.await.map_err(|error| {
-                        tcp_relay::error_with_partial_result(
-                            error,
-                            *activity_receiver.borrow(),
-                        )
-                    });
-                }
+                false
             }
-            _ = wait_optional_sleep(&mut idle_timer) => {
-                let error = io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "TCP relay was idle for {} seconds",
-                        timeouts.connection_idle.unwrap_or_default().as_secs()
-                    ),
-                );
-                return Err(tcp_relay::error_with_partial_result(
-                    error,
-                    *activity_receiver.borrow(),
-                ));
-            }
-            _ = wait_optional_sleep(&mut uplink_grace) => {
-                return Ok(TcpRelayResult::partial(*activity_receiver.borrow()));
-            }
-            _ = wait_optional_sleep(&mut downlink_grace) => {
-                return Ok(TcpRelayResult::partial(*activity_receiver.borrow()));
-            }
+            _ = &mut timer => true,
+        };
+
+        // Read on timer ticks too: watch may already hold newer progress
+        // even when select! picked the timer first.
+        let progress = *activity_receiver.borrow_and_update();
+        if progress.left_to_right_done && progress.right_to_left_done {
+            break relay.await;
         }
-    }
+        if let Some(duration) = grace {
+            // Xray's ActivityTimer samples activity at fixed intervals.
+            // No per-packet timer resets once only one direction remains.
+            if expired {
+                if last_activity == progress.activity_generation {
+                    return Ok(TcpRelayResult::partial(progress));
+                }
+                last_activity = progress.activity_generation;
+                timer.as_mut().reset(Instant::now() + duration);
+            }
+            continue;
+        }
+
+        let remaining = if progress.left_to_right_done {
+            Some(timeouts.downlink_only)
+        } else if progress.right_to_left_done {
+            Some(timeouts.uplink_only)
+        } else {
+            None
+        };
+        if let Some(duration) = remaining {
+            if duration.is_zero() {
+                return Ok(TcpRelayResult::partial(progress));
+            }
+            grace = Some(duration);
+            last_activity = progress.half_close_generation;
+            timer.as_mut().reset(Instant::now() + duration);
+        } else if progress.activity_generation != last_activity {
+            last_activity = progress.activity_generation;
+            timer
+                .as_mut()
+                .reset(Instant::now() + timeouts.connection_idle);
+        } else if expired {
+            let error = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "TCP relay was idle for {} seconds",
+                    timeouts.connection_idle.as_secs()
+                ),
+            );
+            return Err(tcp_relay::error_with_partial_result(error, progress));
+        }
+    };
+
+    result.map_err(|error| {
+        tcp_relay::error_with_partial_result(error, *activity_receiver.borrow())
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -363,12 +323,15 @@ where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
-    copy_bidirectional_with_timeouts_inner(
+    relay_with_activity(
         left,
         right,
         timeouts,
-        RelayTrafficAccounting::new(None),
-        true,
+        &RelayProgressReporter::new(crate::traffic::MeteredConnection::new(
+            None, None,
+        )),
+        RelayShutdown::Propagate,
+        tcp_relay::RelayBackend::SpliceDownlink,
     )
     .await
 }
@@ -491,7 +454,7 @@ mod tests {
             &mut left,
             &mut right,
             PolicyRelayTimeouts {
-                connection_idle: Some(Duration::from_millis(20)),
+                connection_idle: Duration::from_millis(20),
                 ..PolicyRelayTimeouts::default()
             },
         )
@@ -509,7 +472,7 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    connection_idle: Some(Duration::from_millis(100)),
+                    connection_idle: Duration::from_millis(100),
                     ..PolicyRelayTimeouts::default()
                 },
             )
@@ -558,7 +521,7 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    connection_idle: Some(Duration::from_secs(1)),
+                    connection_idle: Duration::from_secs(1),
                     ..PolicyRelayTimeouts::default()
                 },
             )
@@ -604,6 +567,93 @@ mod tests {
             .expect("relay should close cleanly");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn both_half_close_timers_observe_activity_at_fixed_intervals() {
+        for upload_ended in [true, false] {
+            let (mut left, left_peer) = duplex(64);
+            let (mut right, right_peer) = duplex(64);
+            let relay = tokio::spawn(async move {
+                copy_bidirectional_with_timeouts(
+                    &mut left,
+                    &mut right,
+                    PolicyRelayTimeouts {
+                        connection_idle: Duration::from_millis(10),
+                        downlink_only: Duration::from_millis(if upload_ended {
+                            100
+                        } else {
+                            5
+                        }),
+                        uplink_only: Duration::from_millis(if upload_ended {
+                            5
+                        } else {
+                            100
+                        }),
+                        ..PolicyRelayTimeouts::default()
+                    },
+                )
+                .await
+            });
+            let (mut receiver, mut sender) = if upload_ended {
+                (left_peer, right_peer)
+            } else {
+                (right_peer, left_peer)
+            };
+            receiver.shutdown().await.unwrap();
+            assert_eq!(sender.read(&mut [0]).await.unwrap(), 0);
+            // The first write comes after connectionIdle. The second is more
+            // than one interval later, but the first tick saw activity.
+            for gap in [20, 130] {
+                sleep(Duration::from_millis(gap)).await;
+                sender.write_all(b"x").await.unwrap();
+                assert_eq!(receiver.read_u8().await.unwrap(), b'x');
+            }
+            sleep(Duration::from_millis(75)).await;
+            assert!(!relay.is_finished());
+            let result = timeout(Duration::from_millis(100), relay)
+                .await
+                .expect("one quiet interval must end the relay")
+                .unwrap()
+                .unwrap();
+            let expected = if upload_ended { (0, 2) } else { (2, 0) };
+            assert_eq!((result.left_to_right, result.right_to_left), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_downlink_timeout_does_not_wait_for_another_tick() {
+        let (mut left, mut client) = duplex(64);
+        let (mut right, _target) = duplex(64);
+        client.shutdown().await.unwrap();
+        let before = tokio::time::Instant::now();
+        let result = copy_bidirectional_with_timeouts(
+            &mut left,
+            &mut right,
+            PolicyRelayTimeouts {
+                downlink_only: Duration::ZERO,
+                ..PolicyRelayTimeouts::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.left_to_right, 0);
+        assert_eq!(tokio::time::Instant::now(), before);
+    }
+
+    #[test]
+    fn coalesced_eof_and_activity_preserve_the_half_close_boundary() {
+        use super::{RelayDirection, RelayProgressReporter};
+        let reporter = RelayProgressReporter::new(
+            crate::traffic::MeteredConnection::new(None, None),
+        );
+        let mut receiver = reporter.subscribe();
+        reporter.bytes(RelayDirection::LeftToRight, 4);
+        reporter.direction_done(RelayDirection::LeftToRight);
+        reporter.bytes(RelayDirection::RightToLeft, 1);
+        let progress = *receiver.borrow_and_update();
+        assert_eq!(progress.half_close_generation, 1);
+        assert_eq!(progress.activity_generation, 2);
+    }
+
     #[tokio::test]
     async fn uplink_eof_starts_the_downlink_only_grace_period() {
         let (mut left, mut left_peer) = duplex(64);
@@ -613,7 +663,7 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    downlink_only: Some(Duration::from_millis(30)),
+                    downlink_only: Duration::from_millis(30),
                     ..PolicyRelayTimeouts::default()
                 },
             )
@@ -646,7 +696,7 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    uplink_only: Some(Duration::from_millis(30)),
+                    uplink_only: Duration::from_millis(30),
                     ..PolicyRelayTimeouts::default()
                 },
             )
@@ -695,9 +745,9 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    connection_idle: Some(Duration::from_secs(2)),
-                    uplink_only: Some(Duration::from_millis(250)),
-                    downlink_only: Some(Duration::from_millis(250)),
+                    connection_idle: Duration::from_secs(2),
+                    uplink_only: Duration::from_millis(250),
+                    downlink_only: Duration::from_millis(250),
                     ..PolicyRelayTimeouts::default()
                 },
             )
@@ -751,7 +801,7 @@ mod tests {
                 &mut left,
                 &mut right,
                 PolicyRelayTimeouts {
-                    connection_idle: Some(Duration::from_millis(150)),
+                    connection_idle: Duration::from_millis(150),
                     ..PolicyRelayTimeouts::default()
                 },
             )

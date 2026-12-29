@@ -939,23 +939,27 @@ impl ConnectionBucket {
         slot
     }
 
-    // Dense slots keep snapshot cost proportional to live connections, not
-    // the historical high-water mark. Return the ID that moved, if any.
-    fn swap_remove(&mut self, slot: usize) -> Option<usize> {
+    // Return the removed entry for destruction outside the table lock, and
+    // the ID whose dense slot changed. Only copy each pinned page once.
+    fn swap_remove(&mut self, slot: usize) -> (ActiveConnection, Option<usize>) {
         let last = self.pages.len() - 1;
+        let index = slot / CONNECTION_PAGE_SIZE;
+        let offset = slot % CONNECTION_PAGE_SIZE;
         let page = Arc::make_mut(&mut self.pages[last]);
-        let tail = page.pop().expect("indexed bucket has a nonempty tail");
-        let last_slot = last * CONNECTION_PAGE_SIZE + page.len();
-        if page.is_empty() {
+        let (removed, moved) = if index == last {
+            let (_, removed) = page.swap_remove(offset);
+            (removed, page.get(offset).map(|(id, _)| *id))
+        } else {
+            let tail = page.pop().expect("indexed bucket has a nonempty tail");
+            let moved = tail.0;
+            let page = Arc::make_mut(&mut self.pages[index]);
+            let (_, removed) = std::mem::replace(&mut page[offset], tail);
+            (removed, Some(moved))
+        };
+        if self.pages[last].is_empty() {
             self.pages.pop();
         }
-        if slot == last_slot {
-            return None;
-        }
-        let moved = tail.0;
-        let page = Arc::make_mut(&mut self.pages[slot / CONNECTION_PAGE_SIZE]);
-        page[slot % CONNECTION_PAGE_SIZE] = tail;
-        Some(moved)
+        (removed, moved)
     }
 }
 
@@ -1008,9 +1012,12 @@ impl ActiveConnections {
     fn remove(&self, id: usize) {
         let mut table = self.inner.write().expect("active connections poisoned");
         let (bucket, slot) = table.positions.remove(id);
-        if let Some(moved) = table.buckets[bucket].swap_remove(slot) {
+        let (removed, moved) = table.buckets[bucket].swap_remove(slot);
+        if let Some(moved) = moved {
             table.positions[moved].1 = slot;
         }
+        drop(table);
+        drop(removed);
     }
 
     fn pages(&self, identity: Option<&str>) -> Vec<ConnectionPage> {
@@ -1144,6 +1151,54 @@ pub fn active_connection_ips_for_inbound(inbound_tag: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_across_pinned_pages_preserves_snapshots_and_moved_ids() {
+        let entries = ActiveConnections::default();
+        let ctx = TrafficContext::new("vless").with_identity("alice");
+        let insert = |i: usize| {
+            let context = ctx.clone().with_inbound_tag(format!("in-{i}"));
+            entries.insert(plan_active_connection(&context, SystemTime::now()))
+        };
+        let ids: Vec<_> = (0..=CONNECTION_PAGE_SIZE).map(insert).collect();
+        let extra = insert(CONNECTION_PAGE_SIZE + 1);
+        let pinned = entries.pages(Some("alice"));
+        assert_eq!(pinned.len(), 2);
+
+        // Repeatedly remove the ID moved to slot 1. First the tail page
+        // shrinks, then it drains, then the moves stay on the first page.
+        entries.remove(ids[1]);
+        assert_eq!(entries.pages(None)[1].len(), 1);
+        entries.remove(extra);
+        assert_eq!(entries.pages(None).len(), 1);
+        entries.remove(ids[CONNECTION_PAGE_SIZE]);
+        entries.remove(ids[CONNECTION_PAGE_SIZE - 1]);
+        let replacement = insert(CONNECTION_PAGE_SIZE + 2);
+        let live = entries.snapshot();
+        assert_eq!(live.len(), CONNECTION_PAGE_SIZE - 1);
+        assert_eq!(
+            live[1].inbound_tag,
+            Some(format!("in-{}", CONNECTION_PAGE_SIZE - 2))
+        );
+        assert_eq!(
+            live.last().unwrap().inbound_tag,
+            Some(format!("in-{}", CONNECTION_PAGE_SIZE + 2))
+        );
+
+        entries.remove(replacement);
+        for (i, id) in ids.into_iter().enumerate() {
+            if i != 1 && i < CONNECTION_PAGE_SIZE - 1 {
+                entries.remove(id);
+            }
+        }
+        assert_eq!(entries.count(), 0);
+        assert!(entries.pages(None).is_empty());
+        assert_eq!(pinned[0][1].1.inbound_tag.as_deref(), Some("in-1"));
+        assert_eq!(
+            pinned[1][0].1.inbound_tag,
+            Some(format!("in-{CONNECTION_PAGE_SIZE}"))
+        );
+    }
 
     #[test]
     fn active_connection_ip_queries_copy_only_matching_addresses() {

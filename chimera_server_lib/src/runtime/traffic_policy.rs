@@ -38,18 +38,7 @@ impl TrafficPolicyRuntime {
         &self,
         level: u32,
     ) -> Duration {
-        const DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 300;
-        let seconds = self
-            .policy
-            .read()
-            .expect("runtime policy lock poisoned")
-            .levels
-            .get(&level)
-            .and_then(Option::as_ref)
-            .and_then(|policy| policy.connection_idle)
-            .map(u64::from)
-            .unwrap_or(DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS);
-        Duration::from_secs(seconds)
+        self.policy_relay_timeouts(level).connection_idle
     }
 
     pub(crate) fn policy_user_stats(&self, level: u32) -> PolicyUserStats {
@@ -89,42 +78,32 @@ impl TrafficPolicyRuntime {
     }
 
     pub(crate) fn policy_relay_timeouts(&self, level: u32) -> PolicyRelayTimeouts {
-        const DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS: u64 = 300;
-        const DEFAULT_UPLINK_ONLY_TIMEOUT_SECS: u64 = 1;
-        const DEFAULT_DOWNLINK_ONLY_TIMEOUT_SECS: u64 = 1;
-
+        let defaults = PolicyRelayTimeouts::default();
         let policy = self.policy.read().expect("runtime policy lock poisoned");
-        let level_policy = policy.levels.get(&level).and_then(Option::as_ref);
-        let buffer_size = level_policy
-            .and_then(|policy| policy.buffer_size)
-            .filter(|size| *size >= 0)
-            .map(|kibibytes| {
-                usize::try_from(kibibytes)
-                    .unwrap_or(usize::MAX)
-                    .saturating_mul(1024)
-                    .max(1)
-            });
+        let Some(level) = policy.levels.get(&level).and_then(Option::as_ref) else {
+            return defaults;
+        };
 
+        let seconds = |value: Option<u32>, default| {
+            value
+                .map(|v| Duration::from_secs(u64::from(v)))
+                .unwrap_or(default)
+        };
         PolicyRelayTimeouts {
-            connection_idle: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.connection_idle)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_CONNECTION_IDLE_TIMEOUT_SECS),
-            )),
-            uplink_only: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.uplink_only)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_UPLINK_ONLY_TIMEOUT_SECS),
-            )),
-            downlink_only: Some(Duration::from_secs(
-                level_policy
-                    .and_then(|policy| policy.downlink_only)
-                    .map(u64::from)
-                    .unwrap_or(DEFAULT_DOWNLINK_ONLY_TIMEOUT_SECS),
-            )),
-            buffer_size,
+            connection_idle: seconds(
+                level.connection_idle,
+                defaults.connection_idle,
+            ),
+            uplink_only: seconds(level.uplink_only, defaults.uplink_only),
+            downlink_only: seconds(level.downlink_only, defaults.downlink_only),
+            buffer_size: level.buffer_size.filter(|size| *size >= 0).map(
+                |kibibytes| {
+                    usize::try_from(kibibytes)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(1024)
+                        .max(1)
+                },
+            ),
         }
     }
 }

@@ -11,11 +11,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
-#[cfg(feature = "traffic")]
-use crate::traffic::record_transfer;
-use crate::{async_stream::AsyncStream, traffic::TrafficContext};
-#[cfg(feature = "traffic")]
-use std::sync::{Arc, atomic::AtomicU64};
+use crate::{async_stream::AsyncStream, traffic::MeteredConnection};
 
 #[cfg(target_os = "linux")]
 mod linux_splice;
@@ -81,7 +77,7 @@ static AUTO_MAX_CONNECTIONS: OnceLock<usize> = OnceLock::new();
 static ACTIVE_AUTO_RELAYS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RelayBackend {
+pub(super) enum RelayBackend {
     Copy,
     Handoff,
     #[cfg(target_os = "linux")]
@@ -107,8 +103,9 @@ impl RelayBackend {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RelayEffectivePath {
+    #[default]
     UserspaceCopy,
     #[cfg(target_os = "linux")]
     Splice,
@@ -184,78 +181,17 @@ pub(crate) struct TcpRelayResult {
     fallback_reason: Option<RelayFallbackReason>,
 }
 
-// The timeout progress channel is independent of traffic accounting. Keep
-// the handle zero-sized in profiles without metering, including splice.
-#[derive(Clone)]
-pub(crate) struct RelayTrafficAccounting {
-    #[cfg(feature = "traffic")]
-    counters: Arc<RelayCounters>,
-}
-
-#[cfg(feature = "traffic")]
-struct RelayCounters {
-    context: Option<TrafficContext>,
-    left_to_right_bypassed: AtomicU64,
-    right_to_left_bypassed: AtomicU64,
-}
-
-impl RelayTrafficAccounting {
-    #[cfg(not(feature = "traffic"))]
-    pub(crate) fn new(_: Option<TrafficContext>) -> Self {
-        Self {}
-    }
-
-    #[cfg(feature = "traffic")]
-    pub(crate) fn new(context: Option<TrafficContext>) -> Self {
-        Self {
-            counters: Arc::new(RelayCounters {
-                context,
-                left_to_right_bypassed: AtomicU64::new(0),
-                right_to_left_bypassed: AtomicU64::new(0),
-            }),
-        }
-    }
-
-    #[cfg(not(feature = "traffic"))]
-    fn record_bypassed(&self, _: RelayDirection, _: usize) {}
-
-    #[cfg(feature = "traffic")]
-    fn record_bypassed(&self, direction: RelayDirection, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let counter = match direction {
-            RelayDirection::LeftToRight => &self.counters.left_to_right_bypassed,
-            RelayDirection::RightToLeft => &self.counters.right_to_left_bypassed,
-        };
-        let increment = bytes as u64;
-        let _ =
-            counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(increment))
-            });
-    }
-}
-
-#[cfg(feature = "traffic")]
-impl Drop for RelayCounters {
-    fn drop(&mut self) {
-        let upload = self.left_to_right_bypassed.load(Ordering::Relaxed);
-        let download = self.right_to_left_bypassed.load(Ordering::Relaxed);
-        // Keep the single end-of-relay accounting event even when splice
-        // bypassed no bytes, matching the userspace relay completion path.
-        record_transfer(self.context.take(), upload, download);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayDirection {
     LeftToRight,
     RightToLeft,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RelayProgress {
     pub(super) activity_generation: u64,
+    // A watch receiver can see EOF and later activity in a single update.
+    pub(super) half_close_generation: u64,
     pub(super) left_to_right_bytes: u64,
     pub(super) right_to_left_bytes: u64,
     pub(super) bypassed_left_to_right: u64,
@@ -265,76 +201,67 @@ pub(super) struct RelayProgress {
     effective_path: RelayEffectivePath,
 }
 
-impl Default for RelayProgress {
-    fn default() -> Self {
-        Self {
-            activity_generation: 0,
-            left_to_right_bytes: 0,
-            right_to_left_bytes: 0,
-            bypassed_left_to_right: 0,
-            bypassed_right_to_left: 0,
-            left_to_right_done: false,
-            right_to_left_done: false,
-            effective_path: RelayEffectivePath::UserspaceCopy,
-        }
+impl RelayProgress {
+    fn activity(&mut self) {
+        self.activity_generation = self.activity_generation.saturating_add(1);
+    }
+
+    fn record_bytes(&mut self, direction: RelayDirection, bytes: usize) {
+        self.activity();
+        let total = match direction {
+            RelayDirection::LeftToRight => &mut self.left_to_right_bytes,
+            RelayDirection::RightToLeft => &mut self.right_to_left_bytes,
+        };
+        *total = total.saturating_add(bytes as u64);
     }
 }
 
-#[derive(Clone)]
-pub(super) struct RelayProgressReporter {
-    sender: Option<watch::Sender<RelayProgress>>,
-    accounting: RelayTrafficAccounting,
+/// The dispatcher keeps this owner alive until both shutdowns finish.
+/// Both I/O directions and splice borrow it within the same relay task.
+pub(crate) struct RelayProgressReporter {
+    sender: watch::Sender<RelayProgress>,
+    session: MeteredConnection,
+}
+
+impl Drop for RelayProgressReporter {
+    fn drop(&mut self) {
+        if !MeteredConnection::ENABLED {
+            return;
+        }
+        // Only raw splice bypasses read metering. Flush its delivered bytes
+        // exactly once, including on cancellation and zero-byte completion.
+        let snapshot = *self.sender.borrow();
+        self.session.record(
+            snapshot.bypassed_left_to_right,
+            snapshot.bypassed_right_to_left,
+        );
+    }
 }
 
 impl RelayProgressReporter {
-    pub(super) fn new(
-        sender: watch::Sender<RelayProgress>,
-        accounting: RelayTrafficAccounting,
-    ) -> Self {
+    pub(crate) fn new(session: MeteredConnection) -> Self {
         Self {
-            sender: Some(sender),
-            accounting,
+            sender: watch::Sender::new(RelayProgress::default()),
+            session,
         }
     }
 
-    #[cfg(feature = "traffic")]
-    fn without_activity_watch(accounting: RelayTrafficAccounting) -> Self {
-        Self {
-            sender: None,
-            accounting,
-        }
+    pub(super) fn subscribe(&self) -> watch::Receiver<RelayProgress> {
+        self.sender.subscribe()
     }
 
     pub(super) fn activity(&self) {
-        if let Some(sender) = &self.sender {
-            sender.send_modify(|progress| {
-                progress.activity_generation =
-                    progress.activity_generation.saturating_add(1);
-            });
-        }
+        self.sender.send_modify(RelayProgress::activity);
     }
 
     pub(super) fn bytes(&self, direction: RelayDirection, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        if let Some(sender) = &self.sender {
-            sender.send_modify(|progress| {
-                progress.activity_generation =
-                    progress.activity_generation.saturating_add(1);
-                match direction {
-                    RelayDirection::LeftToRight => {
-                        progress.left_to_right_bytes = progress
-                            .left_to_right_bytes
-                            .saturating_add(bytes as u64);
-                    }
-                    RelayDirection::RightToLeft => {
-                        progress.right_to_left_bytes = progress
-                            .right_to_left_bytes
-                            .saturating_add(bytes as u64);
-                    }
-                }
-            });
+        if bytes > 0 {
+            match direction {
+                RelayDirection::LeftToRight => self.session.record(bytes as u64, 0),
+                RelayDirection::RightToLeft => self.session.record(0, bytes as u64),
+            }
+            self.sender
+                .send_modify(|progress| progress.record_bytes(direction, bytes));
         }
     }
 
@@ -342,46 +269,32 @@ impl RelayProgressReporter {
         if bytes == 0 {
             return;
         }
-        self.accounting.record_bypassed(direction, bytes);
-        if let Some(sender) = &self.sender {
-            sender.send_modify(|progress| {
-                progress.activity_generation =
-                    progress.activity_generation.saturating_add(1);
-                match direction {
-                    RelayDirection::LeftToRight => {
-                        progress.left_to_right_bytes = progress
-                            .left_to_right_bytes
-                            .saturating_add(bytes as u64);
-                        progress.bypassed_left_to_right = progress
-                            .bypassed_left_to_right
-                            .saturating_add(bytes as u64);
-                    }
-                    RelayDirection::RightToLeft => {
-                        progress.right_to_left_bytes = progress
-                            .right_to_left_bytes
-                            .saturating_add(bytes as u64);
-                        progress.bypassed_right_to_left = progress
-                            .bypassed_right_to_left
-                            .saturating_add(bytes as u64);
-                    }
-                }
-            });
-        }
+        // Publish total and bypassed bytes in the same watch update.
+        self.sender.send_modify(|progress| {
+            progress.record_bytes(direction, bytes);
+            let bypassed = match direction {
+                RelayDirection::LeftToRight => &mut progress.bypassed_left_to_right,
+                RelayDirection::RightToLeft => &mut progress.bypassed_right_to_left,
+            };
+            *bypassed = bypassed.saturating_add(bytes as u64);
+        });
     }
 
     pub(super) fn direction_done(&self, direction: RelayDirection) {
-        if let Some(sender) = &self.sender {
-            sender.send_modify(|progress| match direction {
+        self.sender.send_modify(|progress| {
+            if !progress.left_to_right_done && !progress.right_to_left_done {
+                progress.half_close_generation = progress.activity_generation;
+            }
+            match direction {
                 RelayDirection::LeftToRight => progress.left_to_right_done = true,
                 RelayDirection::RightToLeft => progress.right_to_left_done = true,
-            });
-        }
+            }
+        });
     }
 
     fn set_effective_path(&self, effective_path: RelayEffectivePath) {
-        if let Some(sender) = &self.sender {
-            sender.send_modify(|progress| progress.effective_path = effective_path);
-        }
+        self.sender
+            .send_modify(|progress| progress.effective_path = effective_path);
     }
 }
 
@@ -400,10 +313,6 @@ impl TcpRelayResult {
             effective_path: RelayEffectivePath::UserspaceCopy,
             fallback_reason: None,
         }
-    }
-
-    pub(super) fn policy_userspace(left_to_right: u64, right_to_left: u64) -> Self {
-        Self::userspace(configured_relay_backend(), left_to_right, right_to_left)
     }
 
     fn userspace_fallback(
@@ -505,7 +414,7 @@ pub(super) fn partial_result_from_error(
         .map(|error| error.partial_result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "vless-reverse"))]
 pub(crate) async fn copy_bidirectional<A, B>(
     left: &mut A,
     right: &mut B,
@@ -514,75 +423,20 @@ where
     A: AsyncStream + ?Sized,
     B: AsyncStream + ?Sized,
 {
-    copy_bidirectional_inner(left, right, None, None, configured_relay_backend())
-        .await
-}
-
-pub(crate) async fn copy_bidirectional_with_accounting<A, B>(
-    left: &mut A,
-    right: &mut B,
-    accounting: RelayTrafficAccounting,
-) -> io::Result<TcpRelayResult>
-where
-    A: AsyncStream + ?Sized,
-    B: AsyncStream + ?Sized,
-{
-    #[cfg(feature = "traffic")]
-    let progress = Some(RelayProgressReporter::without_activity_watch(accounting));
-    #[cfg(not(feature = "traffic"))]
-    let progress = {
-        let _ = accounting;
-        None
-    };
-    copy_bidirectional_inner(left, right, progress, None, configured_relay_backend())
-        .await
-}
-
-pub(super) async fn copy_bidirectional_with_progress<A, B>(
-    left: &mut A,
-    right: &mut B,
-    progress: RelayProgressReporter,
-    buffer_size: Option<usize>,
-) -> io::Result<TcpRelayResult>
-where
-    A: AsyncStream + ?Sized,
-    B: AsyncStream + ?Sized,
-{
-    copy_bidirectional_inner(
+    copy_bidirectional_with_backend(
         left,
         right,
-        Some(progress),
-        buffer_size,
+        None,
+        None,
         configured_relay_backend(),
     )
     .await
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(super) async fn copy_bidirectional_with_downlink_splice_and_progress<A, B>(
+pub(super) async fn copy_bidirectional_with_backend<A, B>(
     left: &mut A,
     right: &mut B,
-    progress: RelayProgressReporter,
-    buffer_size: Option<usize>,
-) -> io::Result<TcpRelayResult>
-where
-    A: AsyncStream + ?Sized,
-    B: AsyncStream + ?Sized,
-{
-    copy_bidirectional_inner(
-        left,
-        right,
-        Some(progress),
-        buffer_size,
-        RelayBackend::SpliceDownlink,
-    )
-    .await
-}
-
-async fn copy_bidirectional_inner<A, B>(
-    left: &mut A,
-    right: &mut B,
-    progress: Option<RelayProgressReporter>,
+    progress: Option<&RelayProgressReporter>,
     buffer_size: Option<usize>,
     backend: RelayBackend,
 ) -> io::Result<TcpRelayResult>
@@ -684,7 +538,7 @@ async fn relay_after_handoff_with_splice<A, B>(
     left: &mut A,
     right: &mut B,
     buffer_size: usize,
-    progress: Option<RelayProgressReporter>,
+    progress: Option<&RelayProgressReporter>,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
@@ -756,7 +610,7 @@ where
                 }
             };
 
-            if let Some(progress) = &progress {
+            if let Some(progress) = progress {
                 progress.set_effective_path(RelayEffectivePath::Splice);
             }
             let (bypassed_left_to_right, bypassed_right_to_left) =
@@ -781,7 +635,7 @@ async fn relay_after_handoff_with_downlink_splice<A, B>(
     uplink_buffer_size: usize,
     configured_backend: RelayBackend,
     auto_connection_limit: Option<usize>,
-    progress: Option<RelayProgressReporter>,
+    progress: Option<&RelayProgressReporter>,
 ) -> io::Result<TcpRelayResult>
 where
     A: AsyncStream + ?Sized,
@@ -860,13 +714,12 @@ where
                 }
             };
 
-            if let Some(progress) = &progress {
+            if let Some(progress) = progress {
                 progress.set_effective_path(RelayEffectivePath::SpliceDownlink);
             }
-            let splice_progress = progress.clone();
             let (remaining_left_to_right, bypassed_right_to_left) = tokio::try_join!(
                 copy_one_direction(left, right, uplink_buffer_size),
-                downlink.run(splice_progress, RelayDirection::RightToLeft),
+                downlink.run(progress, RelayDirection::RightToLeft),
             )?;
             Ok(TcpRelayResult::with_bypassed(
                 configured_backend,
@@ -980,7 +833,7 @@ fn auto_uplink_copy_buffer_size(config: CopyBufferConfig) -> usize {
     }
 }
 
-fn configured_relay_backend() -> RelayBackend {
+pub(super) fn configured_relay_backend() -> RelayBackend {
     *RELAY_BACKEND.get_or_init(|| {
         let configured = std::env::var(ENV_RELAY_BACKEND).ok();
         match parse_relay_backend(configured.as_deref()) {

@@ -215,6 +215,40 @@ impl AsyncWrite for FinishCountingWriter {
 }
 
 #[test]
+fn mixed_relay_progress_counts_each_byte_and_activity_once() {
+    use crate::traffic::{TrafficContext, user_traffic};
+
+    let identity = "mixed-relay-progress-user";
+    let mut context = TrafficContext::new("test")
+        .with_identity(identity)
+        .with_inbound_tag("mixed-relay-progress");
+    context.set_user_stats_policy(true, true, false);
+    let reporter =
+        RelayProgressReporter::new(MeteredConnection::new(Some(context), None));
+    let rx = reporter.subscribe();
+    reporter.bytes(RelayDirection::LeftToRight, 11);
+    reporter.bypassed_bytes(RelayDirection::RightToLeft, 3);
+    reporter.bypassed_bytes(RelayDirection::LeftToRight, 7);
+    reporter.bytes(RelayDirection::RightToLeft, 2);
+    reporter.bytes(RelayDirection::RightToLeft, 0);
+    reporter.bypassed_bytes(RelayDirection::LeftToRight, 0);
+
+    let progress = *rx.borrow();
+    assert_eq!(progress.activity_generation, 4);
+    let result = TcpRelayResult::partial(progress);
+    assert_eq!((result.left_to_right, result.right_to_left), (18, 5));
+    assert_eq!(result.bypassed_left_to_right, 7);
+    assert_eq!(result.bypassed_right_to_left, 3);
+    if MeteredConnection::ENABLED {
+        assert_eq!(user_traffic(identity), Some((11, 2)));
+        drop(reporter);
+        assert_eq!(user_traffic(identity), Some((18, 5)));
+    } else {
+        assert_eq!(user_traffic(identity), None);
+    }
+}
+
+#[test]
 fn default_uses_measured_thirty_two_kibibyte_buffer() {
     assert_eq!(parse_copy_buffer_size(None).unwrap(), 32 * 1024);
 }
@@ -686,8 +720,8 @@ async fn cancelled_splice_records_bytes_already_delivered() {
         .with_identity(&identity)
         .with_inbound_tag("cancelled-splice-test");
     context.set_user_stats_policy(true, true, false);
-    let accounting = RelayTrafficAccounting::new(Some(context));
-    let progress = RelayProgressReporter::without_activity_watch(accounting);
+    let progress =
+        RelayProgressReporter::new(MeteredConnection::new(Some(context), None));
 
     let (mut left_peer, left_relay) = tcp_pair().await.unwrap();
     let (mut right_peer, right_relay) = tcp_pair().await.unwrap();
@@ -700,7 +734,7 @@ async fn cancelled_splice_records_bytes_already_delivered() {
     let relay = tokio::spawn(async move {
         let _keep_alive = (left_relay, right_relay);
         splice
-            .run(Some(progress), RelayDirection::RightToLeft)
+            .run(Some(&progress), RelayDirection::RightToLeft)
             .await
     });
 
@@ -724,10 +758,4 @@ async fn tcp_pair() -> io::Result<(TcpStream, TcpStream)> {
     let (accepted, _) = listener.accept().await?;
     let connected = connect.await.map_err(io::Error::other)??;
     Ok((connected, accepted))
-}
-
-#[cfg(not(feature = "traffic"))]
-#[test]
-fn disabled_metering_has_no_relay_counters() {
-    assert_eq!(std::mem::size_of::<RelayTrafficAccounting>(), 0);
 }

@@ -3201,7 +3201,7 @@ async fn udp_routing_matches_local_ip_and_port() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "process-routing", target_os = "linux"))]
 #[tokio::test]
 async fn udp_routing_selects_outbound_by_local_process() {
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))

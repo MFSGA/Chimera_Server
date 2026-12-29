@@ -96,16 +96,117 @@ async fn stream_one_background_tasks_use_server_owner() {
 
     let response = handle_stream_one(
         body,
-        state,
+        &state,
         "127.0.0.1:12345".parse().unwrap(),
         "127.0.0.1:443".parse().unwrap(),
-    )
-    .await;
+    );
 
     wait_for_tracked_xhttp_tasks(&runtime, 2).await;
     shutdown.cancel();
     wait_for_tracked_xhttp_tasks(&runtime, 0).await;
     drop(response);
+}
+
+fn early_response_state(runtime: RuntimeState) -> Arc<AppState> {
+    #[derive(Debug)]
+    struct EarlyResponse;
+
+    #[async_trait::async_trait]
+    impl TcpServerHandler for EarlyResponse {
+        async fn setup_server_stream(
+            &self,
+            mut stream: Box<dyn AsyncStream>,
+        ) -> std::io::Result<crate::handler::tcp::tcp_handler::TcpServerSetupResult>
+        {
+            stream.write_all(b"reply").await?;
+            stream.shutdown().await?;
+            Ok(crate::handler::tcp::tcp_handler::TcpServerSetupResult::Completed)
+        }
+    }
+
+    let mut state = pending_xhttp_state(runtime, CancellationToken::new());
+    Arc::get_mut(&mut state).unwrap().server_handler =
+        Arc::new(Box::new(EarlyResponse));
+    state
+}
+
+#[tokio::test]
+async fn stream_one_early_response_survives_unread_request_data() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let state = early_response_state(runtime.clone());
+    let response = handle_stream_one(
+        http_body_util::Full::new(Bytes::from(vec![0; XHTTP_PIPE_CAPACITY + 1])),
+        &state,
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    );
+
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
+    let data = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&data[..], b"reply");
+}
+
+#[tokio::test]
+async fn stream_one_clean_upload_eof_keeps_response_alive() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let state = pending_xhttp_state(runtime.clone(), CancellationToken::new());
+    let body = http_body_util::Full::new(Bytes::from_static(b"request"));
+
+    let response = handle_stream_one(
+        body,
+        &state,
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    );
+
+    wait_for_tracked_xhttp_tasks(&runtime, 1).await;
+    drop(response);
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
+}
+
+#[tokio::test]
+async fn stream_one_response_drop_cancels_pending_upload_and_handler() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let state = pending_xhttp_state(runtime.clone(), CancellationToken::new());
+    let body = StreamBody::new(futures::stream::pending::<
+        Result<Frame<Bytes>, Infallible>,
+    >());
+
+    let response = handle_stream_one(
+        body,
+        &state,
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    );
+
+    wait_for_tracked_xhttp_tasks(&runtime, 2).await;
+    drop(response);
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
+}
+
+#[tokio::test]
+async fn stream_one_request_body_error_closes_response_and_handler() {
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let state = pending_xhttp_state(runtime.clone(), CancellationToken::new());
+    let body = StreamBody::new(futures::stream::iter([Err(std::io::Error::other(
+        "request body reset",
+    ))]));
+
+    let response = handle_stream_one(
+        body,
+        &state,
+        "127.0.0.1:12345".parse().unwrap(),
+        "127.0.0.1:443".parse().unwrap(),
+    );
+    let mut response_body = response.into_body();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), response_body.frame())
+            .await
+            .expect("aborted response timeout")
+            .is_none(),
+        "request body errors must cancel the response body"
+    );
+    wait_for_tracked_xhttp_tasks(&runtime, 0).await;
 }
 
 #[tokio::test]
@@ -115,12 +216,11 @@ async fn split_session_handler_and_ttl_use_server_owner() {
     let state = pending_xhttp_state(runtime.clone(), shutdown.clone());
 
     let response = handle_stream_down(
-        state,
+        &state,
         "session".to_string(),
         "127.0.0.1:12345".parse().unwrap(),
         "127.0.0.1:443".parse().unwrap(),
-    )
-    .await;
+    );
 
     wait_for_tracked_xhttp_tasks(&runtime, 2).await;
     shutdown.cancel();
@@ -1812,26 +1912,35 @@ async fn expired_session_timer_does_not_reap_reused_session_id() {
 }
 
 #[tokio::test]
-async fn stream_down_cleanup_guard_removes_connected_session() {
-    let store = SessionStore::new(
-        Duration::from_secs(30),
-        30,
-        CancellationToken::new(),
-        RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
-    );
-    let session = store.get_or_create("session");
-    session.fully_connected.store(true, Ordering::Release);
-    assert!(store.inner.read().unwrap().contains_key("session"));
+async fn stream_down_releases_session_on_eof_or_unpolled_response_drop() {
+    for read_to_eof in [true, false] {
+        let runtime = RuntimeState::new(Vec::new(), Vec::new());
+        let state = early_response_state(runtime.clone());
+        let session = state.sessions.get_or_create("session");
+        let mut response = handle_stream_down(
+            &state,
+            "session".to_string(),
+            "127.0.0.1:12345".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+        );
+        assert!(session.fully_connected.load(Ordering::Acquire));
+        assert!(state.sessions.inner.read().unwrap().contains_key("session"));
 
-    drop(SessionCleanupGuard {
-        sessions: store.clone(),
-        session_id: "session".to_string(),
-        session: session.clone(),
-    });
-
-    assert!(!store.inner.read().unwrap().contains_key("session"));
-    assert!(session.closed.is_cancelled());
-    assert!(session.upload_queue.closed.load(Ordering::Acquire));
+        if read_to_eof {
+            let body = response.body_mut();
+            let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(data, "reply");
+            assert!(!session.closed.is_cancelled());
+            assert!(body.frame().await.is_none());
+            // The response is still alive here. EOF alone must release the session.
+        } else {
+            drop(response);
+        }
+        assert!(!state.sessions.inner.read().unwrap().contains_key("session"));
+        assert!(session.closed.is_cancelled());
+        assert!(session.upload_queue.closed.load(Ordering::Acquire));
+        wait_for_tracked_xhttp_tasks(&runtime, 0).await;
+    }
 }
 
 #[tokio::test]

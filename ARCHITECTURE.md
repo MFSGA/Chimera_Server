@@ -521,6 +521,10 @@ Linux 本地检查 `cargo check -p chimera_server_lib --no-default-features --fe
 
 上表是目标分类，不是现有 feature 清单。当前 manifest 已包含协议/传输 feature、`full`、`minimal-vless`、`minimal-vless-tls` 等组合；XHTTP、MCP 是否独立裁剪等事项仍需审计。先验证既有边界是否真实有效，再决定新增或调整 feature；本文件不授权立即重命名或修改默认构建。
 
+#### 本机进程路由暂时停用
+
+所有预设均不启用 `process-routing`。同一地址和端口的旧连接记录可能干扰 Linux 本机进程识别，保留显式开发构建以便后续迭代。`--all-features` 也会选中它。未编译该能力时，TCP、UDP 和管理查询均不构建进程查找路径。配置层保留 `process` 字段，静态路由和 RoutingService 在发布前使用同一校验，缺少能力或平台不支持时拒绝含进程条件的规则，避免扩大其他条件的匹配范围。普通路由、认证和计量不依赖本机进程识别。详见[配置说明](chimera_server_lib/src/config/README.md#local-process-routing)。
+
 #### Freedom 与计量的编译边界
 
 服务和库默认包含 `freedom-firewall` 与 `freedom-default-policy`。前者负责静态规则与 HandlerService 的解析、编译和匹配。缺少它时仍识别规则字段并拒绝发布，避免丢失规则后放行。后者只决定普通入站在没有匹配规则时是否拒绝私网。VLESS Reverse 的默认拒绝独立保留。关闭私网保护的完整服务计划会产生警告。该组合有意偏离 Xray 默认行为，不能替代网络隔离。UDP 会话仍须复查当前路由与用户域名策略。
@@ -746,6 +750,18 @@ TUIC 和对应 health test 只更新调用路径；其 BrokenPipe 判定和日�
 listener/accept/socket-policy/proxy-header helper 的内部 re-export 也已归零，相关生产调用直接依赖
 `transport::tcp`。本切片不改变 XHTTP mode、HTTP settings、header/TLS timeout、H3 flow control/congestion、
 padding、request classification、listener bind/socket policy、TLS/REALITY 选择或 logical-session 生命周期。
+
+#### XHTTP stream-one 的请求结束与 TCP 会话结束（2026-12-28 UTC）
+
+`transport/xhttp` 用每个请求独立的取消信号关联上传、响应和逻辑处理任务。正常请求 EOF
+只关闭上传管道。远端请求读取失败、响应被丢弃或父级取消才触发会话取消。
+本地处理器不再读取时允许已排队的响应发送完毕。`session/dispatcher`
+将双向关闭策略传给 `session/policy_stream`。已有活动包装器负责刷新并标记方向结束，
+dispatcher 在转发完成后关闭目标。延迟关闭时不可绕过包装器进入原始 TCP 快速路径。
+
+单向转发按 Xray `common/signal/timer.go` 的活动检查方式取代双向空闲计时。
+首次半关闭在进度通知中记录当时的活动序号，避免合并通知丢失随后到达的字节。
+Linux 上的 `xhttp_half_close_e2e` 已用 Go Xray 26.12.22 对照正常结束、继续响应、目标先发 FIN 后继续上传和重置。
 
 ### 13.10 Generic QUIC listener startup migration (2026-10-02)
 
@@ -1939,6 +1955,15 @@ Risk: L2, because this touches Linux network resources and feature-gated runtime
 Policy idle and half-close timers now wrap streams transparently: the wrapper delegates raw TCP readiness and file descriptors to the underlying streams, allowing the configured handoff/splice/auto backend to remain eligible while the policy owner observes userspace reads, splice progress and directional shutdown. This removes the earlier forced-userspace restriction for timeout-controlled relays. It does not change timeout values, EOF/half-close behavior, or backend selection for streams that are not raw-ready. A per-user `bufferSize` override is carried into the relay buffer configuration and remains explicit for auto-backend sizing.
 
 Traffic ownership remains split by path: `MeteredStream` records userspace-copied bytes, while the relay accounting owner records only bytes that bypass metering through splice. Its final drop records those bytes once on normal completion, relay error or cancellation; timeout errors also retain partial directional byte/path information for diagnostics. Linux tests force downlink splice under policy timers, verify both half-close completion and idle-timeout partial accounting, exercise cancellation after delivered splice bytes, and verify policy buffer override selection. Current local verification on Linux: `cargo test -p chimera_server_lib --lib` passed 1705 tests with 6 ignored; `cargo clippy --workspace --all-targets --all-features -- -D warnings`, Rustfmt and `git diff --check` passed. The related ignored XUDP remote-policy Xray E2E passed with official Xray 26.10.29 (`0afec66`, Go 1.27.3, Linux amd64). These tests establish the local relay lifecycle and accounting paths, not cross-platform splice behavior or a broader Xray interoperability claim.
+
+Update (2026-12-29). For ordinary TCP, `ActivityStream` reports successful reads to
+`RelayProgressReporter` for live accounting and timeout activity. Its existing
+progress snapshot also tracks bytes delivered by splice. The reporter settles
+only those bypassed bytes on drop, including cancellation, before unregistering.
+`chimera_traffic::MeteredConnection` owns one resolved traffic context and active
+registration per logical flow. HTTP requests, Hysteria2, TUIC and VLESS Reverse
+borrow this context for their readers or account transferred chunks directly.
+Each protocol retains ownership of its stream shutdown and half-close rules.
 
 ### 14.36 Runtime counters, route publication, and HY2 session activation (2026-12-18)
 

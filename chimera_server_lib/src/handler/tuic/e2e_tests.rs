@@ -2,8 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::BytesMut;
 use tokio::{
-    io::AsyncReadExt,
-    net::UdpSocket,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
     time::{sleep, timeout},
 };
 
@@ -20,7 +20,7 @@ const TEST_INBOUND: &str = "tuic-e2e-in";
 const TEST_OUTBOUND: &str = "tuic-e2e-out";
 
 #[tokio::test]
-async fn udp_stream_and_datagram_roundtrips_record_stats() {
+async fn udp_and_tcp_roundtrips_record_stats_on_one_connection() {
     let payloads = [b"TUIC datagram".as_slice(), b"TUIC stream".as_slice()];
     let echo_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let echo_addr = echo_socket.local_addr().unwrap();
@@ -39,7 +39,7 @@ async fn udp_stream_and_datagram_roundtrips_record_stats() {
     assert_datagram_roundtrip(&connection, echo_addr, payloads[0]).await;
     assert_stream_roundtrip(&connection, echo_addr, payloads[1]).await;
 
-    if cfg!(feature = "traffic") {
+    if crate::traffic::MeteredConnection::ENABLED {
         assert!(active_connections().iter().any(|entry| {
             entry.inbound_tag.as_deref() == Some(TEST_INBOUND)
                 && entry.identity.as_deref() == Some(TEST_UUID)
@@ -53,10 +53,45 @@ async fn udp_stream_and_datagram_roundtrips_record_stats() {
         assert!(snapshot().per_outbound.is_empty());
     }
 
+    let before_tcp = snapshot();
+    let payload = b"TUIC TCP";
+    timeout(
+        Duration::from_secs(5),
+        assert_tcp_roundtrip(&connection, payload),
+    )
+    .await
+    .expect("TUIC TCP half-close");
+    if crate::traffic::MeteredConnection::ENABLED {
+        assert_all_stat_deltas(&before_tcp, &snapshot(), payload.len() as u64);
+    }
+
     connection.close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     server_task.abort();
     echo_task.await.unwrap();
+}
+
+async fn assert_tcp_roundtrip(connection: &quinn::Connection, payload: &[u8]) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(&[TUIC_VERSION, COMMAND_TYPE_CONNECT])
+        .await
+        .unwrap();
+    send.write_all(&serialize_socket_addr(&target))
+        .await
+        .unwrap();
+    send.write_all(payload).await.unwrap();
+    send.finish().unwrap();
+
+    // Wait for upstream FIN before replying. The download must stay usable.
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let mut received = Vec::new();
+    peer.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, payload);
+    peer.write_all(payload).await.unwrap();
+    peer.shutdown().await.unwrap();
+    assert_eq!(recv.read_to_end(payload.len()).await.unwrap(), payload);
 }
 
 async fn start_test_connection() -> (

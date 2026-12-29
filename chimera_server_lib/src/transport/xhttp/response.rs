@@ -1,5 +1,7 @@
+use futures::{Stream, StreamExt};
+use tokio_util::io::ReaderStream;
+
 use super::*;
-use tokio_util::sync::CancellationToken;
 
 pub(super) fn packet_up_success_response(
     body_payload_is_empty: bool,
@@ -44,11 +46,7 @@ pub(super) async fn stream_up_response(
     )
     .await
     else {
-        return stream_response(
-            StatusCode::OK,
-            futures::stream::empty::<Result<Frame<Bytes>, Infallible>>(),
-            true,
-        );
+        return stream_response(futures::stream::empty(), true);
     };
 
     let min_padding = state.min_padding;
@@ -82,54 +80,64 @@ pub(super) async fn stream_up_response(
         },
     );
 
-    stream_response(StatusCode::OK, body_stream, true)
+    stream_response(body_stream, true)
 }
 
-pub(super) fn reader_response_until_cancel(
-    status: StatusCode,
+fn reader_frames(
+    reader: DuplexStream,
+    error_message: &'static str,
+) -> impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Unpin {
+    ReaderStream::new(reader).filter_map(move |result| {
+        futures::future::ready(match result {
+            Ok(bytes) => Some(Ok(Frame::data(bytes))),
+            Err(err) => {
+                error!("{}: {}", error_message, err);
+                None
+            }
+        })
+    })
+}
+
+pub(super) fn stream_one_response(
     reader: DuplexStream,
     no_sse_header: bool,
-    cancel: CancellationToken,
+    session: CancellationToken,
 ) -> Response<ResponseBody> {
-    // Keep the first logical response chunk (the VLESS response header) even
-    // when the request body already reached EOF, then mirror Xray's
-    // stream-one response shutdown boundary.
-    let body_stream = futures::stream::unfold(
-        (ReaderStream::new(reader), cancel, false),
-        |(mut reader, cancel, started)| async move {
-            let next = if started {
-                tokio::select! {
-                    _ = cancel.cancelled() => return None,
-                    next = reader.next() => next,
-                }
-            } else {
-                reader.next().await
-            };
-            match next {
-                Some(Ok(bytes)) => {
-                    Some((Ok(Frame::data(bytes)), (reader, cancel, true)))
-                }
-                Some(Err(err)) => {
-                    error!("xhttp response read failed: {}", err);
-                    None
-                }
-                None => None,
-            }
-        },
-    );
-    stream_response(status, body_stream.boxed(), no_sse_header)
+    // Hold the guard even before the first poll. Dropping a reset HTTP/2
+    // response must release the handler even if the upload already ended.
+    let guard = session.clone().drop_guard();
+    let frames = reader_frames(reader, "xhttp response read failed");
+    stream_response(
+        frames.take_until(async move {
+            let _guard = guard;
+            session.cancelled().await;
+        }),
+        no_sse_header,
+    )
 }
 
-pub(super) fn stream_response<S>(
-    status: StatusCode,
-    body_stream: S,
+pub(super) fn stream_down_response(
+    reader: DuplexStream,
     no_sse_header: bool,
-) -> Response<ResponseBody>
-where
-    S: futures::Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static,
-{
+    cleanup: SessionCleanupGuard,
+) -> Response<ResponseBody> {
+    // Drop the split session guard on EOF even if the HTTP body is retained.
+    let frames = reader_frames(reader, "xhttp stream-down read failed");
+    let body = futures::stream::unfold(
+        (frames, cleanup),
+        |(mut frames, cleanup)| async move {
+            frames.next().await.map(|frame| (frame, (frames, cleanup)))
+        },
+    );
+    stream_response(body, no_sse_header)
+}
+
+fn stream_response(
+    body_stream: impl Stream<Item = Result<Frame<Bytes>, Infallible>> + Send + 'static,
+    no_sse_header: bool,
+) -> Response<ResponseBody> {
     let mut response = Response::builder()
-        .status(status)
+        .status(StatusCode::OK)
         .header(header::CACHE_CONTROL, "no-store")
         .header("x-accel-buffering", "no");
     if !no_sse_header {

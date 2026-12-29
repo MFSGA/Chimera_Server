@@ -4,7 +4,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::StreamExt;
 use http_body_util::{BodyExt, Empty, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -22,7 +21,6 @@ use tokio::{
 };
 #[cfg(feature = "tls")]
 use tokio_rustls::TlsAcceptor;
-use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
@@ -41,7 +39,12 @@ use crate::{
     },
     resolver::Resolver,
     runtime::DataPlaneRuntime,
-    session::dispatcher::process_stream_with_sniffing_and_local_addr,
+    session::{
+        dispatcher::{
+            TcpRelayOptions, process_stream_with_options, stream_connection_context,
+        },
+        policy_stream::RelayShutdown,
+    },
     transport::tcp::{
         TcpAcceptHealth, accept_tcp_with_health, apply_tcp_socket_policy,
         create_tcp_listener,
@@ -706,24 +709,18 @@ where
         seq.is_some(),
     );
     let mut response = match dispatch {
-        Ok(XhttpRequestDispatch::StreamDown) => {
-            handle_stream_down(
-                state.clone(),
-                session_id.expect("stream-down requires a session id"),
-                logical_peer_addr,
-                local_addr,
-            )
-            .await
-        }
-        Ok(XhttpRequestDispatch::StreamOne) => {
-            handle_stream_one(
-                request.into_body(),
-                state.clone(),
-                logical_peer_addr,
-                local_addr,
-            )
-            .await
-        }
+        Ok(XhttpRequestDispatch::StreamDown) => handle_stream_down(
+            &state,
+            session_id.expect("stream-down requires a session id"),
+            logical_peer_addr,
+            local_addr,
+        ),
+        Ok(XhttpRequestDispatch::StreamOne) => handle_stream_one(
+            request.into_body(),
+            &state,
+            logical_peer_addr,
+            local_addr,
+        ),
         Ok(XhttpRequestDispatch::StreamUp) => {
             let request_version = request.version();
             handle_stream_up(
@@ -751,9 +748,9 @@ where
     Ok(response)
 }
 
-async fn handle_stream_one<B>(
+fn handle_stream_one<B>(
     mut body: B,
-    state: Arc<AppState>,
+    state: &Arc<AppState>,
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
 ) -> Response<ResponseBody>
@@ -763,46 +760,43 @@ where
 {
     let (client_upload, server_read) = duplex(XHTTP_PIPE_CAPACITY);
     let (server_write, client_download) = duplex(XHTTP_PIPE_CAPACITY);
-    let request_done = CancellationToken::new();
-    let request_done_for_body = request_done.clone();
+    // Like Xray's splitConn, a clean request EOF ends just the upload.
+    // A reset, abandoned response or parent cancellation ends this session.
+    let session = state.shutdown.child_token();
     let logical_stream = XhttpLogicalStream::new(server_read, server_write);
+    spawn_handler_stream(
+        logical_stream,
+        state.clone(),
+        peer_addr,
+        local_addr,
+        RelayShutdown::DeferUntilSessionEnd,
+        session.clone(),
+    );
 
-    spawn_handler_stream(logical_stream, state.clone(), peer_addr, local_addr);
-
-    let mut upload_writer = client_upload;
-    let shutdown = state.shutdown.clone();
-    let runtime = state.runtime.clone();
-    let _ = runtime.spawn_inbound_connection(async move {
+    let upload = session.clone();
+    let abort = upload.clone().drop_guard();
+    let _ = state.runtime.spawn_inbound_connection(async move {
+        let mut writer = client_upload;
         tokio::select! {
-            _ = shutdown.cancelled() => {}
+            _ = upload.cancelled() => {}
             _ = async {
-                while let Some(frame_result) = body.frame().await {
-                    match frame_result {
-                        Ok(frame) => {
-                            if let Some(chunk) = frame.data_ref()
-                                && upload_writer.write_all(chunk).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Some(frame) = body.frame().await {
+                    let Ok(frame) = frame else { return };
+                    if let Some(chunk) = frame.data_ref()
+                        && writer.write_all(chunk).await.is_err()
+                    {
+                        // The local handler stopped reading. It may already
+                        // have queued a reply, so let the response drain.
+                        break;
                     }
                 }
+                // Dropping the duplex writer sends EOF to the logical reader.
+                let _ = abort.disarm();
             } => {}
         }
-        let _ = upload_writer.shutdown().await;
-        // Xray stream-one closes the logical response when the HTTP request
-        // body reaches EOF. The response helper preserves the initial VLESS
-        // response bytes before applying that cancellation boundary.
-        request_done_for_body.cancel();
     });
 
-    reader_response_until_cancel(
-        StatusCode::OK,
-        client_download,
-        state.no_sse_header,
-        request_done,
-    )
+    stream_one_response(client_download, state.no_sse_header, session)
 }
 
 fn stream_up_padding_enabled(
@@ -848,8 +842,8 @@ where
     .await
 }
 
-async fn handle_stream_down(
-    state: Arc<AppState>,
+fn handle_stream_down(
+    state: &Arc<AppState>,
     session_id: String,
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
@@ -858,28 +852,21 @@ async fn handle_stream_down(
     session.fully_connected.store(true, Ordering::Release);
 
     let (stream, reader) = session.new_downlink_connection();
-    spawn_handler_stream(stream, state.clone(), peer_addr, local_addr);
+    spawn_handler_stream(
+        stream,
+        state.clone(),
+        peer_addr,
+        local_addr,
+        RelayShutdown::Propagate,
+        state.shutdown.clone(),
+    );
 
     let cleanup = SessionCleanupGuard {
         sessions: state.sessions.clone(),
         session_id,
         session,
     };
-    let body_stream = futures::stream::unfold(
-        (ReaderStream::new(reader), cleanup),
-        |(mut reader, cleanup)| async move {
-            match reader.next().await {
-                Some(Ok(bytes)) => Some((Ok(Frame::data(bytes)), (reader, cleanup))),
-                Some(Err(err)) => {
-                    error!("xhttp stream-down read failed: {}", err);
-                    None
-                }
-                None => None,
-            }
-        },
-    );
-
-    stream_response(StatusCode::OK, body_stream.boxed(), state.no_sse_header)
+    stream_down_response(reader, state.no_sse_header, cleanup)
 }
 
 async fn handle_packet_up<B>(
@@ -971,20 +958,21 @@ fn spawn_handler_stream(
     state: Arc<AppState>,
     peer_addr: std::net::SocketAddr,
     local_addr: std::net::SocketAddr,
+    shutdown_policy: RelayShutdown,
+    shutdown: CancellationToken,
 ) {
-    let shutdown = state.shutdown.clone();
     let runtime = state.runtime.clone();
     let _ = runtime.spawn_inbound_connection(async move {
         tokio::select! {
             _ = shutdown.cancelled() => {}
-            result = process_stream_with_sniffing_and_local_addr(
+            result = process_stream_with_options(
                 stream,
                 state.server_handler.clone(),
                 state.resolver.clone(),
                 peer_addr,
-                Some(local_addr),
                 state.runtime.clone(),
-                state.sniffing.clone(),
+                stream_connection_context(&state.runtime, Some(local_addr)),
+                TcpRelayOptions { sniffing: state.sniffing.clone(), shutdown_policy },
             ) => {
                 if let Err(err) = result {
                     error!("xhttp logical stream {} failed: {}", peer_addr, err);

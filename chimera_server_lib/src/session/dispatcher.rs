@@ -14,21 +14,23 @@ use crate::{
             TcpServerSetupResult,
         },
     },
-    outbound::{InboundRoutingMetadata, connect_tcp_outbound_with_routing_metadata},
+    outbound::{
+        InboundRoutingMetadata, TcpOutboundConnection,
+        connect_tcp_outbound_with_routing_metadata,
+    },
     resolver::Resolver,
     runtime::DataPlaneRuntime,
     session::{
-        policy_stream::copy_bidirectional_with_timeouts_and_accounting,
+        policy_stream::{
+            RelayShutdown, copy_bidirectional_with_timeouts_and_accounting,
+        },
         sniff::{SniffedRoutePlan, build_sniffed_route_plan, sniff_stream_protocol},
-        tcp_relay::{self, RelayTrafficAccounting},
+        tcp_relay::{self, RelayProgressReporter},
         udp::{
             run_bidirectional_udp, run_multi_directional_udp, run_session_based_udp,
         },
     },
-    traffic::{
-        MeteredStream, TrafficContext, TrafficDirection, record_transfer,
-        register_connection,
-    },
+    traffic::{MeteredConnection, TrafficContext},
     transport::tcp::build_proxy_protocol_header,
     util::prefixed_stream::PrefixedStream,
 };
@@ -112,34 +114,32 @@ where
 }
 
 async fn setup_routed_client_stream(
-    resolver: Arc<dyn Resolver>,
-    remote_location: NetLocation,
+    resolver: &Arc<dyn Resolver>,
+    remote_location: &NetLocation,
     runtime: &DataPlaneRuntime,
-    inbound_tag: &str,
-    user: &str,
+    traffic: &mut Option<TrafficContext>,
     peer_addr: SocketAddr,
-    routing_metadata: InboundRoutingMetadata,
-) -> std::io::Result<Option<(Box<dyn AsyncStream>, Option<String>)>> {
+    mut metadata: InboundRoutingMetadata,
+) -> std::io::Result<Option<TcpOutboundConnection>> {
+    if let Some(context) = traffic.as_mut() {
+        metadata.inbound_protocol = Some(context.protocol.to_string());
+        // Policy aliases are consumed by routing. Counters retain the primary identity.
+        metadata.policy_identities = std::mem::take(&mut context.policy_identities);
+    }
+    let (inbound_tag, user) = routing_identity(traffic.as_ref());
     connect_tcp_outbound_with_routing_metadata(
-        &resolver,
-        &remote_location,
+        resolver,
+        remote_location,
         runtime,
         inbound_tag,
         user,
         peer_addr,
-        routing_metadata,
+        metadata,
     )
     .await
-    .map(|connection| {
-        connection.map(|connection| {
-            (
-                Box::new(connection.stream) as Box<dyn AsyncStream>,
-                connection.outbound_tag,
-            )
-        })
-    })
 }
 
+#[cfg(any(feature = "grpc_transport", all(test, feature = "vless-reverse")))]
 pub(crate) async fn process_stream_with_sniffing_and_local_addr<AS>(
     stream: AS,
     server_handler: Arc<Box<dyn TcpServerHandler>>,
@@ -177,6 +177,42 @@ pub(crate) async fn process_stream_with_context<AS>(
 where
     AS: AsyncStream + 'static,
 {
+    process_stream_with_options(
+        stream,
+        server_handler,
+        resolver,
+        peer_addr,
+        runtime,
+        connection_context,
+        TcpRelayOptions {
+            sniffing,
+            shutdown_policy: RelayShutdown::Propagate,
+        },
+    )
+    .await
+}
+
+pub(crate) struct TcpRelayOptions {
+    pub(crate) sniffing: Option<InboundSniffingConfig>,
+    pub(crate) shutdown_policy: RelayShutdown,
+}
+
+pub(crate) async fn process_stream_with_options<AS>(
+    stream: AS,
+    server_handler: Arc<Box<dyn TcpServerHandler>>,
+    resolver: Arc<dyn Resolver>,
+    peer_addr: SocketAddr,
+    runtime: DataPlaneRuntime,
+    connection_context: TcpServerConnectionContext,
+    options: TcpRelayOptions,
+) -> std::io::Result<()>
+where
+    AS: AsyncStream + 'static,
+{
+    let TcpRelayOptions {
+        sniffing,
+        shutdown_policy,
+    } = options;
     let traffic_policy = runtime.traffic_policy();
     let local_addr = connection_context.local_addr;
     let handler_manages_handshake_timeout =
@@ -237,25 +273,16 @@ where
         if let Some(context) = traffic_context.as_mut() {
             traffic_policy.apply_traffic_stats_policy(context);
         }
-        let (inbound_tag, user) = routing_identity(traffic_context.as_ref());
-        let (client_stream, outbound_tag) = match timeout(
+        let connection = match timeout(
             Duration::from_secs(60),
             setup_routed_client_stream(
-                resolver.clone(),
-                remote_location.clone(),
+                &resolver,
+                &remote_location,
                 &runtime,
-                inbound_tag,
-                user,
+                &mut traffic_context,
                 peer_addr,
                 InboundRoutingMetadata {
                     local_addr,
-                    inbound_protocol: traffic_context
-                        .as_ref()
-                        .map(|context| context.protocol.to_string()),
-                    policy_identities: traffic_context
-                        .as_ref()
-                        .map(|context| context.policy_identities.clone())
-                        .unwrap_or_default(),
                     ..InboundRoutingMetadata::default()
                 },
             ),
@@ -288,23 +315,12 @@ where
                 ));
             }
         };
-        if let Some(tag) = outbound_tag {
-            traffic_context =
-                traffic_context.map(|context| context.with_outbound_tag(tag));
-        }
-        let _connection_guard = register_connection(traffic_context.as_ref());
-        #[cfg(not(feature = "traffic"))]
-        {
-            traffic_context = None;
-        }
-        let mut client_stream = MeteredStream::new(
-            client_stream,
-            traffic_context.clone(),
-            TrafficDirection::Download,
-        );
+        let session =
+            MeteredConnection::new(traffic_context, connection.outbound_tag);
+        let mut client_stream = session.download(connection.stream);
         client_stream.write_all(&request_head).await?;
         client_stream.flush().await?;
-        record_transfer(traffic_context, request_head.len() as u64, 0);
+        session.record(request_head.len() as u64, 0);
 
         let response_reusable = relay_plain_http_response(
             &mut client_stream,
@@ -381,105 +397,66 @@ where
                 &remote_location,
                 local_addr,
             );
-            let (inbound_tag, user) = routing_identity(traffic_context.as_ref());
-
             let setup_client_stream_future = timeout(
                 Duration::from_secs(60),
                 setup_routed_client_stream(
-                    resolver,
-                    outbound_remote_location.clone(),
+                    &resolver,
+                    &outbound_remote_location,
                     &runtime,
-                    inbound_tag,
-                    user,
+                    &mut traffic_context,
                     peer_addr,
-                    {
-                        let mut routing_metadata = routing_metadata;
-                        routing_metadata.inbound_protocol = traffic_context
-                            .as_ref()
-                            .map(|context| context.protocol.to_string());
-                        routing_metadata.policy_identities = traffic_context
-                            .as_ref()
-                            .map(|context| context.policy_identities.clone())
-                            .unwrap_or_default();
-                        routing_metadata
-                    },
+                    routing_metadata,
                 ),
             );
 
-            let (client_stream, outbound_tag) =
-                match setup_client_stream_future.await {
-                    Ok(Ok(Some(result))) => result,
-                    Ok(Ok(None)) => {
-                        let _ = server_stream.shutdown().await;
-                        return Ok(());
-                    }
-                    Ok(Err(e)) => {
-                        let _ = server_stream.shutdown().await;
-                        return Err(std::io::Error::new(
-                            e.kind(),
-                            format!(
-                                "failed to setup client stream to {}: {}",
-                                outbound_remote_location, e
-                            ),
-                        ));
-                    }
-                    Err(elapsed) => {
-                        let _ = server_stream.shutdown().await;
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            format!(
-                                "client setup to {} timed out: {}",
-                                outbound_remote_location, elapsed
-                            ),
-                        ));
-                    }
-                };
-            if let Some(tag) = outbound_tag {
-                traffic_context =
-                    traffic_context.map(|context| context.with_outbound_tag(tag));
-            }
+            let connection = match setup_client_stream_future.await {
+                Ok(Ok(Some(result))) => result,
+                Ok(Ok(None)) => {
+                    let _ = server_stream.shutdown().await;
+                    return Ok(());
+                }
+                Ok(Err(e)) => {
+                    let _ = server_stream.shutdown().await;
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "failed to setup client stream to {}: {}",
+                            outbound_remote_location, e
+                        ),
+                    ));
+                }
+                Err(elapsed) => {
+                    let _ = server_stream.shutdown().await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "client setup to {} timed out: {}",
+                            outbound_remote_location, elapsed
+                        ),
+                    ));
+                }
+            };
             let user_level = traffic_context
                 .as_ref()
                 .map_or(0, |context| context.user_level);
-            let _connection_guard = register_connection(traffic_context.as_ref());
-            #[cfg(not(feature = "traffic"))]
-            {
-                traffic_context = None;
-            }
-            let relay_accounting =
-                RelayTrafficAccounting::new(traffic_context.clone());
-            let mut server_stream = MeteredStream::new(
-                server_stream,
-                traffic_context.clone(),
-                TrafficDirection::Upload,
-            );
-            let mut client_stream = MeteredStream::new(
-                client_stream,
-                traffic_context,
-                TrafficDirection::Download,
-            );
+            let session =
+                MeteredConnection::new(traffic_context, connection.outbound_tag);
+            let progress = RelayProgressReporter::new(session);
+            let mut client_stream = connection.stream;
 
             if let Some(data) = connection_success_response {
                 server_stream.write_all(&data).await?;
             }
 
             let relay_timeouts = traffic_policy.policy_relay_timeouts(user_level);
-            let copy_result = if relay_timeouts.is_empty() {
-                tcp_relay::copy_bidirectional_with_accounting(
-                    &mut server_stream,
-                    &mut client_stream,
-                    relay_accounting.clone(),
-                )
-                .await
-            } else {
-                copy_bidirectional_with_timeouts_and_accounting(
-                    &mut server_stream,
-                    &mut client_stream,
-                    relay_timeouts,
-                    relay_accounting.clone(),
-                )
-                .await
-            };
+            let copy_result = copy_bidirectional_with_timeouts_and_accounting(
+                &mut server_stream,
+                &mut client_stream,
+                relay_timeouts,
+                &progress,
+                shutdown_policy,
+            )
+            .await;
 
             let (_, _) =
                 futures::join!(server_stream.shutdown(), client_stream.shutdown());
@@ -616,7 +593,8 @@ where
                 traffic_policy.apply_traffic_stats_policy(context);
             }
             runtime.ensure_reverse_portal(&reverse_tag)?;
-            let _connection_guard = register_connection(traffic_context.as_ref());
+            let _connection_guard =
+                crate::traffic::register_connection(traffic_context.as_ref());
             if let Some(data) = connection_success_response {
                 stream.write_all(&data).await?;
                 stream.flush().await?;
