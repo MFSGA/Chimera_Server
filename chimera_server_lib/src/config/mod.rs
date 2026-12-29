@@ -1,6 +1,5 @@
 pub use chimera_server_config::config::*;
 
-pub mod internal;
 pub mod server_config;
 
 /// Go JSON accepts case variants of known keys. Reject ambiguous variants

@@ -1,4 +1,10 @@
 {
+  "log": {
+    "access": "",
+    "error": "",
+    "loglevel": "debug",
+    "dnsLog": true
+  },
   "inbounds": [
     {
       "listen": "0.0.0.0",
@@ -15,9 +21,6 @@
         ],
         "decryption": "none",
         "fallbacks": []
-      },
-      "sniffing": {
-        "enabled": false
       },
       "streamSettings": {
         "network": "tcp",
@@ -37,6 +40,9 @@
           "minClient": "",
           "maxClient": ""
         }
+      },
+      "sniffing": {
+        "enabled": false
       }
     }
   ],

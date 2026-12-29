@@ -32,8 +32,7 @@ Chimera_Server — это сетевое ядро на Rust, цель котор
 cargo run --package chimera_server_app -- --config path/to/config.json5
 ```
 
-4. Для горячей перезагрузки используйте `start.sh` или `start_server.ps1`, предварительно проверив их
-   предположения об окружении.
+4. Если установлен `cargo-watch`, команда `bash start.sh` перезапускает сервер при изменениях. Сначала проверьте адрес и порт в `examples/xray-compatible/vless-tcp-reality.json5`.
 
 ### CLI-утилита
 `chimera_cli` включает вспомогательный бинарник `chimera-cli`, который повторяет сценарий

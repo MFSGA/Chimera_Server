@@ -30,7 +30,7 @@ handling patterns are useful references for this project.
 cargo run --package chimera_server_app -- --config path/to/config.json5
 ```
 
-4. For hot reloading, use `start.sh` or `start_server.ps1` after checking their environment assumptions.
+4. With `cargo-watch` installed, `bash start.sh` restarts the server on changes. Check the listener in `examples/xray-compatible/vless-tcp-reality.json5` first.
 
 ## CLI Utility
 `chimera_cli` ships a helper binary, `chimera-cli`, to mirror the `xray x25519` workflow. From the

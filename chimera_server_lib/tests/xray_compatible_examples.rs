@@ -131,6 +131,7 @@ fn xray_compatible_example_matrix_contains_materialized_stage_one_files() {
         "dns-hosts-dokodemo-tcp.json5",
         "http-tcp-password.json5",
         "vless-tcp-none.json5",
+        "vless-tcp-reality.json5",
         "vless-mkcp-none.json5",
         "vless-ws-none.json5",
         "vless-ws-tls.json5",

@@ -113,6 +113,12 @@ env -u CARGO_TARGET_DIR CARGO_BUILD_JOBS=2 bash scripts/test_tun_gateway_managed
 
 Config validation is necessary but is not protocol interoperability evidence. Tests marked `#[ignore]` are not executed by ordinary `cargo test` and must be run explicitly when they support a release claim.
 
+The development launcher uses [VLESS TCP REALITY](vless-tcp-reality.json5).
+It listens on all IPv4 interfaces on port 39444 with debug logging enabled and
+sniffing disabled. The example credentials are public. Replace them before exposing the
+listener. The [multi-inbound fixture](../../chimera_server_lib/tests/fixtures/all-combos.json5)
+is for validation only.
+
 ## Materialized examples
 
 | Example | Inbound | Transport | Security | Current evidence |
@@ -125,6 +131,7 @@ Config validation is necessary but is not protocol interoperability evidence. Te
 | `dokodemo-door-udp-routing-blackhole.json5` | dokodemo-door | udp | none | config-validated; routing example |
 | `dns-hosts-dokodemo-tcp.json5` | dokodemo-door | tcp | none | config-validated; `dns.hosts` example |
 | `http-tcp-password.json5` | http | tcp | none | config-validated; Xray-verified Basic-auth CONNECT with repository fixture |
+| `vless-tcp-reality.json5` | vless | tcp | reality | config-validated |
 | `vless-tcp-none.json5` | vless | tcp | none | config-validated |
 | `vless-mkcp-none.json5` | vless | mkcp | none | config-validated; Xray-verified TCP stream interoperability with Xray 26.9.9 and 26.3.27 |
 | `vless-ws-none.json5` | vless | websocket | none | config-validated |
@@ -132,7 +139,7 @@ Config validation is necessary but is not protocol interoperability evidence. Te
 | `vless-tcp-tls-vision.json5` | vless | tcp | tls + vision | config-validated; Xray-verified TCP stream + inner TLS Vision with repository fixture |
 | `vless-xhttp-none.json5` | vless | xhttp | none | config-validated; runtime-covered |
 | `vless-xhttp-tls.json5` | vless | xhttp | tls | config-validated; Xray 26.9.9-verified TLS/H2 packet-up (including xPadding obfuscation, multi-request session reassembly and out-of-order sequence delivery), error-status parity, and stream-up profiles |
-| `vless-xhttp-tls-h2-stream-one.json5` | vless | xhttp | tls + h2 + stream-one | config-validated; Xray 26.9.9-verified 1 MiB bidirectional echo, client-cancellation liveness, and raw HTTP/2 half-close parity |
+| `vless-xhttp-tls-h2-stream-one.json5` | vless | xhttp | tls + h2 + stream-one | config-validated; Xray 26.9.9-verified 1 MiB bidirectional echo, client-cancellation liveness, and raw HTTP/2 half-close parity. Xray 26.12.22 verified 128 KiB replies after clean END_STREAM before or during the reply, including a 1.2 s gap, uploads continuing after target FIN, and target teardown on subsequent RST_STREAM |
 | `vmess-tcp-none.json5` | vmess | tcp | none | config-validated; runtime-covered |
 | `vmess-ws-none.json5` | vmess | websocket | none | config-validated; runtime-covered |
 | `vmess-ws-tls.json5` | vmess | websocket | tls | config-validated; runtime-covered |
@@ -161,6 +168,7 @@ transports remain pending.
 
 | Area | Current evidence |
 | --- | --- |
+| Xray `routing.rules[].process` | Temporarily disabled in all presets. Nonempty conditions require the experimental Linux `process-routing` feature. File and RoutingService updates otherwise fail explicitly. Local socket lookup has known limitations with port reuse. See [configuration notes](../../chimera_server_lib/src/config/README.md#local-process-routing). |
 | Xray `routing.rules` domain/user matching | Runtime-covered by native routing tests, including `AsIs`, `IpIfNonMatch` and `IpOnDemand` domainStrategy behavior plus route-only sniffed-domain/original-IP unit coverage; Xray 26.2.6 VLESS TCP `user + domain` and route-only HTTP `Host` allow/reject interoperability pass, while other protocol/transport combinations remain pending. |
 | Chimera `userDomainAccess` known domains | Runtime-covered before outbound selection, including session-based XUDP domain preservation; local and real Xray-over-gRPC dynamic updates for new XUDP sessions pass; DNS failures are exposed separately from policy rejects; Xray 26.2.6 VLESS TCP/XUDP, Trojan TCP/UDP, Hysteria2 TCP/UDP, Socks5 TCP/UDP and VLESS XHTTP over TCP, plus Xray 26.9.9 XHTTP/3 TLS and XHTTP + REALITY allow/reject interoperability, pass. Xray 26.9.9 RAW/TCP verifies GlobalID reattachment after a forced client-to-Hub VLESS TCP disconnect using the same SOCKS UDP association, then verifies a second target and matching reply source. A separate Reverse case verifies no-worker rejection/Bridge attachment and same-association recovery after the default 60-second UDP worker idle timeout. For dynamic known-domain policy changes, other transports, idle expiry across policy mutation, and negative authentication remain pending; the local Reverse reattachment test separately checks reuse of the Edge UDP socket. |
 | Unknown target domain access | Runtime-covered as allow + structured audit; direct IP, missing SNI/Host and unrecognized domains are not rejected by this policy. VLESS TCP direct-IP allow/audit interoperability passes with Xray 26.2.6. Recent events are queryable through Chimera's bounded `UserDomainAccessService/GetAuditEvents` extension. |

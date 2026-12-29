@@ -32,8 +32,7 @@ Chimera_Server یک هسته سرویس شبکه مبتنی بر Rust است ک�
 cargo run --package chimera_server_app -- --config path/to/config.json5
 ```
 
-4. برای hot reload می‌توانید از `start.sh` یا `start_server.ps1` استفاده کنید؛ قبل از اجرا بهتر است
-   فرضیات آن‌ها درباره محیط را بررسی کنید.
+4. با نصب `cargo-watch`، اجرای `bash start.sh` با هر تغییر، سرور را دوباره راه‌اندازی می‌کند. ابتدا نشانی و پورت را در `examples/xray-compatible/vless-tcp-reality.json5` بررسی کنید.
 
 ### ابزار CLI
 `chimera_cli` یک باینری کمکی به نام `chimera-cli` ارائه می‌کند تا تجربه‌ای مشابه

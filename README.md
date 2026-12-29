@@ -28,7 +28,7 @@ Chimera Server 是用 Rust 编写的服务端网络核心，目标是兼容 [Xra
 ```bash
 git clone https://github.com/MFSGA/Chimera_Server.git
 cd Chimera_Server
-cargo build --release -p chimera_server_app
+cargo build --release --locked -p chimera_server_app
 ```
 
 先用仓库示例检查配置，再启动服务：
@@ -108,6 +108,8 @@ cargo run -p chimera_cli -- x25519 --count 1 --format base64
 | `chimera_cli` | 辅助命令行工具 |
 | `chimera_tcp_reality_server` | 独立的 TCP REALITY 服务程序 |
 
+开发时可以安装 `cargo-watch` 后运行 `bash start.sh`。它会在文件变化时重启服务，使用 [VLESS TCP REALITY 示例](examples/xray-compatible/vless-tcp-reality.json5)。示例监听 `0.0.0.0:39444`，凭据已公开，请在启动前检查监听范围并替换示例凭据。
+
 常用检查命令：
 
 ```bash
@@ -116,7 +118,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 ```
 
-GitHub Actions 还会在 Windows 上运行测试，并检查 feature 组合及 Linux GNU、Linux musl、Windows 目标构建；这些平台矩阵无法由一台 Linux 主机完全复现。完整流程见 [CI 工作流](.github/workflows/ci.yml)。
+GitHub Actions 还会在 Windows 上运行测试，并检查 feature 组合及 Linux GNU、Linux musl、Windows 目标构建；这些平台矩阵无法由一台 Linux 主机完全复现。各工作流的触发条件与用途见 [GitHub Actions 说明](.github/WORKFLOWS.md)。
 
 本仓库提供提交前格式检查 hook。启用后，每次提交都会运行与 CI 相同的 rustfmt 检查；格式错误会阻止提交，hook 不会自动改写文件：
 
