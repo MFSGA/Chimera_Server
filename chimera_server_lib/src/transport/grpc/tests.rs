@@ -738,7 +738,10 @@ async fn dropping_grpc_response_aborts_logical_stream_tasks() {
         Arc::new(AtomicBool::new(false)),
     ));
     let stream_abort = stream_task.abort_handle();
-    let guard = GrpcStreamTaskGuard { stream_abort };
+    let guard = GrpcStreamTaskGuard {
+        stream_abort,
+        deadline: None,
+    };
 
     let response = grpc_stream_response(
         transport_read,
@@ -756,6 +759,32 @@ async fn dropping_grpc_response_aborts_logical_stream_tasks() {
             .expect_err("logical stream task must be aborted")
             .is_cancelled()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_relay_cannot_send_queued_data_after_deadline() {
+    let (transport, mut handler) = tokio::io::duplex(64);
+    let (reader, _writer) = tokio::io::split(transport);
+    let flag = Arc::new(AtomicBool::new(false));
+    let deadline =
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+    let relay = tokio::spawn(super::request::run_rpc(
+        async move { handler.write_all(b"queued").await },
+        futures::future::pending(),
+        deadline,
+        flag.clone(),
+    ));
+    let guard = GrpcStreamTaskGuard {
+        stream_abort: relay.abort_handle(),
+        deadline,
+    };
+    let response = grpc_stream_response(reader, false, flag, None, Some(guard));
+    relay.await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    let frame = http_body_util::BodyExt::frame(&mut response.into_body())
+        .await
+        .unwrap();
+    assert_eq!(frame.unwrap_err().reason(), Some(h2::Reason::CANCEL));
 }
 
 #[tokio::test]

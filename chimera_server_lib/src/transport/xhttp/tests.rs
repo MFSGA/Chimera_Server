@@ -1968,6 +1968,7 @@ async fn closed_xhttp_session_releases_ttl_cleanup_task_immediately() {
 #[cfg(feature = "api")]
 #[tokio::test]
 async fn forced_split_cleanup_frees_unpolled_queues_and_preserves_reused_id() {
+    use tokio::io::AsyncReadExt;
     let runtime = RuntimeState::new(Vec::new(), Vec::new());
     let shutdown = CancellationToken::new();
     let state = pending_xhttp_state(runtime.clone(), shutdown.clone());
@@ -1978,13 +1979,36 @@ async fn forced_split_cleanup_frees_unpolled_queues_and_preserves_reused_id() {
         session: old.clone(),
     };
     let interrupt = guard.interrupter();
-    let (_stream, reader) = old.new_downlink_connection();
+    let (mut stream, reader) = old.new_downlink_connection();
+    let (current, buffered, pending) = (
+        Bytes::from(vec![1u8; 256]),
+        Bytes::from(vec![2u8; 256]),
+        Bytes::from(vec![3u8; 256]),
+    );
+    old.upload_queue
+        .push_payload(2, buffered.clone())
+        .await
+        .unwrap();
+    old.upload_queue
+        .push_payload(0, current.clone())
+        .await
+        .unwrap();
+    stream.read_exact(&mut [0; 1]).await.unwrap();
+    old.upload_queue
+        .push_payload(1, pending.clone())
+        .await
+        .unwrap();
+    assert_eq!(old.upload_reader.lock().unwrap().buffered_packets, 1);
     let child = shutdown.child_token();
     let response = stream_down_response(reader, true, guard, child.clone());
     interrupt();
     child.cancel();
     assert!(old.closed.is_cancelled());
     assert!(old.upload_queue.closed.load(Ordering::Acquire));
+    for packet in [current, buffered, pending] {
+        assert!(packet.try_into_mut().is_ok(), "packet retained by response");
+    }
+    assert_eq!(old.upload_reader.lock().unwrap().buffered_packets, 0);
     let new = state.sessions.get_or_create("same-id");
     assert!(!Arc::ptr_eq(&old, &new));
     drop(response);

@@ -171,6 +171,7 @@ pub(super) async fn handle_request(
     });
     let task_guard = GrpcStreamTaskGuard {
         stream_abort: stream_task.abort_handle(),
+        deadline: grpc_deadline,
     };
 
     Ok(grpc_stream_response(
@@ -588,6 +589,7 @@ pub(super) async fn run_rpc(
 
 pub(super) struct GrpcStreamTaskGuard {
     pub(super) stream_abort: AbortHandle,
+    pub(super) deadline: Option<tokio::time::Instant>,
 }
 
 impl Drop for GrpcStreamTaskGuard {
@@ -640,6 +642,9 @@ pub(super) fn grpc_stream_response(
     upload_status: Option<mpsc::UnboundedReceiver<GrpcUploadStatus>>,
     task_guard: Option<GrpcStreamTaskGuard>,
 ) -> Response<ResponseBody> {
+    // The relay may have finished while a flow-controlled client still has
+    // unconsumed data. Keep the absolute RPC deadline on the response too.
+    let deadline = task_guard.as_ref().and_then(|g| g.deadline);
     let stream = futures::stream::unfold(
         (
             ReaderStream::new(reader),
@@ -653,7 +658,9 @@ pub(super) fn grpc_stream_response(
                 return None;
             }
             loop {
-                if timed_out.load(Ordering::Acquire) {
+                if timed_out.load(Ordering::Acquire)
+                    || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
                     return Some((
                         Err(h2::Error::from(h2::Reason::CANCEL)),
                         (reader, timed_out, true, upload_status, task_guard),
@@ -661,6 +668,13 @@ pub(super) fn grpc_stream_response(
                 }
                 tokio::select! {
                     biased;
+                    _ = async {
+                        if let Some(d) = deadline { tokio::time::sleep_until(d).await }
+                        else { futures::future::pending().await }
+                    } => {
+                        timed_out.store(true, Ordering::Release);
+                        continue;
+                    }
                     status = async {
                         match upload_status.as_mut() {
                             Some(receiver) => receiver.recv().await,

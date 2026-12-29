@@ -333,7 +333,7 @@ pub(crate) fn plan_upload_payload(
 }
 
 pub(crate) struct XhttpUploadReader {
-    receiver: mpsc::Receiver<UploadPacket>,
+    receiver: Option<mpsc::Receiver<UploadPacket>>,
     reader: Arc<StdMutex<Option<BoxedUploadReader>>>,
     pub(crate) closed: Arc<AtomicBool>,
     current_payload: Option<Bytes>,
@@ -356,7 +356,7 @@ impl XhttpUploadReader {
                 closed: closed.clone(),
             },
             Self {
-                receiver,
+                receiver: Some(receiver),
                 reader,
                 closed,
                 current_payload: None,
@@ -449,7 +449,10 @@ impl AsyncRead for XhttpUploadReader {
                     )));
                 }
                 UploadReassemblyPlan::PollReceiver => {
-                    match Pin::new(&mut self.receiver).poll_recv(cx) {
+                    let Some(receiver) = self.receiver.as_mut() else {
+                        return Poll::Ready(Ok(()));
+                    };
+                    match receiver.poll_recv(cx) {
                         Poll::Ready(Some(UploadPacket::ReaderClaim)) => continue,
                         Poll::Ready(Some(UploadPacket::Payload { seq, data })) => {
                             if plan_upload_payload(self.next_seq, seq)
@@ -531,7 +534,12 @@ impl XhttpSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reader.closed.store(true, Ordering::Release);
-        reader.receiver.close();
+        // Closing the channel alone retains buffered packets whenever an
+        // unpolled response still holds a SessionCleanupGuard.
+        reader.receiver.take();
+        reader.current_payload.take();
+        reader.buffered.clear();
+        reader.buffered_packets = 0;
         reader
             .reader
             .lock()
