@@ -635,3 +635,40 @@ async fn cancelled_alter_recovery_does_not_revive_stale_generation() {
     );
     assert!(manager.stop_tasks("primary").await);
 }
+
+#[cfg(all(feature = "api", feature = "vless"))]
+#[tokio::test]
+async fn panel_ownership_is_explicit_and_does_not_follow_reused_tags() {
+    let mut config = inbound("panel", 0);
+    config.protocol = ServerProxyConfig::Vless {
+        users: vec![crate::config::server_config::VlessUser {
+            user_id: "ead8da20-4cb2-414b-8b58-962eb1d4ad27".into(),
+            user_label: "12".into(),
+            user_level: 0,
+            flow: String::new(),
+            reverse: None,
+        }],
+        fallbacks: Vec::new(),
+    };
+    let mut other = config.clone();
+    other.tag = "private".into();
+    let rt = RuntimeState::new(vec![config.clone(), other], vec![]);
+    let manager = rt.inbound_manager();
+    assert!(manager.enable_panel(&["missing".into()]).is_err());
+    assert!(
+        manager
+            .enable_panel(&["panel".into(), "panel".into()])
+            .is_err()
+    );
+    manager.enable_panel(&["panel".into()]).unwrap();
+    assert!(manager.scope("private").is_none());
+    let scope = manager.scope("panel").unwrap();
+    let old = scope.handshake();
+    let lease = scope.handshake().register("panel", "vless", "12").unwrap();
+    manager.remove_started("panel").await.unwrap();
+    assert!(manager.add_started(rt.data_plane(), config).await.is_err());
+    assert!(old.register("panel", "vless", "12").is_err());
+    tokio::time::timeout(Duration::from_secs(1), lease.interrupted())
+        .await
+        .unwrap();
+}

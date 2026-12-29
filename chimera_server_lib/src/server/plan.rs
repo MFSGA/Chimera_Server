@@ -505,6 +505,25 @@ impl ValidatedServerPlan {
         let resolved_api =
             resolve_api_config(api.as_ref(), routing.as_ref(), &inbounds)?;
         ensure_api_tunnels_are_control_only(&inbounds, &resolved_api)?;
+        if let Some(api) = &api {
+            let enabled = api
+                .services
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("SessionService"));
+            if enabled
+                && (!cfg!(target_os = "linux")
+                    || !matches!(
+                        resolved_api.listen,
+                        Some(ApiListen::AbstractUnix(_))
+                    )
+                    || api.session_inbounds.is_empty())
+                || !enabled && !api.session_inbounds.is_empty()
+            {
+                return Err(Error::InvalidConfig(
+                    "SessionService requires an abstract Unix listener and explicit sessionInbounds".into(),
+                ));
+            }
+        }
 
         let shutdown_grace_period = Duration::from_secs(
             shutdown

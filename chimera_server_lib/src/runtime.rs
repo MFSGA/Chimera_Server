@@ -164,7 +164,7 @@ impl RuntimeState {
                     .filter(|outbound| outbound.protocol == "vless-reverse")
                     .map(|outbound| outbound.tag.clone()),
             );
-        let data_plane = DataPlaneRuntime(Arc::new(DataPlaneState {
+        let state = Arc::new(DataPlaneState {
             inbound_manager: Arc::new(InboundManager::new(inbounds)),
             outbound_routing: OutboundRoutingRuntime::new(
                 RoutingState::default(),
@@ -175,9 +175,13 @@ impl RuntimeState {
             connection_tasks: ConnectionTaskOwner::default(),
             #[cfg(feature = "vless-reverse")]
             reverse_portals,
-        }));
+        });
         Self {
-            data_plane,
+            data_plane: DataPlaneRuntime(
+                state,
+                #[cfg(feature = "api")]
+                None,
+            ),
             lifecycle: Arc::new(AtomicU8::new(
                 RuntimeLifecycleState::Starting as u8,
             )),

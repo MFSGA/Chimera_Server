@@ -191,6 +191,15 @@ pub(crate) async fn start_server_resources(
     config: ServerStartupConfig,
     connection_drain_timeout: Duration,
 ) -> Result<Vec<ServerServiceTask>, Error> {
+    #[cfg(feature = "api")]
+    if let Some(api) = &config.api
+        && !api.session_inbounds.is_empty()
+    {
+        runtime_state
+            .inbound_manager()
+            .enable_panel(&api.session_inbounds)
+            .map_err(|message| Error::InvalidConfig(message.into()))?;
+    }
     let mut join_handles = Vec::with_capacity(4);
     let startup_result: Result<(), Error> = async {
         let mut has_started_server = false;
