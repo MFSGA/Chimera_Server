@@ -27,7 +27,6 @@ use tokio::{
 };
 
 use crate::{
-    address::BindLocation,
     config::server_config::{
         ServerConfig, ServerProxyConfig, WireGuardAllowedIp, WireGuardPeerConfig,
         WireGuardServerConfig,
@@ -488,9 +487,7 @@ pub(crate) async fn start_server(
             format!("failed to create WireGuard TUN device {tun_name}: {error}"),
         )
     })?;
-    let bind_addr = match bind_location {
-        BindLocation::Address(location) => location.to_socket_addr()?,
-    };
+    let bind_addr = bind_location.single()?.to_socket_addr()?;
     let socket = crate::transport::udp::create_udp_listener(
         bind_addr,
         tcp_socket_policy.as_ref(),

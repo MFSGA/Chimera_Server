@@ -250,8 +250,11 @@ impl VisionUnpadder {
                         data = &data[to_skip..];
                         *remaining_padding_len -= to_skip as u16;
                         if *remaining_padding_len > 0 {
+                            self.accumulated_buffer.append(content);
                             return Ok(UnpadResult {
-                                content: std::mem::take(content),
+                                content: std::mem::take(
+                                    &mut self.accumulated_buffer,
+                                ),
                                 command: Some(UnpadCommand::Continue),
                             });
                         }
@@ -304,6 +307,23 @@ impl VisionUnpadder {
 #[cfg(test)]
 mod tests {
     use super::{UnpadCommand, VisionUnpadder};
+
+    #[test]
+    fn coalesced_content_survives_every_padding_boundary() {
+        let id = [0x42; 16];
+        let mut wire = id.to_vec();
+        wire.extend_from_slice(&[
+            0, 0, 1, 0, 2, b'A', 0, 0, 0, 0, 1, 0, 3, b'B', 0, 0, 0, 1, 0, 1, 0, 1,
+            b'C', 0, b'D',
+        ]);
+        for split in 0..=wire.len() {
+            let mut unpadder = VisionUnpadder::new(id);
+            let mut bytes = unpadder.unpad(&wire[..split]).unwrap().content;
+            bytes
+                .extend_from_slice(&unpadder.unpad(&wire[split..]).unwrap().content);
+            assert_eq!(bytes, b"ABCD", "split at byte {split}");
+        }
+    }
 
     #[test]
     fn preserves_a_fragmented_first_uuid() {

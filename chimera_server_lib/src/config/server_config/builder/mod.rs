@@ -31,7 +31,6 @@ use tls::apply_security_layers;
 
 struct InboundBuildContext {
     tag: String,
-    port: u16,
     bind_location: BindLocation,
     stream_settings: Option<crate::config::StreamSettings>,
     mkcp_transport: Option<crate::config::MkcpTransportConfig>,
@@ -40,6 +39,33 @@ struct InboundBuildContext {
 }
 
 impl InboundBuildContext {
+    fn new(
+        tag: String,
+        bind_location: BindLocation,
+        stream_settings: Option<crate::config::StreamSettings>,
+        sniffing: Option<InboundSniffingConfig>,
+    ) -> Result<Self, Error> {
+        let mut stream_settings = stream_settings;
+        if let Some(settings) = &mut stream_settings {
+            normalize_listener_settings(settings)?;
+        }
+        let tcp_socket_policy = collect_tcp_socket_policy(stream_settings.as_ref())?;
+        let mkcp_transport = stream_settings
+            .as_ref()
+            .map(plan_mkcp_transport)
+            .transpose()?
+            .flatten();
+
+        Ok(Self {
+            tag,
+            bind_location,
+            stream_settings,
+            mkcp_transport,
+            sniffing,
+            tcp_socket_policy,
+        })
+    }
+
     fn stream_settings(&self) -> Option<&crate::config::StreamSettings> {
         self.stream_settings.as_ref()
     }
@@ -72,31 +98,46 @@ impl InboundBuildContext {
 
 #[cfg(any(feature = "hysteria", feature = "tuic"))]
 use super::quic::ServerQuicConfig;
-#[cfg(feature = "api")]
-use super::types::XhttpServerConfig;
 use super::types::{
     InboundSniffingConfig, ServerConfig, ServerProxyConfig, TcpSocketPolicy,
 };
 use crate::routing_matcher::SniffExclusionMatcher;
 
+/// HandlerService provides a compiled proxy plus literal transport options.
+/// Keep transport validation, defaults, and feature checks in the same
+/// compiler that owns file inputs.
 #[cfg(feature = "api")]
-pub(crate) fn collect_xhttp_settings_from_json(
-    value: serde_json::Value,
-) -> Result<XhttpServerConfig, Error> {
-    let settings = serde_json::from_value::<crate::config::XhttpSettings>(value)
-        .map_err(|error| {
-            Error::InvalidConfig(format!(
-                "invalid xhttp transport settings: {error}"
-            ))
-        })?;
-    collectors::collect_xhttp_settings(settings)
+pub(crate) fn build_received_inbound(
+    tag: String,
+    bind_location: BindLocation,
+    protocol: ServerProxyConfig,
+    stream_settings: Option<crate::config::StreamSettings>,
+    sniffing: Option<InboundSniffingConfig>,
+) -> Result<ServerConfig, Error> {
+    let context =
+        InboundBuildContext::new(tag, bind_location, stream_settings, sniffing)?;
+    #[cfg(feature = "vless")]
+    if matches!(&protocol, ServerProxyConfig::Vless { .. }) {
+        return vless::build_vless_layers(context, protocol);
+    }
+    require_single_port(&context.bind_location)?;
+    let protocol = match context.stream_settings() {
+        Some(stream) if stream.network == "xhttp" => apply_xhttp_transport(
+            protocol,
+            stream,
+            stream.security.as_deref().unwrap_or("none"),
+        )?,
+        settings => {
+            validate_standard_tcp_network(settings, "dynamic")?;
+            apply_standard_stream_layers(protocol, settings)?
+        }
+    };
+    Ok(context.finish_tcp(protocol))
 }
 
 #[cfg(feature = "hysteria")]
 use collectors::collect_hysteria2_settings;
 use collectors::collect_socks_settings;
-#[cfg(feature = "vless")]
-use collectors::collect_xhttp_settings;
 #[cfg(feature = "vless")]
 use vless::build_vless_server;
 
@@ -666,6 +707,40 @@ pub(crate) fn collect_sniffing_config(
                 "invalid inbound {tag} sniffing settings: {error}"
             ))
         })?;
+    compile_sniffing(tag, raw)
+}
+
+#[cfg(feature = "api")]
+pub(crate) fn compile_received_sniffing(
+    tag: &str,
+    wire: Option<super::sniffing_wire::SniffingPayload>,
+) -> Result<Option<InboundSniffingConfig>, Error> {
+    let Some(wire) = wire else {
+        return Ok(None);
+    };
+    let (domains_excluded, ips_excluded) =
+        wire.exclusion_patterns().map_err(|e| {
+            Error::InvalidConfig(format!(
+                "inbound {tag} invalid sniffing exclusions: {e}"
+            ))
+        })?;
+    compile_sniffing(
+        tag,
+        RawSniffingConfig {
+            enabled: wire.enabled,
+            dest_override: wire.destination_override,
+            domains_excluded,
+            ips_excluded,
+            metadata_only: wire.metadata_only,
+            route_only: wire.route_only,
+        },
+    )
+}
+
+fn compile_sniffing(
+    tag: &str,
+    raw: RawSniffingConfig,
+) -> Result<Option<InboundSniffingConfig>, Error> {
     if raw.metadata_only {
         return Err(Error::InvalidConfig(format!(
             "inbound {tag} sniffing metadataOnly is not implemented yet"
@@ -796,12 +871,14 @@ fn build_dokodemo_server(
 
     let address = match settings.address.as_deref() {
         Some(value) => Address::from(value)?,
-        None => match &context.bind_location {
-            BindLocation::Address(addr) => addr.address().clone(),
-        },
+        None => context.bind_location.address().clone(),
     };
-    let remote_location =
-        NetLocation::new(address, settings.port.unwrap_or(context.port));
+    let remote_location = NetLocation::new(
+        address,
+        settings
+            .port
+            .unwrap_or(context.bind_location.single()?.port()),
+    );
     let protocol = ServerProxyConfig::DokodemoDoor {
         config: super::types::DokodemoDoorConfig {
             target: remote_location,
@@ -1051,6 +1128,14 @@ fn build_tuic_server(
     })
 }
 
+fn require_single_port(location: &BindLocation) -> Result<(), Error> {
+    location.single().map(|_| ()).map_err(|_| {
+        Error::InvalidConfig(
+            "multiple listener ports are currently supported only for VLESS".into(),
+        )
+    })
+}
+
 impl TryFrom<InboudItem> for ServerConfig {
     type Error = Error;
 
@@ -1067,7 +1152,23 @@ impl TryFrom<InboudItem> for ServerConfig {
             sniffing,
             ..
         } = value;
+        let ranges = port
+            .as_ref()
+            .map(|port| port.ranges())
+            .transpose()
+            .map_err(|reason| {
+                Error::InvalidConfig(format!("inbound {tag}: {reason}"))
+            })?;
         if matches!(&protocol, Protocol::Tunnel) {
+            let port = match ranges.as_deref() {
+                None => None,
+                Some(&[(from, to)]) if from == to => Some(from),
+                _ => {
+                    return Err(Error::InvalidConfig(format!(
+                        "api tunnel {tag} requires a single port"
+                    )));
+                }
+            };
             return build_api_tunnel_server(
                 tag,
                 listen,
@@ -1078,34 +1179,34 @@ impl TryFrom<InboudItem> for ServerConfig {
             );
         }
 
-        let port = port.ok_or_else(|| {
+        let ranges = ranges.ok_or_else(|| {
             Error::InvalidConfig(format!("inbound {tag} requires port"))
         })?;
         let sniffing = collect_sniffing_config(&tag, sniffing)?;
-        let tcp_socket_policy = collect_tcp_socket_policy(stream_settings.as_ref())?;
-        let mkcp_transport = stream_settings
-            .as_ref()
-            .map(plan_mkcp_transport)
-            .transpose()?
-            .flatten();
-
         let listen = listen.unwrap_or_else(|| "0.0.0.0".to_string());
-        let address = Address::from(&listen).map_err(|err| {
-            Error::InvalidConfig(format!(
-                "invalid inbound listen for tag {}: {} ({})",
-                tag, listen, err
-            ))
-        })?;
-        let bind_location = BindLocation::Address(NetLocation::new(address, port));
-        let context = InboundBuildContext {
-            tag,
-            port,
-            bind_location,
-            stream_settings,
-            mkcp_transport,
-            sniffing,
-            tcp_socket_policy,
+        let address = match &protocol {
+            #[cfg(feature = "vless")]
+            Protocol::Vless => vless::file_listen(&listen)?,
+            _ => Address::from(&listen).map_err(|err| {
+                Error::InvalidConfig(format!(
+                    "invalid inbound listen for tag {tag}: {err}"
+                ))
+            })?,
         };
+        let bind_location = match ranges.as_slice() {
+            // Retain ephemeral single-port support for existing non-VLESS listeners.
+            &[(0, 0)] => BindLocation::Address(NetLocation::new(address, 0)),
+            _ => BindLocation::from_port_ranges(address, ranges).map_err(
+                |reason| Error::InvalidConfig(format!("inbound {tag}: {reason}")),
+            )?,
+        };
+        match &protocol {
+            #[cfg(feature = "vless")]
+            Protocol::Vless => (),
+            _ => require_single_port(&bind_location)?,
+        }
+        let context =
+            InboundBuildContext::new(tag, bind_location, stream_settings, sniffing)?;
 
         match protocol {
             Protocol::DokodemoDoor => build_dokodemo_server(context, settings),

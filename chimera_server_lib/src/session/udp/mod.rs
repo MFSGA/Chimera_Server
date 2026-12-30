@@ -41,7 +41,9 @@ tokio::task_local! {
 
 // Capture synchronously, before spawn. Forced interruption cancels child
 // sockets, and the owner cannot acknowledge exit before the last one drops.
-fn owned_worker(task: impl Future<Output = ()>) -> impl Future<Output = ()> {
+pub(super) fn owned_worker(
+    task: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
     #[cfg(feature = "api")]
     let owner = OWNER.try_with(Arc::clone).ok();
     async move {
@@ -78,6 +80,8 @@ pub(crate) struct SessionUdpResponse {
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SessionUdpEvent {
+    #[cfg(feature = "vless")]
+    Tcp(super::mux::Response),
     Data(SessionUdpResponse),
     End {
         session_id: u16,
@@ -103,6 +107,8 @@ use session_worker::*;
 mod targeted;
 
 pub(crate) use bidirectional::run_bidirectional_udp;
+pub(crate) use session_based::run_mux_carrier;
+#[cfg(test)]
 pub(crate) use session_based::run_session_based_udp;
 #[cfg(feature = "trojan")]
 pub(crate) use targeted::shutdown_targeted_message;

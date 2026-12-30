@@ -215,6 +215,7 @@ impl SocksTcpServerHandler {
                     server_stream.flush().await?;
 
                     Ok(TcpServerSetupResult::TcpForward {
+                        session_identity: Default::default(),
                         remote_location,
                         stream: server_stream,
                         need_initial_flush: false,
@@ -353,6 +354,7 @@ async fn setup_socks4_stream(
 
     send_socks4_response(&mut stream, SOCKS4_REQUEST_GRANTED).await?;
     Ok(TcpServerSetupResult::TcpForward {
+        session_identity: Default::default(),
         remote_location: NetLocation::new(address, port),
         stream,
         need_initial_flush: false,

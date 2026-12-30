@@ -658,14 +658,20 @@ impl InboundManager {
             return;
         }
 
-        match start_bound_servers(original.clone(), runtime).await {
+        let rollback = super::InboundInstance::new(generation, original);
+        match start_bound_servers(
+            rollback.config.clone(),
+            rollback.listener_runtime(runtime),
+        )
+        .await
+        {
             Ok(bound) => {
                 let handles = bound.into_handles();
                 let pending = PendingTasks::new(handles);
                 if let Err(error) = self.replace_running_generation(
                     &tag,
                     generation,
-                    original,
+                    rollback,
                     pending.commit(),
                 ) {
                     tracing::warn!(

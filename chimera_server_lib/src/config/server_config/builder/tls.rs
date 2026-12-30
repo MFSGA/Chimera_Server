@@ -46,6 +46,20 @@ fn parse_version_triplet(
 fn ensure_reality_inbound_supported_fields(
     settings: &crate::config::RealitySettings,
 ) -> Result<(), Error> {
+    if !settings.mldsa65_seed.is_empty()
+        || !settings.master_key_log.is_empty()
+        || [
+            &settings.limit_fallback_download,
+            &settings.limit_fallback_upload,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|limit| limit != &crate::config::RealityFallbackLimit::default())
+    {
+        return Err(Error::InvalidConfig(
+            "unsupported REALITY mldsa65Seed, fallback limit or key logging".into(),
+        ));
+    }
     if settings.public_key.is_some() {
         return Err(Error::InvalidConfig(
             "reality publicKey is an outbound/client setting and is not valid for inbound realitySettings"
@@ -189,6 +203,13 @@ fn parse_certificate_usage(value: Option<&str>) -> TlsCertificateUsage {
 fn build_tls_certificate(
     certificate: &crate::config::Certificate,
 ) -> Result<TlsCertificateConfig, Error> {
+    if certificate.ocsp_stapling.unwrap_or_default() != 0
+        || certificate.build_chain.unwrap_or(false)
+    {
+        return Err(Error::InvalidConfig(
+            "unsupported TLS OCSP or chain construction".into(),
+        ));
+    }
     let certificate_path = certificate
         .certificate_file
         .as_ref()
@@ -205,6 +226,11 @@ fn build_tls_certificate(
     let key_pem =
         (!certificate.key.is_empty()).then(|| pem_lines_to_bytes(&certificate.key));
     let usage = parse_certificate_usage(certificate.usage.as_deref());
+    if !matches!(usage, TlsCertificateUsage::Encipherment) {
+        return Err(Error::InvalidConfig(
+            "inbound TLS certificate authority usage is unsupported".into(),
+        ));
+    }
 
     if certificate_path.is_none() && certificate_pem.is_empty() {
         return Err(Error::InvalidConfig(
@@ -212,10 +238,7 @@ fn build_tls_certificate(
         ));
     }
 
-    if matches!(usage, TlsCertificateUsage::Encipherment)
-        && key_path.is_none()
-        && key_pem.is_none()
-    {
+    if key_path.is_none() && key_pem.is_none() {
         return Err(Error::InvalidConfig(
             "tls encipherment certificate requires keyFile or key".into(),
         ));
@@ -239,6 +262,21 @@ fn build_tls_layer(
         Error::InvalidConfig("tls inbound requires tlsSettings configuration".into())
     })?;
 
+    if tls_settings.allow_insecure
+        || !tls_settings.curve_preferences.is_empty()
+        || !tls_settings.master_key_log.is_empty()
+        || !tls_settings.ech_server_keys.is_empty()
+        || !tls_settings.pinned_peer_cert_sha256.is_empty()
+        || !tls_settings.verify_peer_cert_by_name.is_empty()
+        || tls_settings.use_system_ca
+        || tls_settings.disable_system_root.unwrap_or(false)
+        || tls_settings
+            .cipher_suites
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err(Error::InvalidConfig("unsupported inbound TLS key logging, ECH, verification or cipher settings".into()));
+    }
     let certificates = tls_settings
         .certificates
         .iter()

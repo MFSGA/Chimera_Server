@@ -25,9 +25,9 @@ struct ConnectionTaskOwnerInner {
 /// Server-level owner for accepted connection tasks that may outlive the
 /// listener which accepted them.
 ///
-/// Xray removes a TCP inbound by closing its listening hub while established
-/// connections are allowed to finish naturally. Ordinary listener removal
-/// therefore only drops an owner handle; it does not cancel tracked tasks.
+/// Protocols decide how removal affects accepted connections. In particular
+/// a VLESS listener generation cancels its accepted work on removal, while
+/// protocols retaining the original drain behavior use this owner alone.
 /// Whole-server shutdown is different: registration is closed first, existing
 /// tasks receive a bounded drain window, and only the remaining tasks are then
 /// cancelled through the shared token.
@@ -58,6 +58,20 @@ impl ConnectionTaskOwner {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.spawn_for_listener(future, Default::default())
+    }
+
+    /// Keep listener revocation and server shutdown in the same select.
+    /// Nesting a second async move doubles the space reserved for the
+    /// connection future, even before the first handshake byte.
+    pub(crate) fn spawn_for_listener<F>(
+        &self,
+        future: F,
+        listener: crate::session::user::UserLifetime,
+    ) -> bool
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let accepting = self
             .inner
             .accepting
@@ -72,6 +86,7 @@ impl ConnectionTaskOwner {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => {}
+                _ = listener.cancelled() => {}
                 _ = future => {}
             }
         }));
@@ -144,6 +159,55 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[cfg(feature = "vless")]
+    #[tokio::test]
+    async fn listener_revocation_preempts_unpolled_work_and_only_its_active_tasks() {
+        use crate::session::user::UserLifetime;
+        let owner = ConnectionTaskOwner::default();
+        let old = UserLifetime::managed();
+        let live = UserLifetime::managed();
+        let polled = Arc::new(AtomicBool::new(false));
+        let marker = polled.clone();
+        old.revoke();
+        assert!(owner.spawn_for_listener(
+            async move {
+                marker.store(true, Ordering::SeqCst);
+            },
+            old
+        ));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(dropped.clone());
+        assert!(owner.spawn_for_listener(
+            async move {
+                let _guard = guard;
+                let _ = tx.send(());
+                pending::<()>().await;
+            },
+            live.clone()
+        ));
+        let (release, finish) = tokio::sync::oneshot::channel();
+        assert!(owner.spawn(async move {
+            let _ = finish.await;
+        }));
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        live.revoke();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while owner.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("only unrelated work should still be tracked");
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(!polled.load(Ordering::SeqCst));
+        release.send(()).unwrap();
+        assert!(owner.drain_or_cancel(Duration::from_secs(1)).await.drained);
     }
 
     #[tokio::test]

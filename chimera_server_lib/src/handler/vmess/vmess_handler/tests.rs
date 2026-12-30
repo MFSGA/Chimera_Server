@@ -992,6 +992,7 @@ async fn fragmented_mux_request_preserves_first_xudp_frame() {
     let TcpServerSetupResult::SessionBasedUdp {
         mut stream,
         traffic_context,
+        ..
     } = result
     else {
         panic!("fragmented VMess MUX returned a non-session result");
@@ -1082,6 +1083,7 @@ async fn mux_xudp_roundtrips_through_runtime() {
     let TcpServerSetupResult::SessionBasedUdp {
         stream,
         traffic_context,
+        ..
     } = result
     else {
         panic!("VMess MUX/XUDP returned a non-session result");

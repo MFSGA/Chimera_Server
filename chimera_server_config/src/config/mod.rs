@@ -68,11 +68,16 @@ pub enum Protocol {
     Shadowsocks,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamSettings {
     #[serde(default)]
     pub network: String,
+    /// Xray resolves method before network when both are supplied.
+    #[serde(default)]
+    pub method: Option<String>,
+    pub raw_settings: Option<RawSettings>,
+    pub tcp_settings: Option<RawSettings>,
     pub security: Option<String>,
     pub tls_settings: Option<TlsSettings>,
     #[serde(alias = "xhttpSettings")]
@@ -96,6 +101,20 @@ pub struct StreamSettings {
     pub reality_settings: Option<RealitySettings>,
     #[serde(default)]
     pub sockopt: Option<SocketSettings>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSettings {
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+    pub header: Option<RawHeader>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RawHeader {
+    #[serde(rename = "type", default)]
+    pub kind: String,
 }
 
 fn deserialize_present_json<'de, D>(
@@ -228,13 +247,13 @@ pub struct GrpcSettings {
     pub multi_mode: bool,
     #[serde(default)]
     pub authority: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "idle_timeout")]
     pub idle_timeout: u32,
-    #[serde(default)]
+    #[serde(default, alias = "health_check_timeout")]
     pub health_check_timeout: u32,
-    #[serde(default)]
+    #[serde(default, alias = "permit_without_stream")]
     pub permit_without_stream: bool,
-    #[serde(default)]
+    #[serde(default, alias = "initial_windows_size")]
     pub initial_windows_size: u32,
 }
 
@@ -541,9 +560,23 @@ pub struct TrojanClientSetting {
     pub level: u32,
 }
 
-#[derive(Deserialize, Debug, Clone, Serialize)]
+#[derive(Default, Deserialize, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TlsSettings {
+    #[serde(default)]
+    pub allow_insecure: bool,
+    #[serde(default)]
+    pub curve_preferences: Vec<String>,
+    #[serde(default)]
+    pub master_key_log: String,
+    #[serde(default)]
+    pub ech_server_keys: String,
+    #[serde(default)]
+    pub pinned_peer_cert_sha256: String,
+    #[serde(default)]
+    pub verify_peer_cert_by_name: String,
+    #[serde(default, rename = "useSystemCA")]
+    pub use_system_ca: bool,
     #[serde(default)]
     pub alpn: Vec<String>,
     pub certificates: Vec<Certificate>,
@@ -557,7 +590,7 @@ pub struct TlsSettings {
     pub max_version: Option<String>,
     #[serde(default)]
     pub min_version: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "rejectUnknownSNI")]
     pub reject_unknown_sni: Option<bool>,
     #[serde(default)]
     pub server_name: Option<String>,
@@ -587,9 +620,29 @@ pub struct Certificate {
 }
 
 #[cfg(feature = "reality")]
-#[derive(Deserialize, Debug, Clone, Serialize)]
+#[derive(Default, PartialEq, Debug, Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RealityFallbackLimit {
+    #[serde(alias = "AfterBytes")]
+    pub after_bytes: u64,
+    #[serde(alias = "BytesPerSec")]
+    pub bytes_per_sec: u64,
+    #[serde(alias = "BurstBytesPerSec")]
+    pub burst_bytes_per_sec: u64,
+}
+
+#[cfg(feature = "reality")]
+#[derive(Default, Deserialize, Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RealitySettings {
+    #[serde(default)]
+    pub master_key_log: String,
+    #[serde(default)]
+    pub mldsa65_seed: String,
+    #[serde(default)]
+    pub limit_fallback_download: Option<RealityFallbackLimit>,
+    #[serde(default)]
+    pub limit_fallback_upload: Option<RealityFallbackLimit>,
     #[serde(default)]
     pub server_names: Vec<String>,
     pub private_key: String,

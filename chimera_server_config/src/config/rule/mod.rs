@@ -2,6 +2,8 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+mod vless_route;
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingConfig {
@@ -42,8 +44,9 @@ pub struct RuleConfig {
     pub source_port: PortListConfig,
     #[serde(default, deserialize_with = "deserialize_string_list")]
     pub user: Vec<String>,
-    #[serde(default)]
-    pub vless_route: PortListConfig,
+    /// A present, empty list never matches. Omission imposes no condition.
+    #[serde(default, deserialize_with = "vless_route::deserialize")]
+    pub vless_route: Option<PortListConfig>,
     #[serde(default, deserialize_with = "deserialize_string_list")]
     pub protocol: Vec<String>,
     #[serde(default)]

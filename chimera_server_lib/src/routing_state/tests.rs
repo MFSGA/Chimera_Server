@@ -135,6 +135,14 @@ fn test_geodata() -> GeodataStore {
 }
 
 #[test]
+fn untagged_outbound_is_not_a_balancer_target() {
+    let routing = RoutingState::default();
+    let handlers = [outbound(""), outbound("named")];
+    assert!(routing.balancer_targets("", &handlers).is_empty());
+    assert_eq!(routing.balancer_targets("named", &handlers), ["named"]);
+}
+
+#[test]
 fn routing_state_matches_inbound_and_domain_rules() {
     let state = RoutingState::from_parts(
         vec![
@@ -2003,7 +2011,10 @@ fn port_conditions_use_closed_intervals_and_reject_unknown_zero() {
                 from: 1080,
                 to: 1081,
             }]),
-            vless_route: PortListConfig(vec![PortRangeConfig { from: 7, to: 9 }]),
+            vless_route: Some(PortListConfig(vec![PortRangeConfig {
+                from: 7,
+                to: 9,
+            }])),
             outbound_tag: Some("direct".into()),
             ..RuleConfig::default()
         }],

@@ -27,7 +27,6 @@ use tracing::{debug, error};
 #[cfg(feature = "reality")]
 use crate::handler::reality::accept_reality_stream;
 use crate::{
-    address::BindLocation,
     async_stream::AsyncStream,
     config::server_config::{
         InboundSniffingConfig, ServerConfig, ServerProxyConfig, XhttpDataPlacement,
@@ -47,7 +46,7 @@ use crate::{
     },
     transport::tcp::{
         TcpAcceptHealth, accept_tcp_with_health, apply_tcp_socket_policy,
-        create_tcp_listener,
+        create_tcp_listeners,
     },
 };
 #[cfg(feature = "tls")]
@@ -98,10 +97,6 @@ pub async fn start_xhttp_server(
 
     let listener_config = prepare_xhttp_listener(plan)?;
 
-    let bind_addr = match bind_location {
-        BindLocation::Address(address) => address.to_socket_addr()?,
-    };
-
     let mut rules_stack = vec![];
     let server_handler = Arc::new(create_tcp_server_handler(
         listener_config.inner,
@@ -109,19 +104,22 @@ pub async fn start_xhttp_server(
         &mut rules_stack,
     )?);
     let resolver = runtime.resolver();
-    let shutdown = CancellationToken::new();
     #[cfg(feature = "tls")]
     let h3_transport_config =
         build_xhttp_h3_transport_config(&listener_config.xhttp_config)?;
-    let state = Arc::new(AppState::new(
-        listener_config.xhttp_config,
-        server_handler,
-        resolver,
-        runtime,
-        sniffing,
-        shutdown.clone(),
-        listener_config.http2_only,
-    ));
+    // Keep anonymous HTTP session identifiers scoped to the physical
+    // listener. The inner authenticated protocol is shared by this receiver.
+    let make_state = || {
+        Arc::new(AppState::new(
+            listener_config.xhttp_config.clone(),
+            server_handler.clone(),
+            resolver.clone(),
+            runtime.clone(),
+            sniffing.clone(),
+            CancellationToken::new(),
+            listener_config.http2_only,
+        ))
+    };
     #[cfg(feature = "tls")]
     if let XhttpSecurityLayer::H3Tls(server_config) = listener_config.security {
         if tcp_socket_policy
@@ -134,55 +132,85 @@ pub async fn start_xhttp_server(
             ));
         }
         return start_xhttp_h3_server(
-            bind_addr,
+            &bind_location,
             server_config,
             h3_transport_config,
-            state,
+            make_state,
             tcp_socket_policy,
         )
         .await;
     }
 
-    let listener =
-        create_tcp_listener(bind_addr, tcp_socket_policy.as_ref()).await?;
-    let security = listener_config.security.clone();
+    let listeners =
+        create_tcp_listeners(&bind_location, tcp_socket_policy.as_ref()).await?;
+    let require_proxy = tcp_socket_policy
+        .as_ref()
+        .is_some_and(|p| p.accept_proxy_protocol);
 
-    let handle = tokio::spawn(async move {
-        let mut accept_health = TcpAcceptHealth::default();
-        loop {
-            let (stream, peer_addr) = match accept_tcp_with_health(
-                &listener,
-                &mut accept_health,
-                "xhttp_tcp",
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    error!("xhttp TCP listener stopped: {err}");
-                    return;
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            if let Some(policy) = tcp_socket_policy.as_ref()
-                && let Err(err) =
-                    apply_tcp_socket_policy(&stream, bind_addr, peer_addr, policy)
-            {
-                error!("xhttp TCP socket policy for {} failed: {}", peer_addr, err);
-                continue;
-            }
-            let local_addr = match stream.local_addr() {
-                Ok(addr) => addr,
-                Err(err) => {
-                    error!("xhttp local address for {} failed: {}", peer_addr, err);
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for (bind_addr, listener) in listeners {
+        let state = make_state();
+        let security = listener_config.security.clone();
+        let tcp_socket_policy = tcp_socket_policy.clone();
+        let shutdown = state.shutdown.clone().drop_guard();
+        tasks.push(tokio::spawn(async move {
+            let _shutdown = shutdown;
+            let mut accept_health = TcpAcceptHealth::default();
+            loop {
+                let (mut stream, peer_addr) = match accept_tcp_with_health(
+                    &listener,
+                    &mut accept_health,
+                    "xhttp_tcp",
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        error!("xhttp TCP listener stopped: {err}");
+                        return;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                if let Some(policy) = tcp_socket_policy.as_ref()
+                    && let Err(err) = apply_tcp_socket_policy(
+                        &stream, bind_addr, peer_addr, policy,
+                    )
+                {
+                    error!(
+                        "xhttp TCP socket policy for {} failed: {}",
+                        peer_addr, err
+                    );
                     continue;
                 }
-            };
+                let local_addr = match stream.local_addr() {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        error!(
+                            "xhttp local address for {} failed: {}",
+                            peer_addr, err
+                        );
+                        continue;
+                    }
+                };
 
-            let state = state.clone();
-            let security = security.clone();
-            let connection_runtime = state.runtime.clone();
-            connection_runtime.spawn_inbound_connection(async move {
+                let state = state.clone();
+                let security = security.clone();
+                let connection_runtime = state.runtime.clone();
+                connection_runtime.spawn_inbound_connection(async move {
+                let (peer_addr, local_addr) = if require_proxy {
+                    let Some(peer) = super::tcp::proxy_endpoints(
+                        &mut stream,
+                        peer_addr,
+                        local_addr,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    peer
+                } else {
+                    (peer_addr, local_addr)
+                };
                 let stream: Box<dyn AsyncStream> = Box::new(stream);
                 let wrapped_stream: std::io::Result<Box<dyn AsyncStream>> =
                     match security {
@@ -213,10 +241,10 @@ pub async fn start_xhttp_server(
                     }
                 }
             });
-        }
-    });
-
-    Ok(vec![handle])
+            }
+        }));
+    }
+    Ok(tasks)
 }
 
 struct XhttpListenerConfig {
@@ -771,7 +799,6 @@ where
         local_addr,
         RelayShutdown::DeferUntilSessionEnd,
         session.clone(),
-        #[cfg(feature = "api")]
         None,
     );
 
@@ -867,7 +894,6 @@ fn handle_stream_down(
         local_addr,
         RelayShutdown::Propagate,
         shutdown.clone(),
-        #[cfg(feature = "api")]
         Some(&cleanup),
     );
     stream_down_response(reader, state.no_sse_header, cleanup, shutdown)
@@ -964,11 +990,10 @@ fn spawn_handler_stream(
     local_addr: std::net::SocketAddr,
     shutdown_policy: RelayShutdown,
     shutdown: CancellationToken,
-    #[cfg(feature = "api")] cleanup: Option<&SessionCleanupGuard>,
+    cleanup: Option<&SessionCleanupGuard>,
 ) {
     let runtime = state.runtime.clone();
-    #[cfg(feature = "api")]
-    let on_interrupt = runtime.session_scope().map(|_| {
+    let on_interrupt = runtime.can_interrupt_stream().then(|| {
         let stream = shutdown.clone();
         let split = cleanup.map(SessionCleanupGuard::interrupter);
         Box::new(move |_lease| {
@@ -978,7 +1003,7 @@ fn spawn_handler_stream(
                 close();
             }
             stream.cancel();
-        }) as Box<dyn FnOnce(Arc<crate::session::control::Lease>) + Send>
+        }) as crate::session::dispatcher::InterruptStream
     });
     let _ = runtime.spawn_inbound_connection(async move {
         tokio::select! {
@@ -993,7 +1018,6 @@ fn spawn_handler_stream(
                 TcpRelayOptions {
                     sniffing: state.sniffing.clone(),
                     shutdown_policy,
-                    #[cfg(feature = "api")]
                     on_interrupt,
                 },
             ) => {

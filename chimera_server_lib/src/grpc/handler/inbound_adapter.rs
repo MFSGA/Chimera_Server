@@ -59,26 +59,25 @@ impl HandlerServiceImpl {
         }
     }
 
-    pub(super) fn parse_listen_port(
-        &self,
-        receiver: &ReceiverConfigPayload,
-    ) -> Result<u16, Status> {
-        let port_list = receiver.port_list.as_ref().ok_or_else(|| {
+    fn parse_bind_location(
+        address: Address,
+        ports: Option<PortListPayload>,
+    ) -> Result<BindLocation, Status> {
+        let list = ports.ok_or_else(|| {
             Status::invalid_argument("ReceiverConfig.port_list is required")
         })?;
-        let range = port_list.range.first().ok_or_else(|| {
-            Status::invalid_argument("ReceiverConfig.port_list.range is required")
-        })?;
-        if range.from == 0 || range.to == 0 {
-            return Err(Status::invalid_argument("receiver port must be non-zero"));
-        }
-        if range.from != range.to {
-            return Err(Status::invalid_argument(
-                "port ranges are not supported for AddInbound",
-            ));
-        }
-        u16::try_from(range.from)
-            .map_err(|_| Status::invalid_argument("receiver port must fit in u16"))
+        let port = |n| {
+            u16::try_from(n).map_err(|_| {
+                Status::invalid_argument("receiver port must fit in u16")
+            })
+        };
+        let ranges = list
+            .range
+            .into_iter()
+            .map(|r| Ok((port(r.from)?, port(r.to)?)))
+            .collect::<Result<Vec<_>, Status>>()?;
+        BindLocation::from_port_ranges(address, ranges)
+            .map_err(Status::invalid_argument)
     }
 
     pub(super) fn parse_add_inbound(
@@ -94,27 +93,30 @@ impl HandlerServiceImpl {
             &[TYPE_APP_RECEIVER_CONFIG, TYPE_APP_RECEIVER_CONFIG_V2RAY],
             "receiver settings",
         )?;
-        let port = self.parse_listen_port(&receiver)?;
         let address = self.parse_address(receiver.listen)?;
+        let bind_location = Self::parse_bind_location(address, receiver.port_list)?;
 
         let proxy_settings = inbound.proxy_settings.as_ref().ok_or_else(|| {
             Status::invalid_argument("inbound.proxy_settings is required")
         })?;
-        let mut protocol = self.parse_add_inbound_protocol(proxy_settings)?;
-        if let Some(stream_settings) = receiver.stream_settings {
-            protocol =
-                self.apply_add_inbound_stream_settings(protocol, stream_settings)?;
-        }
-
-        let config = ServerConfig {
-            tag: inbound.tag,
-            bind_location: BindLocation::Address(NetLocation::new(address, port)),
+        let protocol = self.parse_add_inbound_protocol(proxy_settings)?;
+        let stream = self.receiver_stream(
+            receiver.stream_settings,
+            receiver.receive_original_destination,
+        )?;
+        let sniffing = crate::config::server_config::compile_received_sniffing(
+            &inbound.tag,
+            receiver.sniffing,
+        )
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let config = crate::config::server_config::build_received_inbound(
+            inbound.tag,
+            bind_location,
             protocol,
-            transport: Transport::Tcp,
-            quic_settings: None,
-            sniffing: None,
-            tcp_socket_policy: None,
-        };
+            stream,
+            sniffing,
+        )
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
         crate::config::server_config::InboundPlan::from_compiled(config)
             .map(crate::config::server_config::InboundPlan::into_server_config)
             .map_err(|error| Status::invalid_argument(error.to_string()))
@@ -220,21 +222,38 @@ impl HandlerServiceImpl {
         } else {
             &config.decryption
         };
-        vless_inbound::validate_decryption(
+        let decryption = vless_inbound::compile_decryption(
             Some(mode),
             config.xor_mode,
             config.seconds_from,
             config.seconds_to,
             &config.padding,
+            true,
         )
         .map_err(|reason| {
             Status::invalid_argument(format!("vless settings.{reason}"))
         })?;
-        if !config.fallbacks.is_empty() {
+        if decryption.is_encrypted() && !config.fallbacks.is_empty() {
             return Err(Status::invalid_argument(
-                "vless settings.fallbacks are not supported by HandlerService",
+                "vless settings.fallbacks cannot be used with decryption",
             ));
         }
+        let fallbacks = config
+            .fallbacks
+            .into_iter()
+            .enumerate()
+            .map(|(i, rule)| {
+                crate::config::server_config::VlessFallback::compile(
+                    rule.name, rule.alpn, rule.path, &rule.kind, rule.dest,
+                    rule.xver,
+                )
+                .map_err(|why| {
+                    Status::invalid_argument(format!(
+                        "vless settings.fallbacks[{i}]: {why}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let users = config
             .clients
             .iter()
@@ -248,9 +267,12 @@ impl HandlerServiceImpl {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        vless_inbound::validate_lookup_keys(&users)
+            .map_err(Status::invalid_argument)?;
         Ok(ServerProxyConfig::Vless {
+            decryption,
             users,
-            fallbacks: Vec::new(),
+            fallbacks,
         })
     }
 

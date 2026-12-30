@@ -16,29 +16,14 @@ struct VlessInboundSettings {
     padding: String,
     #[serde(default)]
     flow: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "vless_inbound::deserialize_testseed")]
     testseed: Vec<u32>,
     #[serde(default)]
     clients: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     users: Option<Vec<serde_json::Value>>,
     #[serde(default)]
-    fallbacks: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct VlessInboundFallback {
-    dest: serde_json::Value,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    alpn: Option<String>,
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default, rename = "type")]
-    fallback_type: Option<String>,
-    #[serde(default)]
-    xver: Option<u8>,
+    fallbacks: Option<Vec<serde_json::Value>>,
 }
 
 fn collect_vless_fallbacks(
@@ -47,122 +32,20 @@ fn collect_vless_fallbacks(
     values
         .into_iter()
         .map(|value| {
-            let fallback: VlessInboundFallback = serde_json::from_value(value)
-                .map_err(|error| {
-                    Error::InvalidConfig(format!(
-                        "invalid vless fallback settings: {error}"
-                    ))
-                })?;
-            let fallback_type = fallback
-                .fallback_type
-                .as_deref()
-                .unwrap_or("tcp")
-                .trim()
-                .to_ascii_lowercase();
-            if !matches!(fallback_type.as_str(), "" | "tcp") {
-                return Err(Error::InvalidConfig(format!(
-                    "vless fallback type={fallback_type} is not supported yet"
-                )));
-            }
-
-            let name = fallback
-                .name
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let alpn = fallback
-                .alpn
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let path = fallback.path.unwrap_or_default().trim().to_string();
-            if !path.is_empty() && !path.starts_with('/') {
-                return Err(Error::InvalidConfig(
-                    "vless fallback path must be empty or start with /".into(),
-                ));
-            }
-
-            let xver = fallback.xver.unwrap_or(0);
-            if xver > 2 {
-                return Err(Error::InvalidConfig(format!(
-                    "vless fallback xver must be 0, 1, or 2; got {xver}"
-                )));
-            }
-            let dest = parse_vless_fallback_dest(fallback.dest)?;
-            Ok(crate::config::server_config::VlessFallback {
-                name,
-                alpn,
-                path,
-                dest,
-                xver,
-            })
+            crate::config::server_config::VlessFallback::from_json(value)
+                .map_err(Error::InvalidConfig)
         })
         .collect()
-}
-
-fn parse_vless_fallback_dest(
-    value: serde_json::Value,
-) -> Result<NetLocation, Error> {
-    let local_port = |port: u16| {
-        NetLocation::new(Address::Ipv4(std::net::Ipv4Addr::LOCALHOST), port)
-    };
-    match value {
-        serde_json::Value::Number(number) => {
-            let port = number
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-                .ok_or_else(|| {
-                    Error::InvalidConfig(
-                        "vless fallback numeric dest must be a port from 1 to 65535"
-                            .into(),
-                    )
-                })?;
-            Ok(local_port(port))
-        }
-        serde_json::Value::String(value) => {
-            let dest = value.trim();
-            if dest.is_empty() {
-                return Err(Error::InvalidConfig(
-                    "vless fallback dest cannot be empty".into(),
-                ));
-            }
-            if let Ok(port) = dest.parse::<u16>()
-                && port != 0
-            {
-                return Ok(local_port(port));
-            }
-            if dest.starts_with('/') || dest.starts_with('@') {
-                return Err(Error::InvalidConfig(
-                    "vless fallback Unix socket destinations are not supported yet"
-                        .into(),
-                ));
-            }
-            NetLocation::from_str(dest, None).map_err(|error| {
-                Error::InvalidConfig(format!(
-                    "invalid vless fallback dest {dest}: {error}"
-                ))
-            })
-        }
-        _ => Err(Error::InvalidConfig(
-            "vless fallback dest must be a port number or host:port string".into(),
-        )),
-    }
 }
 
 fn has_vless_vision_flow(users: &[crate::config::server_config::VlessUser]) -> bool {
     users.iter().any(|user| user.flow == "xtls-rprx-vision")
 }
 
-struct VlessCorePlan {
-    protocol: ServerProxyConfig,
-    uses_vision: bool,
-}
-
 fn plan_vless_core(
     settings: Option<crate::config::SettingObject>,
     tag: &str,
-) -> Result<VlessCorePlan, Error> {
+) -> Result<ServerProxyConfig, Error> {
     let mut raw = settings.unwrap_or_default().0;
     crate::config::normalize_xray_fields(
         &mut raw,
@@ -195,7 +78,7 @@ fn plan_vless_core(
             "inbound {tag} vless settings must be an object"
         )));
     };
-    vless_inbound::validate_decryption(
+    let decryption = vless_inbound::compile_decryption(
         vless_settings
             .decryption
             .as_ref()
@@ -204,6 +87,7 @@ fn plan_vless_core(
         vless_settings.seconds_from,
         vless_settings.seconds_to,
         &vless_settings.padding,
+        false,
     )
     .map_err(|reason| {
         Error::InvalidConfig(format!("inbound {tag} vless settings.{reason}"))
@@ -258,19 +142,33 @@ fn plan_vless_core(
                         error(&format!(".reverse.{key} is duplicated"))
                     })?;
             }
-            let client: vless_inbound::Account =
+            let mut client: vless_inbound::Account =
                 serde_json::from_value(entry).map_err(|_| error(" is invalid"))?;
+            if client.testseed.len() < 4 {
+                client.testseed.clone_from(&vless_settings.testseed);
+            }
             client
                 .compile(settings_flow)
                 .map_err(|reason| error(&format!(".{reason}")))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let uses_vision = has_vless_vision_flow(&users);
-    let fallbacks = collect_vless_fallbacks(vless_settings.fallbacks)?;
+    vless_inbound::validate_lookup_keys(&users).map_err(|reason| {
+        Error::InvalidConfig(format!(
+            "inbound {tag} vless settings.{field}: {reason}"
+        ))
+    })?;
+    if decryption.is_encrypted() && vless_settings.fallbacks.is_some() {
+        return Err(Error::InvalidConfig(format!(
+            "inbound {tag} vless settings.fallbacks cannot be used with decryption"
+        )));
+    }
+    let fallbacks =
+        collect_vless_fallbacks(vless_settings.fallbacks.unwrap_or_default())?;
 
-    Ok(VlessCorePlan {
-        protocol: ServerProxyConfig::Vless { users, fallbacks },
-        uses_vision,
+    Ok(ServerProxyConfig::Vless {
+        users,
+        fallbacks,
+        decryption,
     })
 }
 
@@ -346,58 +244,6 @@ fn plan_vless_transport(
     })
 }
 
-fn apply_vless_xhttp_transport(
-    protocol: ServerProxyConfig,
-    stream_settings: &crate::config::StreamSettings,
-    security: &str,
-) -> Result<ServerProxyConfig, Error> {
-    let xhttp_settings = stream_settings.xhttp_settings.clone().unwrap_or_default();
-    let mut xhttp_config = collect_xhttp_settings(xhttp_settings)?;
-    xhttp_config.trusted_x_forwarded_for =
-        xray_trusted_x_forwarded_for(stream_settings);
-    if let Some(quic_params) = stream_settings
-        .final_mask
-        .as_ref()
-        .and_then(|final_mask| final_mask.quic_params.as_ref())
-    {
-        if quic_params.congestion.eq_ignore_ascii_case("brutal") {
-            return Err(Error::InvalidConfig(format!(
-                "finalmask.quicParams.congestion={} is not supported for XHTTP",
-                quic_params.congestion
-            )));
-        }
-        let validated = validate_xray_finalmask_quic_params(quic_params, false)?;
-        xhttp_config.xray_congestion = Some(validated.congestion);
-        xhttp_config.xray_brutal_up =
-            (validated.brutal_up != 0).then_some(validated.brutal_up);
-        xhttp_config.xray_max_idle_timeout_secs =
-            (validated.max_idle_timeout != 0).then_some(validated.max_idle_timeout);
-        xhttp_config.xray_max_incoming_streams = (validated.max_incoming_streams
-            != 0)
-            .then_some(validated.max_incoming_streams);
-        let (init_stream, max_stream, init_connection, max_connection) =
-            validated.receive_windows;
-        xhttp_config.xray_init_stream_receive_window = Some(init_stream);
-        xhttp_config.xray_max_stream_receive_window = Some(max_stream);
-        xhttp_config.xray_init_connection_receive_window = Some(init_connection);
-        xhttp_config.xray_max_connection_receive_window = Some(max_connection);
-        xhttp_config.xray_disable_path_mtu_discovery =
-            Some(quic_params.disable_path_mtu_discovery);
-    }
-    let protocol = ServerProxyConfig::Xhttp {
-        config: xhttp_config,
-        inner: Box::new(protocol),
-    };
-
-    match security {
-        "none" => Ok(protocol),
-        "tls" | "reality" => apply_security_layers(protocol, stream_settings),
-        unsupported => Err(Error::InvalidConfig(format!(
-            "xhttp inbound currently supports only security=none, tls, or reality, got {unsupported}"
-        ))),
-    }
-}
-
 fn apply_vless_transport_plan(
     protocol: ServerProxyConfig,
     stream_settings: Option<&crate::config::StreamSettings>,
@@ -408,7 +254,7 @@ fn apply_vless_transport_plan(
     };
     match plan.kind {
         VlessTransportKind::Xhttp => {
-            apply_vless_xhttp_transport(protocol, stream_settings, &plan.security)
+            apply_xhttp_transport(protocol, stream_settings, &plan.security)
         }
         VlessTransportKind::Standard => {
             validate_standard_tcp_network(Some(stream_settings), "vless")?;
@@ -424,10 +270,34 @@ pub(super) fn build_vless_server(
     context: InboundBuildContext,
     settings: Option<crate::config::SettingObject>,
 ) -> Result<ServerConfig, Error> {
-    let VlessCorePlan {
-        protocol,
-        uses_vision,
-    } = plan_vless_core(settings, &context.tag)?;
+    let protocol = plan_vless_core(settings, &context.tag)?;
+    build_vless_layers(context, protocol)
+}
+
+/// Both literal configuration and HandlerService arrive with compiled
+/// users. Apply the same Vision prerequisites, wrappers and socket policy.
+pub(super) fn build_vless_layers(
+    context: InboundBuildContext,
+    protocol: ServerProxyConfig,
+) -> Result<ServerConfig, Error> {
+    if context
+        .bind_location
+        .single()
+        .is_ok_and(|addr| addr.port() == 0)
+    {
+        return Err(Error::InvalidConfig(
+            "VLESS requires a nonzero listener port".into(),
+        ));
+    }
+    // Keep the original localhost domain for HandlerService readback.
+    if matches!(context.bind_location.address(), Address::Hostname(name) if name!="localhost")
+    {
+        return Err(Error::InvalidConfig(
+            "VLESS listen must be an IP address or localhost".into(),
+        ));
+    }
+    let uses_vision = matches!(&protocol, ServerProxyConfig::Vless { decryption,users,.. }
+        if !decryption.is_encrypted() && has_vless_vision_flow(users));
     let transport_plan =
         plan_vless_transport(context.stream_settings(), uses_vision)?;
     let protocol = apply_vless_transport_plan(
@@ -436,4 +306,31 @@ pub(super) fn build_vless_server(
         &transport_plan,
     )?;
     Ok(context.finish_tcp(protocol))
+}
+
+/// File address parsing follows infra/conf/common.go. Do not include the
+/// resolved value in diagnostics, in particular for env: inputs.
+pub(super) fn file_listen(value: &str) -> Result<Address, Error> {
+    let raw =
+        crate::config::def::expand_listener_address(value).ok_or_else(|| {
+            Error::InvalidConfig(
+                "missing or empty VLESS listener address variable".into(),
+            )
+        })?;
+    let addr = raw
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(&raw)
+        .trim();
+    match addr {
+        "" if !value.starts_with("env:") => Ok(Address::UNSPECIFIED),
+        "localhost" => Ok(Address::Hostname(addr.to_owned())),
+        _ => match addr.parse::<std::net::IpAddr>().map(|ip| ip.to_canonical()) {
+            Ok(std::net::IpAddr::V4(addr)) => Ok(Address::Ipv4(addr)),
+            Ok(std::net::IpAddr::V6(addr)) => Ok(Address::Ipv6(addr)),
+            Err(_) => Err(Error::InvalidConfig(
+                "VLESS listen must be an IP address or localhost".into(),
+            )),
+        },
+    }
 }

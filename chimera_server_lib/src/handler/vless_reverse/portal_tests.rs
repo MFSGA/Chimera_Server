@@ -99,7 +99,7 @@ async fn public_tcp_open_emits_reverse_source_and_local_metadata() {
 }
 
 #[tokio::test]
-async fn removing_registry_tag_does_not_close_existing_xray_style_worker() {
+async fn removing_registry_tag_also_closes_existing_worker() {
     let registry = ReversePortalRegistry::new(Vec::<String>::new());
     registry.ensure_tag("dynamic-reverse");
     assert!(registry.contains_tag("dynamic-reverse"));
@@ -140,7 +140,55 @@ async fn removing_registry_tag_does_not_close_existing_xray_style_worker() {
         None,
     );
     assert!(
-        direct_worker_session.is_ok(),
-        "Xray RemoveHandler does not close an already-referenced Reverse worker"
+        direct_worker_session.is_err(),
+        "RemoveHandler must also close the previously acquired endpoint"
     );
+}
+
+#[tokio::test]
+async fn dropping_lease_releases_a_backpressured_physical_socket_while_picker_lives()
+{
+    use tokio::io::AsyncReadExt;
+    let registry = ReversePortalRegistry::new(["edge".to_string()]);
+    let (physical, mut peer) = duplex(1);
+    let closed = tokio_util::sync::CancellationToken::new();
+    let lease = registry
+        .attach_physical(
+            "edge",
+            Box::new(ReverseSessionStream::routed(physical, closed.clone())),
+        )
+        .await
+        .unwrap();
+    let mut first = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut first))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut packet = lease
+        .worker
+        .open_packet_session(
+            Destination {
+                network: TargetNetwork::Udp,
+                location: NetLocation::new(
+                    Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+                    53,
+                ),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(1), closed.cancelled())
+        .await
+        .expect("physical stream retained after lease revocation");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), packet.recv())
+            .await
+            .expect("idle packet receiver retained after lease revocation")
+            .unwrap()
+            .is_none()
+    );
+    assert!(registry.contains_tag("edge"));
+    drop(peer);
 }

@@ -97,26 +97,226 @@ flow, reverse, email and level rules. The authentication index uses Xray UUID
 and short-ID conversion while preserving configured IDs and labels for policy
 and accounting. An inbound user cannot specify nonempty `encryption`.
 
-Chimera requires `settings.decryption` to be explicitly set to `"none"`.
-Unsupported values are rejected with the inbound tag and field name. Neither
-startup nor `--check` prints the supplied value. VLESS Encryption remains
-unsupported. Avoid duplicate case variants of user or policy keys, such as
-`clients` and `Clients`. Chimera rejects these ambiguous inputs.
+### VLESS receiver settings
 
-The file loader requires the exact lowercase value `none`. HandlerService
-also accepts an omitted or empty protobuf string for existing panels. It
-cannot distinguish those two inputs. Unsupported decryption modes, nonzero
-XOR or time parameters, nonempty padding and nonempty inbound account
-encryption are errors. A four-element or longer Vision `testseed` is
-unsupported. HandlerService rejects inbound fallbacks it cannot install.
-The file loader retains its existing TCP fallback support.
+A VLESS receiver can listen on one numeric port, a string such as
+`"8443,10000-10002"`, or a comma-separated list with `env:NAME` entries.
+Each variable resolves to one port or inclusive range in the process
+compiling the JSON. The CLI resolves it locally before AddInbound.
+Use an IP address, bracketed IPv6, `localhost` (IPv4 loopback), or an
+`env:NAME` address. Readback keeps the `localhost` domain. Variable lookup
+tries the exact name first, then the trimmed uppercase name with dots
+converted to underscores. Omitted and explicitly empty listen default to
+the wildcard address. When Chimera reads a file directly it rejects a
+missing or empty variable used for the listen address. Xray CLI can
+already have turned that value into an omitted address before AddInbound.
+Check the variable on the management host to avoid an unintended wildcard
+listener. Empty port sets, overlapping ranges, zero, reversed ranges and
+out-of-range values fail before binding. Other proxy protocols accept one
+port here.
+
+All ports belong to one inbound tag, user set and statistics scope.
+A bind failure releases the whole group. A retry starts the entire set.
+Management readback keeps all ranges in request order. Removing the inbound
+retires all listeners and their VLESS connections. Anonymous XHTTP sessions
+are isolated per port. Plan for one listening socket and one listener task
+per port, plus transport-specific state.
+
+File inbounds and `HandlerService.AddInbound` share transport and socket
+compilation. The selected `method` takes precedence over `network`, and
+`rawSettings` takes precedence over `tcpSettings`. The selected RAW
+header must be omitted or use type `none`. Xray's canonical receiver
+types and legacy short security names are accepted. Supported combinations
+still depend on the build and on Vision's transport restrictions.
+
+When `acceptProxyProtocol` is true in the selected RAW, WS or HTTPUpgrade
+settings, or in TCP `sockopt`, the physical listener requires one PROXY
+v1/v2 header before TLS, REALITY or the application protocol. The same
+socket option applies to gRPC and XHTTP over TCP. The header deadline
+is ten seconds. Only expose these listeners to trusted upstream proxies.
+Routing, user policy and online statistics use the reported peer. An
+accepted `UNKNOWN` or `LOCAL` header leaves the socket peer in effect.
+When a VLESS fallback sends a PROXY header, its source and destination
+come from reported IP endpoints of one address family. A v2 UNIX address
+leaves the physical TCP pair in effect here. The Go server preserves a
+UNIX address and can emit UNKNOWN or LOCAL on fallback. Mixed IP families
+can also produce UNKNOWN or LOCAL after address normalization.
+A v2 payload may be at most 4096
+bytes. A v1 line may be at most 107 bytes including CRLF. Chimera accepts
+fragmented lines within the deadline, even when the reference parser
+requires more bytes to be available in its buffer.
+HTTP forwarded-header settings remain a separate source of peer overrides.
+UDP transports and XHTTP over HTTP/3 reject this TCP option.
+
+For dynamic TLS certificates, the official CLI sends file contents and
+management-host paths. The receiver uses the supplied PEM bytes, falling
+back to a server-local path only for a missing byte field. File-based
+configuration retains its local path precedence. All certificates are
+loaded once at listener startup. Replace the listener to rotate keys.
+The server supports TLS 1.2 and 1.3 bounds, multiple certificates, ALPN,
+session ticket settings and `rejectUnknownSni`. Unsupported CA certificate
+roles, OCSP, chain construction, custom ciphers/curves, key logging, peer
+verification options and ECH server keys are rejected. REALITY requires
+`xver=0` and does not support `mldsa65Seed`, key logging or fallback
+bandwidth limits. These restrictions also apply to other TCP inbounds using
+the shared TLS/REALITY compiler.
+
+`ListInbounds` describes effective settings. It omits TLS PEM and paths,
+omits REALITY private keys and redacts VLESS decryption material. A caller
+must supply credentials again before recreating such listeners. The Xray
+management interface can still return account identities and other sensitive
+configuration. Restrict access to the management endpoint. Tags-only queries
+skip the receiver and user serialization paths.
+
+### VLESS fallbacks
+
+Set `decryption` to `none`. File settings and HandlerService accept
+`fallbacks` entries with `name`, `alpn`, `path`, `type`, `dest` and `xver`
+(0, 1 or 2). For TCP use a host and port, including brackets around IPv6.
+A bare numeric port with inferred type selects IPv4 loopback. Configure an
+explicit Freedom allow rule if needed. TCP fallback retains Chimera routing
+and firewall checks. HTTP/TLS sniffing cannot redirect an unauthenticated
+fallback. Listing a hostname preserves its spelling without a DNS query.
+Unix sockets use an absolute path. On Linux and Android
+an inferred `@service` selects an abstract socket and `@@service` uses the
+full padded 108-byte address. With explicit `type: "unix"`, the initial @
+introduces the literal abstract name. Other platforms reject unsupported
+socket families. Destinations are fixed by the administrator. A local socket
+accepts unauthenticated traffic, so only target a service intended for public
+requests. `serve-ws-none` fails configuration because the reference dialer
+reports an unknown network at first use.
+
+Use lowercase matching keys for the negotiated SNI and ALPN. The longest
+matching name selects the table. Its ALPN entries inherit missing paths
+from the name default and the global table. A matching inherited path wins
+over the bucket default. The last duplicate key wins. Path inspection is
+limited to 64 bytes, with up to 20 ms for a fragmented HTTP request.
+A nonzero version may fall back immediately. A zero-version fragment waits
+for the complete credential or EOF within the handshake deadline. A matching
+credential with a damaged request never falls back. Empty probes are closed.
+Chimera allows the Unix target to respond after upload EOF until the
+downlink-only deadline. Xray 26.12.22 closed that socket on upload EOF.
+
+### VLESS route hints
+
+The third UUID group is a client-selected 16-bit route number in network
+byte order. For example, `abcd` matches `"vlessRoute": 43981`. This value
+can change on each connection. Never grant account privileges based on
+the hint alone. Credential lookup excludes bytes 6 and 7 for all VLESS
+inbounds, even when no routing rule references the value. Policy, counters
+and revocation continue to use the configured account.
+
+An omitted or null `vlessRoute` has no condition. Number `0` and the
+empty string create a condition that never matches. Write `"0"` to select
+route zero. A string can list comma-separated words or inclusive ranges
+such as `"0, 43981-43982"`. Reversed ranges never match. Array syntax is
+rejected. As in Xray, numeric JSON and protobuf values narrow to their low
+16 bits. The unusual string `"null"` matches zero, following the Go
+number decoder. Rust callers constructing `RuleConfig` directly now use
+`Some(PortListConfig(...))` for an explicit condition and `None` for omission.
+Prefer decimal words in the range 0 to 65535 to avoid ambiguity.
+
+Before upgrading, check each inbound for users who differ only in that
+UUID group, including UUIDs generated from short IDs. Xray can overwrite a
+colliding entry. Chimera rejects duplicates and route aliases in the
+selected file list, AddInbound and AddUser. Assign distinct credentials
+before starting the listener. This restriction is deliberate.
+
+### VLESS Encryption and Vision
+
+File inbounds require an explicit `settings.decryption`. Use `"none"` for
+unprotected VLESS records or the complete server expression from
+`xray vlessenc` for VLESS Encryption. The `vless-encryption` feature is
+included by `protocols` and the default app. To select it on a reduced
+build, use `--no-default-features --features minimal-vless,vless-encryption`.
+An uncompiled capability fails configuration validation. Never include
+the private expression in logs or public examples.
+
+The expression has the form
+`mlkem768x25519plus.<native|xorpub|random>.<seconds>[.<padding>].<private-key>[.<next-key>…]`.
+X25519 keys and ML-KEM-768 seeds are unpadded base64url. Xray clients
+use the paired public expression with `1rtt` or `0rtt`. Server `0s`
+disables resumption. A positive interval such as `300-600s` enables
+short-lived tickets. ListInbounds replaces decryption keys with
+`[redacted]`. Reapplying this response is rejected until a valid secret
+is supplied, guarding against accidental plaintext fallback. An encrypted inbound cannot specify `fallbacks`,
+even an empty array. TLS or REALITY can remain outside this layer.
+
+HandlerService also accepts a missing or empty protobuf string for
+legacy plain VLESS panels. For encrypted inbounds the compiled protobuf
+carries the key segments in `decryption` and supplies `xorMode`,
+`secondsFrom`, `secondsTo` and `padding` separately. Combining independent
+parameters with `none` is an error. Diagnostics do not echo these inputs.
+Chimera rejects ambiguous case variants of keys such as `clients` and
+`Clients`.
+
+A Vision user's first four `testseed` entries select the long-padding
+threshold, long random range, base and short random range. A shorter
+user list of numbers inherits `settings.testseed`. The built-in default
+is `[900,500,900,256]`. A null seed is empty. To bound expansion when many
+users inherit one seed, Chimera accepts at most 64 entries and preserves
+those entries in user queries. Zero random bounds and ranges that can produce
+negative lengths or overflow Xray's signed length arithmetic are rejected.
+
+Chimera bounds the relay chain to 16 keys, the padding plan to 64 parts
+and ticket lifetimes to the unsigned 16-bit wire range. A live responder
+tracks up to 4,096 tickets, 4,096 uses per ticket and 65,536 uses overall.
+Expired or evicted tickets require another full exchange. A resumed
+transport must authenticate its VLESS account again. As in Xray, the
+level-zero handshake timeout starts after the encryption exchange.
+Chimera also bounds the exchange itself to 60 seconds, including any
+configured padding delays. Each encrypted protocol handler admits 256
+simultaneous exchanges through account authentication. Further attempts
+close without queueing. Cancellation, failure and successful authentication
+all release the slot. TLS and REALITY reserve extra time for the outer
+transport and exchange before the separate account deadline.
 
 File users, `AddInbound` and `AlterInbound` validate UUIDs or Xray short IDs,
 flow and reverse settings before publication. Supply IDs exactly as intended.
 Whitespace is significant in nonempty IDs and all-whitespace IDs are invalid.
-Use `xtls-rprx-vision` only on direct TCP VLESS under TLS or REALITY.
+Vision requires VLESS Encryption or direct TCP under TLS or REALITY.
 An incompatible dynamic update returns `InvalidArgument` without changing
 the active users. This is stricter than accepting a user that cannot connect.
+
+## VLESS Reverse on the server
+
+With `vless-reverse`, a nonempty user `reverse.tag` authorizes only command
+`0x04`. Configure a normal default outbound and an explicit rule to reach
+the Reverse tag. A static conflict with a normal outbound is rejected at
+startup. If a Bridge arrives before the first ordinary outbound, this
+server watches for EOF and waits up to the account handshake timeout
+(default 60 seconds). Xray may wait indefinitely. Removing the default
+outbound leaves unmatched traffic blocked until another outbound is
+explicitly added. Existing routes continue to work. This server never
+promotes a Reverse endpoint to the default role.
+A dynamic conflict fails on the first Reverse request. Neither
+adding an account nor listing its configuration publishes a route.
+
+Each account acquires one share on its first authenticated Reverse connection.
+Each reconnect can supply a new worker. Removing an account closes its
+workers while other holders keep the route. Removing the last holder
+retires the endpoint. `RemoveOutbound` closes the current generation and
+a later login can publish a fresh one. Statistics count the decoded Mux
+stream, including control frames, after the VLESS header. With
+`xtls-rprx-vision`, use direct TLS, REALITY or VLESS Encryption on the
+Portal. This server behavior does not extend the local outbound Bridge.
+
+For ordinary outbounds, an omitted, null or empty file `tag` creates an
+anonymous handler. The first one can supply the ordinary default expected
+by a Reverse portal. HandlerService accepts multiple anonymous outbounds
+and includes them in `ListOutbounds`. They have no named traffic counter.
+An empty `RemoveOutbound` tag returns `Unknown` and leaves all handlers in
+place. Give each handler a distinct nonempty tag if it needs to be removed
+without restarting the server. A whitespace-only nonempty tag is still
+rejected by `AddOutbound`. Reverse accounts always require a nonempty tag.
+
+For a plain Freedom outbound, both an absent sender and the CLI's empty
+`xray.app.proxyman.SenderConfig` are accepted. Nonempty sender bytes, including
+`sendThrough` and non-default `targetStrategy` from the Xray CLI, are rejected.
+`ListOutbounds` returns anonymous handlers first, in their insertion order.
+The order of named handlers does not determine the default. For predictable
+behavior, use unique file tags. Full management parity for other outbound
+protocols and named-handler error codes remains outside this VLESS scope.
 
 ## VLESS Reverse over REALITY
 

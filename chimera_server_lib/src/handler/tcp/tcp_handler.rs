@@ -6,6 +6,7 @@ use crate::{
     address::NetLocation,
     async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream},
     runtime::InboundHandshakeRuntime,
+    session::user::SessionIdentity,
     traffic::TrafficContext,
 };
 
@@ -71,6 +72,7 @@ pub enum TcpServerSetupResult {
         inner: Box<TcpServerSetupResult>,
     },
     TcpForward {
+        session_identity: SessionIdentity,
         remote_location: NetLocation,
         stream: Box<dyn AsyncStream>,
         need_initial_flush: bool,
@@ -87,6 +89,12 @@ pub enum TcpServerSetupResult {
         next_handler: Box<dyn TcpServerHandler>,
         traffic_context: Option<TrafficContext>,
     },
+    #[cfg(all(unix, feature = "vless"))]
+    UnixFallback {
+        address: std::sync::Arc<std::os::unix::net::SocketAddr>,
+        stream: Box<dyn AsyncStream>,
+        proxy_protocol_version: u8,
+    },
     TcpFallback {
         remote_location: NetLocation,
         stream: Box<dyn AsyncStream>,
@@ -101,6 +109,7 @@ pub enum TcpServerSetupResult {
         traffic_context: Option<TrafficContext>,
     },
     BidirectionalUdp {
+        session_identity: SessionIdentity,
         remote_location: NetLocation,
         stream: Box<dyn AsyncMessageStream>,
         traffic_context: Option<TrafficContext>,
@@ -111,11 +120,13 @@ pub enum TcpServerSetupResult {
         traffic_context: Option<TrafficContext>,
     },
     SessionBasedUdp {
+        session_identity: SessionIdentity,
         stream: Box<dyn crate::async_stream::AsyncSessionMessageStream>,
         traffic_context: Option<TrafficContext>,
     },
     #[cfg(feature = "vless-reverse")]
     ReversePortal {
+        session_identity: SessionIdentity,
         reverse_tag: String,
         stream: Box<dyn AsyncStream>,
         connection_success_response: Option<Box<[u8]>>,
@@ -135,6 +146,8 @@ pub enum TcpServerSetupResult {
 /// wrapper-specific metadata such as a forwarded peer-address override.
 pub(crate) enum TcpServerSetupOutcome {
     TcpForward {
+        /// Unauthenticated fallback traffic cannot select a different target.
+        fixed_destination: bool,
         remote_location: NetLocation,
         stream: Box<dyn AsyncStream>,
         need_initial_flush: bool,
@@ -149,6 +162,12 @@ pub(crate) enum TcpServerSetupOutcome {
         keep_alive: bool,
         next_handler: Box<dyn TcpServerHandler>,
         traffic_context: Option<TrafficContext>,
+    },
+    #[cfg(all(unix, feature = "vless"))]
+    UnixFallback {
+        address: std::sync::Arc<std::os::unix::net::SocketAddr>,
+        stream: Box<dyn AsyncStream>,
+        proxy_protocol_version: u8,
     },
     TcpFallback {
         remote_location: NetLocation,
@@ -189,6 +208,7 @@ pub(crate) enum TcpServerSetupOutcome {
 }
 
 pub(crate) struct NormalizedTcpServerSetup {
+    pub session_identity: SessionIdentity,
     pub peer_addr_override: Option<std::net::SocketAddr>,
     pub outcome: TcpServerSetupOutcome,
 }
@@ -217,6 +237,7 @@ impl TcpServerSetupResult {
                     result = *inner;
                 }
                 TcpServerSetupResult::TcpForward {
+                    session_identity,
                     remote_location,
                     stream,
                     need_initial_flush,
@@ -224,8 +245,10 @@ impl TcpServerSetupResult {
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity,
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::TcpForward {
+                            fixed_destination: false,
                             remote_location,
                             stream,
                             need_initial_flush,
@@ -244,6 +267,7 @@ impl TcpServerSetupResult {
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::HttpPlainForward {
                             remote_location,
@@ -256,6 +280,22 @@ impl TcpServerSetupResult {
                         },
                     };
                 }
+                #[cfg(all(unix, feature = "vless"))]
+                TcpServerSetupResult::UnixFallback {
+                    address,
+                    stream,
+                    proxy_protocol_version,
+                } => {
+                    return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
+                        peer_addr_override,
+                        outcome: TcpServerSetupOutcome::UnixFallback {
+                            address,
+                            stream,
+                            proxy_protocol_version,
+                        },
+                    };
+                }
                 TcpServerSetupResult::TcpFallback {
                     remote_location,
                     stream,
@@ -263,6 +303,7 @@ impl TcpServerSetupResult {
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::TcpFallback {
                             remote_location,
@@ -280,6 +321,7 @@ impl TcpServerSetupResult {
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::UdpAssociate {
                             stream,
@@ -291,11 +333,13 @@ impl TcpServerSetupResult {
                     };
                 }
                 TcpServerSetupResult::BidirectionalUdp {
+                    session_identity,
                     remote_location,
                     stream,
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity,
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::BidirectionalUdp {
                             remote_location,
@@ -309,6 +353,7 @@ impl TcpServerSetupResult {
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::MultiDirectionalUdp {
                             stream,
@@ -317,10 +362,12 @@ impl TcpServerSetupResult {
                     };
                 }
                 TcpServerSetupResult::SessionBasedUdp {
+                    session_identity,
                     stream,
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity,
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::SessionBasedUdp {
                             stream,
@@ -330,12 +377,14 @@ impl TcpServerSetupResult {
                 }
                 #[cfg(feature = "vless-reverse")]
                 TcpServerSetupResult::ReversePortal {
+                    session_identity,
                     reverse_tag,
                     stream,
                     connection_success_response,
                     traffic_context,
                 } => {
                     return NormalizedTcpServerSetup {
+                        session_identity,
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::ReversePortal {
                             reverse_tag,
@@ -347,6 +396,7 @@ impl TcpServerSetupResult {
                 }
                 TcpServerSetupResult::Completed => {
                     return NormalizedTcpServerSetup {
+                        session_identity: Default::default(),
                         peer_addr_override,
                         outcome: TcpServerSetupOutcome::Completed,
                     };

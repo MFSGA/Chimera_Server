@@ -550,7 +550,10 @@ impl RealityFallback {
 }
 
 enum RealityAcceptOutcome {
-    Accepted(Box<RealityTlsStream<Box<dyn AsyncStream>, RealityServerConnection>>),
+    Accepted(
+        Box<RealityTlsStream<Box<dyn AsyncStream>, RealityServerConnection>>,
+        Option<String>,
+    ),
     Fallback(RealityFallback),
 }
 
@@ -682,9 +685,10 @@ async fn accept_reality_stream_outcome(
         server_stream.flush().await?;
     }
 
-    Ok(RealityAcceptOutcome::Accepted(Box::new(
-        RealityTlsStream::new(server_stream, reality_conn),
-    )))
+    Ok(RealityAcceptOutcome::Accepted(
+        Box::new(RealityTlsStream::new(server_stream, reality_conn)),
+        sni,
+    ))
 }
 
 pub async fn accept_reality_stream(
@@ -692,7 +696,7 @@ pub async fn accept_reality_stream(
     config: &RealityTransportConfig,
 ) -> io::Result<RealityTlsStream<Box<dyn AsyncStream>, RealityServerConnection>> {
     match accept_reality_stream_outcome(server_stream, config).await? {
-        RealityAcceptOutcome::Accepted(stream) => Ok(*stream),
+        RealityAcceptOutcome::Accepted(stream, _) => Ok(*stream),
         RealityAcceptOutcome::Fallback(fallback) => Err(fallback.run().await),
     }
 }
@@ -748,7 +752,7 @@ impl TcpServerHandler for RealityServerHandler {
             accept_reality_stream_outcome(server_stream, &self.transport_config);
         let Some(timeout) = timeout else {
             return match accept.await? {
-                RealityAcceptOutcome::Accepted(stream) => {
+                RealityAcceptOutcome::Accepted(stream, _) => {
                     self.inner
                         .setup_server_stream_with_context(stream, context)
                         .await
@@ -768,7 +772,7 @@ impl TcpServerHandler for RealityServerHandler {
         })??;
         match outcome {
             RealityAcceptOutcome::Fallback(fallback) => Err(fallback.run().await),
-            RealityAcceptOutcome::Accepted(stream) => timeout_at(
+            RealityAcceptOutcome::Accepted(stream, _) => timeout_at(
                 deadline,
                 self.inner.setup_server_stream_with_context(stream, context),
             )
@@ -817,15 +821,8 @@ impl TcpServerHandler for RealityVisionVlessServerHandler {
         &self,
         server_stream: Box<dyn AsyncStream>,
     ) -> io::Result<TcpServerSetupResult> {
-        let tls_stream =
-            accept_reality_stream(server_stream, &self.transport_config).await?;
-        setup_reality_mixed_vless_server_stream(
-            tls_stream,
-            &self.users,
-            &self.fallbacks,
-            &self.inbound_tag,
-        )
-        .await
+        self.setup_server_stream_with_context(server_stream, Default::default())
+            .await
     }
 
     async fn setup_server_stream_with_context(
@@ -854,12 +851,13 @@ impl TcpServerHandler for RealityVisionVlessServerHandler {
 
         match outcome {
             RealityAcceptOutcome::Fallback(fallback) => Err(fallback.run().await),
-            RealityAcceptOutcome::Accepted(tls_stream) => timeout_at(
+            RealityAcceptOutcome::Accepted(tls_stream, sni) => timeout_at(
                 deadline,
                 setup_reality_mixed_vless_server_stream(
                     *tls_stream,
                     users,
                     &self.fallbacks,
+                    sni.as_deref().unwrap_or_default(),
                     &self.inbound_tag,
                 ),
             )

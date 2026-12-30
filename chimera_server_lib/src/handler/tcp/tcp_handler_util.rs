@@ -41,7 +41,31 @@ pub(crate) fn create_tcp_protocol_handler(
 ) -> Result<Box<dyn TcpServerHandler>> {
     match server_proxy_config {
         #[cfg(feature = "vless")]
-        ServerProxyConfig::Vless { users, fallbacks } => {
+        ServerProxyConfig::Vless {
+            users,
+            fallbacks,
+            decryption,
+        } => {
+            #[cfg(feature = "vless-encryption")]
+            if let crate::config::server_config::VlessDecryption::Encrypted(config) =
+                decryption
+            {
+                if !fallbacks.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "VLESS encryption forbids fallbacks",
+                    ));
+                }
+                return Ok(Box::new(
+                    crate::handler::vless_handler::EncryptedVlessHandler::new(
+                        &users,
+                        inbound_tag,
+                        config,
+                    ),
+                ));
+            }
+            #[cfg(not(feature = "vless-encryption"))]
+            let _ = decryption;
             if users_require_vision(&users) {
                 Ok(Box::new(VisionVlessTcpHandler::new(&users, inbound_tag)))
             } else {

@@ -1,3 +1,7 @@
+use std::{io, net::SocketAddr};
+
+use crate::address::{Address, BindLocation};
+
 #[cfg(feature = "grpc_transport")]
 pub(crate) mod grpc;
 mod listener_plan;
@@ -42,3 +46,31 @@ pub(crate) use listener_plan::{
     InboundListenerPlan, ListenerSecurityPlan, XhttpListenerPlan,
     compile_listener_plan,
 };
+
+/// Resolve once per receiver and expand only while preparing sockets. Every
+/// port in a receiver shares the same address and authentication owner.
+async fn listen_addresses(
+    location: &BindLocation,
+) -> io::Result<impl Iterator<Item = SocketAddr> + '_> {
+    let ip = match location.address() {
+        Address::Ipv4(ip) => (*ip).into(),
+        Address::Ipv6(ip) => (*ip).into(),
+        Address::Hostname(name) if name == "localhost" => {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        }
+        Address::Hostname(name) => tokio::net::lookup_host((name.as_str(), 0))
+            .await?
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "listener address has no IP",
+                )
+            })?
+            .ip(),
+    };
+    Ok(location
+        .port_ranges()
+        .flat_map(|(from, to)| from..=to)
+        .map(move |port| SocketAddr::new(ip, port)))
+}

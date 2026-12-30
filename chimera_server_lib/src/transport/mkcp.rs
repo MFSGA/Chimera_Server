@@ -2,12 +2,9 @@ use std::{io, net::SocketAddr, sync::Arc};
 
 use tokio::net::UdpSocket;
 
-use crate::{
-    address::BindLocation,
-    config::{MkcpTransportConfig, server_config::TcpSocketPolicy},
-};
+use crate::config::{MkcpTransportConfig, server_config::TcpSocketPolicy};
 
-use super::udp::{bind_location_to_socket_addr, create_udp_listener};
+use super::udp::create_udp_listener;
 
 pub(crate) mod server;
 
@@ -23,11 +20,10 @@ pub(crate) struct PreparedMkcpListener {
 
 impl PreparedMkcpListener {
     pub(crate) fn bind(
-        bind_location: &BindLocation,
+        bind_addr: SocketAddr,
         socket_policy: Option<&TcpSocketPolicy>,
         config: MkcpTransportConfig,
     ) -> io::Result<Self> {
-        let bind_addr = bind_location_to_socket_addr(bind_location)?;
         let socket = create_udp_listener(bind_addr, socket_policy, false)?;
         Ok(Self {
             socket,
@@ -72,7 +68,6 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use super::*;
-    use crate::address::NetLocation;
 
     fn ping(conversation: u16) -> MkcpSegment {
         MkcpSegment::Command {
@@ -87,12 +82,9 @@ mod tests {
 
     #[tokio::test]
     async fn prepared_listener_owns_udp_socket_and_round_trips_kcp_packets() {
-        let bind = BindLocation::Address(NetLocation::from_ip_addr(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            0,
-        ));
+        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let listener =
-            PreparedMkcpListener::bind(&bind, None, MkcpTransportConfig::default())
+            PreparedMkcpListener::bind(bind, None, MkcpTransportConfig::default())
                 .expect("bind prepared mKCP listener");
         let listener_addr = listener.local_addr().expect("listener address");
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))

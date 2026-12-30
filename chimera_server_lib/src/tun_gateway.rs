@@ -4443,6 +4443,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tun_reverse_udp_without_worker_drops_packet_and_recovers_on_same_tuple()
     {
+        recover_tun_reverse_udp_then_shutdown(false).await;
+    }
+
+    #[cfg(feature = "vless-reverse")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_reverse_portal_drains_recovered_tun_udp_without_cancellation()
+    {
+        recover_tun_reverse_udp_then_shutdown(true).await;
+    }
+
+    #[cfg(feature = "vless-reverse")]
+    async fn recover_tun_reverse_udp_then_shutdown(retire_portal: bool) {
         const CLIENT_PORT: u16 = 45_562;
         const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 44, 0, 2);
 
@@ -4579,17 +4591,29 @@ mod tests {
             .expect("TUN service did not stop after device closure")
             .expect("TUN service task panicked")
             .expect_err("device closure must be reported as a service failure");
-        edge_worker.close();
-        edge_worker.wait_closed().await;
-        drop(edge_worker);
-        drop(portal_lease);
         runtime_state.close_inbound_connection_tasks();
-        let shutdown = runtime_state
-            .drain_inbound_connection_tasks(Duration::ZERO)
-            .await;
-        assert!(!shutdown.drained);
-        assert_eq!(shutdown.cancelled_tasks, 1);
+        if retire_portal {
+            // Revoking the portal closes its worker even with the peer still up.
+            drop(portal_lease);
+            let shutdown = runtime_state
+                .drain_inbound_connection_tasks(Duration::from_secs(1))
+                .await;
+            assert!(shutdown.drained);
+            assert_eq!(shutdown.cancelled_tasks, 0);
+        } else {
+            // Keep both ends open so the only shutdown signal is cancellation.
+            let shutdown = runtime_state
+                .drain_inbound_connection_tasks(Duration::ZERO)
+                .await;
+            assert!(!shutdown.drained);
+            assert_eq!(shutdown.cancelled_tasks, 1);
+            drop(portal_lease);
+        }
         assert_eq!(runtime_state.tracked_inbound_connection_count(), 0);
+        edge_worker.close();
+        timeout(Duration::from_secs(2), edge_worker.wait_closed())
+            .await
+            .expect("Reverse edge worker did not close");
     }
 
     #[cfg(feature = "vless-reverse")]
@@ -5534,6 +5558,7 @@ mod tests {
             501,
             &mut next_generation,
             ReverseSessionUdpWorkerStart {
+                carrier_control: Default::default(),
                 key: key.clone(),
                 response_sender: response_sender_a,
                 traffic_context: None,
@@ -5574,6 +5599,7 @@ mod tests {
             502,
             &mut next_generation,
             ReverseSessionUdpWorkerStart {
+                carrier_control: Default::default(),
                 key,
                 response_sender: response_sender_b,
                 traffic_context: None,

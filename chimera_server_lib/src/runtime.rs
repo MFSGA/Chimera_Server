@@ -121,7 +121,11 @@ impl RuntimeLifecycleState {
 }
 
 mod data_plane;
+#[cfg(feature = "vless-reverse")]
+mod reverse;
 use data_plane::DataPlaneState;
+#[cfg(feature = "vless-reverse")]
+pub(crate) use reverse::ReverseOwner;
 mod outbound_routing;
 pub(crate) use outbound_routing::OutboundRoutingRuntime;
 use outbound_routing::RoutingPublication;
@@ -177,11 +181,7 @@ impl RuntimeState {
             reverse_portals,
         });
         Self {
-            data_plane: DataPlaneRuntime(
-                state,
-                #[cfg(feature = "api")]
-                None,
-            ),
+            data_plane: DataPlaneRuntime(state, Default::default()),
             lifecycle: Arc::new(AtomicU8::new(
                 RuntimeLifecycleState::Starting as u8,
             )),
@@ -439,11 +439,6 @@ impl RuntimeState {
             .await
     }
 
-    #[cfg(feature = "vless-reverse")]
-    pub(crate) fn remove_reverse_portal(&self, tag: &str) -> bool {
-        self.data_plane.remove_reverse_portal(tag)
-    }
-
     #[cfg(feature = "vless")]
     pub(crate) async fn alter_inbound_users<E, F, U>(
         &self,
@@ -677,6 +672,11 @@ impl RuntimeState {
     }
 
     pub fn remove_outbound(&self, tag: &str) -> Option<OutboundSummary> {
+        #[cfg(feature = "vless-reverse")]
+        {
+            self.data_plane.remove_routed_outbound(tag)
+        }
+        #[cfg(not(feature = "vless-reverse"))]
         self.data_plane.0.outbound_routing.remove_outbound(tag)
     }
 

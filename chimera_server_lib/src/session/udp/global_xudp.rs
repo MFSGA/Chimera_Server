@@ -24,6 +24,7 @@ use crate::runtime::DataPlaneRuntime;
 use crate::runtime::OutboundSummary;
 use crate::{
     address::NetLocation,
+    session::user::UserLifetime,
     traffic::{TrafficContext, record_transfer_ref},
     xudp_registry::{XUDP_GLOBAL_REATTACH_TTL, XudpGlobalRegistry},
 };
@@ -89,7 +90,63 @@ impl GlobalUdpBackendStart {
     }
 }
 
+/// A full data queue cannot carry a synchronous takeover acknowledgement:
+/// its consumer can itself be waiting for this GlobalID gate. Overflow
+/// coalesces to at most one generation per wire ID on the old carrier.
+#[derive(Default)]
+pub(crate) struct CarrierControl {
+    pub(super) identity: crate::session::user::SessionIdentity,
+    pending: std::sync::Mutex<HashMap<u16, u64>>,
+    notify: Notify,
+}
+
+impl CarrierControl {
+    pub(super) fn new(identity: crate::session::user::SessionIdentity) -> Self {
+        Self {
+            identity,
+            ..Self::default()
+        }
+    }
+
+    fn retire(&self, id: u16, generation: u64) {
+        self.pending
+            .lock()
+            .expect("retirement lock")
+            .entry(id)
+            .and_modify(|g| *g = (*g).max(generation))
+            .or_insert(generation);
+        self.notify.notify_one();
+    }
+    pub(super) async fn next(&self) -> HashMap<u16, u64> {
+        self.notify.notified().await;
+        std::mem::take(&mut *self.pending.lock().expect("retirement lock"))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("XUDP binding already transferred")]
+pub(super) struct RetiredBinding;
+
+impl GlobalUdpAttachment {
+    fn retire(self) {
+        if let Err(mpsc::error::TrySendError::Full(_)) =
+            self.response_sender.try_send(SessionUdpEvent::End {
+                session_id: self.session_id,
+                generation: self.generation,
+                has_error: false,
+            })
+        {
+            self.carrier_control
+                .retire(self.session_id, self.generation);
+        }
+    }
+}
+
 pub(crate) struct GlobalSessionUdpAttachStart {
+    // A backend change or a one-shot retry is a compare-and-swap. Only
+    // the initial NEW is allowed to take over someone else's attachment.
+    pub(crate) expected_token: Option<u64>,
+    pub(crate) carrier_control: Arc<CarrierControl>,
     pub(crate) global_id: [u8; 8],
     pub(crate) session_id: u16,
     pub(crate) generation: u64,
@@ -103,6 +160,7 @@ pub(crate) struct GlobalSessionUdpAttachStart {
 
 #[derive(Clone)]
 pub(crate) struct GlobalUdpAttachment {
+    pub(crate) carrier_control: Arc<CarrierControl>,
     pub(crate) token: u64,
     pub(crate) session_id: u16,
     pub(crate) generation: u64,
@@ -210,12 +268,62 @@ pub(crate) fn plan_global_udp_response_delivery(
     })
 }
 
+/// An attachment is reserved before asynchronous startup. Its guard is
+/// moved into the carrier on success. Cancellation at either point must
+/// retract only this token, never a later takeover of the same GlobalID.
+pub(crate) struct GlobalBinding {
+    global_id: [u8; 8],
+    token: u64,
+    tasks: TaskTracker,
+    cancelled: CancellationToken,
+    armed: bool,
+}
+
+impl GlobalBinding {
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GlobalBinding {
+    fn drop(&mut self) {
+        if !self.armed || self.cancelled.is_cancelled() {
+            return;
+        }
+        let global_id = self.global_id;
+        let token = self.token;
+        let cancelled = self.cancelled.clone();
+        // A runtime already being destroyed has no tasks left to spawn on.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(self.tasks.spawn_on(
+                async move {
+                    tokio::select! {
+                        biased;
+                        _=cancelled.cancelled()=>{}
+                        _=terminate_global_udp_worker(global_id,token)=>{}
+                    }
+                },
+                &handle,
+            ));
+        }
+    }
+}
+
 pub(crate) struct GlobalSessionUdpWorker {
+    pub(crate) owner: UserLifetime,
     pub(crate) key: GlobalUdpWorkerKey,
     pub(crate) sender: mpsc::Sender<GlobalUdpPayload>,
     pub(crate) attachment: Arc<RwLock<Option<GlobalUdpAttachment>>>,
     pub(crate) attachment_notify: Arc<Notify>,
     pub(crate) task: JoinHandle<()>,
+}
+
+// Cancellation during replacement can drop the extracted worker before
+// stop_global_udp_worker runs. Never detach that socket task.
+impl Drop for GlobalSessionUdpWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +398,8 @@ pub(crate) async fn attach_global_session_udp_session(
     start: GlobalSessionUdpAttachStart,
 ) -> std::io::Result<SessionUdpWorker> {
     let GlobalSessionUdpAttachStart {
+        expected_token,
+        carrier_control,
         global_id,
         session_id,
         generation,
@@ -306,24 +416,62 @@ pub(crate) async fn attach_global_session_udp_session(
     let now = Instant::now();
     let worker_key = backend_start.worker_key(&key);
 
-    let (expired_worker, transition, attachment, worker_plan, replaced_worker) = {
+    let owner = carrier_control.identity.lifetime.clone();
+    let (
+        expired_worker,
+        transition,
+        attachment,
+        worker_plan,
+        replaced_worker,
+        binding,
+    ) = {
         let mut guard = globals.lock().await;
+        if let Some(token) = expected_token
+            && guard.registry.current(global_id, now).map(|a| a.token) != Some(token)
+        {
+            return Err(std::io::Error::other(RetiredBinding));
+        }
         let expired_worker =
             take_expired_global_udp_worker(&mut guard, global_id, now);
+        let previous_owner =
+            guard.workers.get(&global_id).map(|worker| &worker.owner);
+        let replacing_owner =
+            previous_owner.is_some_and(|prior| !prior.same_instance(&owner));
+        // A GlobalID is a resumption hint, not an account credential. A
+        // live different account must neither receive replies nor evict
+        // this worker. Re-adding a revoked account needs a fresh socket.
+        if owner.is_revoked()
+            || (replacing_owner
+                && previous_owner.is_some_and(|prior| !prior.is_revoked()))
+        {
+            return Err(std::io::Error::other(RetiredBinding));
+        }
         let transition = guard
             .registry
             .attach(global_id, session_id, generation, now)?;
+        let binding = GlobalBinding {
+            global_id,
+            token: transition.current.token,
+            tasks: guard.maintenance_tasks.clone(),
+            cancelled: guard.maintenance_cancellation.clone(),
+            armed: true,
+        };
         let attachment = GlobalUdpAttachment {
+            carrier_control,
             token: transition.current.token,
             session_id,
             generation,
             response_sender,
             traffic_context,
         };
-        let worker_plan = plan_global_udp_worker(snapshot_global_udp_worker(
-            guard.workers.get(&global_id),
-            &worker_key,
-        ));
+        let worker_plan = if expected_token.is_some() || replacing_owner {
+            GlobalUdpWorkerPlan::Replace
+        } else {
+            plan_global_udp_worker(snapshot_global_udp_worker(
+                guard.workers.get(&global_id),
+                &worker_key,
+            ))
+        };
         let replaced_worker = if worker_plan == GlobalUdpWorkerPlan::Replace {
             guard.workers.remove(&global_id)
         } else {
@@ -335,6 +483,7 @@ pub(crate) async fn attach_global_session_udp_session(
             attachment,
             worker_plan,
             replaced_worker,
+            binding,
         )
     };
 
@@ -342,11 +491,19 @@ pub(crate) async fn attach_global_session_udp_session(
         stop_global_udp_worker(worker).await;
     }
     if let Some(worker) = replaced_worker {
+        // Switching outbound/family also displaces the old carrier. Its
+        // generation must be retired even if the new socket fails to start.
+        if let Some(previous) = worker.attachment.write().await.take()
+            && Some(previous.token) != expected_token
+        {
+            previous.retire();
+        }
         stop_global_udp_worker(worker).await;
     }
 
     if worker_plan == GlobalUdpWorkerPlan::Replace {
         let worker = match start_global_session_udp_worker(
+            owner,
             worker_key.clone(),
             key.target_addr,
             idle_timeout,
@@ -411,14 +568,7 @@ pub(crate) async fn attach_global_session_udp_session(
     if let Some(previous) = previous
         && previous.token != attachment.token
     {
-        let _ = previous
-            .response_sender
-            .send(SessionUdpEvent::End {
-                session_id: previous.session_id,
-                generation: previous.generation,
-                has_error: false,
-            })
-            .await;
+        previous.retire();
     }
 
     debug!(
@@ -434,6 +584,7 @@ pub(crate) async fn attach_global_session_udp_session(
     );
 
     Ok(SessionUdpWorker {
+        binding: Some(binding),
         key,
         route_target,
         global_id: Some(global_id),
@@ -442,6 +593,7 @@ pub(crate) async fn attach_global_session_udp_session(
         sender: SessionUdpSender::Global {
             sender,
             attachment_token: attachment.token,
+            retry_first: worker_plan == GlobalUdpWorkerPlan::Reuse,
         },
         task: None,
     })
@@ -491,7 +643,17 @@ pub(crate) async fn clear_global_attachment_if_current(
     }
 }
 
+fn spawn_global(
+    owner: UserLifetime,
+    work: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = owner.until_revoked(std::pin::pin!(work)).await;
+    })
+}
+
 pub(crate) async fn start_global_session_udp_worker(
+    owner: UserLifetime,
     key: GlobalUdpWorkerKey,
     target_addr: SocketAddr,
     idle_timeout: Duration,
@@ -513,13 +675,13 @@ pub(crate) async fn start_global_session_udp_worker(
             local,
         } => {
             return start_global_reverse_udp_worker(
+                owner,
                 key,
                 target_addr,
                 idle_timeout,
                 runtime.clone(),
                 tag.clone(),
-                *source,
-                *local,
+                (*source, *local),
             )
             .await;
         }
@@ -540,7 +702,7 @@ pub(crate) async fn start_global_session_udp_worker(
     let task_attachment_notify = attachment_notify.clone();
     let worker_key = key.clone();
 
-    let task = tokio::spawn(async move {
+    let task = spawn_global(owner.clone(), async move {
         let mut response_buffer = vec![0u8; UDP_BUFFER_SIZE];
         let mut pending_responses =
             VecDeque::<PendingGlobalUdpResponse>::with_capacity(
@@ -699,6 +861,7 @@ pub(crate) async fn start_global_session_udp_worker(
     });
 
     Ok(GlobalSessionUdpWorker {
+        owner,
         key: worker_key,
         sender,
         attachment,
@@ -709,13 +872,13 @@ pub(crate) async fn start_global_session_udp_worker(
 
 #[cfg(feature = "vless-reverse")]
 async fn start_global_reverse_udp_worker(
+    owner: UserLifetime,
     key: GlobalUdpWorkerKey,
     target_addr: SocketAddr,
     idle_timeout: Duration,
     runtime: DataPlaneRuntime,
     tag: String,
-    source: SocketAddr,
-    local: Option<SocketAddr>,
+    (source, local): (SocketAddr, Option<SocketAddr>),
 ) -> std::io::Result<GlobalSessionUdpWorker> {
     let mut session = runtime.open_reverse_udp(
         &tag,
@@ -730,7 +893,7 @@ async fn start_global_reverse_udp_worker(
     let task_attachment = attachment.clone();
     let task_attachment_notify = attachment_notify.clone();
 
-    let task = tokio::spawn(async move {
+    let task = spawn_global(owner.clone(), async move {
         let mut last_target = target_addr;
         let mut pending_responses =
             VecDeque::<PendingGlobalUdpResponse>::with_capacity(
@@ -877,6 +1040,7 @@ async fn start_global_reverse_udp_worker(
     });
 
     Ok(GlobalSessionUdpWorker {
+        owner,
         key,
         sender,
         attachment,
@@ -948,6 +1112,12 @@ pub(crate) async fn detach_global_udp_worker(
         )
     };
 
+    schedule_global_udp_worker_expiry(
+        maintenance_tasks,
+        maintenance_cancellation,
+        global_id,
+        XUDP_GLOBAL_REATTACH_TTL,
+    );
     if let Some((attachment_state, attachment_notify)) = worker_state {
         let mut attachment = attachment_state.write().await;
         if attachment.as_ref().map(|attachment| attachment.token)
@@ -957,13 +1127,6 @@ pub(crate) async fn detach_global_udp_worker(
             attachment_notify.notify_one();
         }
     }
-
-    schedule_global_udp_worker_expiry(
-        maintenance_tasks,
-        maintenance_cancellation,
-        global_id,
-        XUDP_GLOBAL_REATTACH_TTL,
-    );
 }
 
 pub(crate) async fn shutdown_workers() -> usize {
@@ -988,16 +1151,16 @@ pub(crate) async fn shutdown_workers() -> usize {
     for worker in &workers {
         worker.task.abort();
     }
-    for worker in workers {
-        let _ = worker.task.await;
+    for mut worker in workers {
+        let _ = (&mut worker.task).await;
     }
     maintenance_tasks.wait().await;
     stopped
 }
 
-pub(crate) async fn stop_global_udp_worker(worker: GlobalSessionUdpWorker) {
+pub(crate) async fn stop_global_udp_worker(mut worker: GlobalSessionUdpWorker) {
     worker.task.abort();
-    let _ = worker.task.await;
+    let _ = (&mut worker.task).await;
 }
 
 pub(crate) async fn terminate_global_udp_worker(
@@ -1017,5 +1180,129 @@ pub(crate) async fn terminate_global_udp_worker(
     };
     if let Some(worker) = worker {
         stop_global_udp_worker(worker).await;
+    }
+}
+
+#[cfg(all(test, feature = "vless"))]
+mod lifetime_tests {
+    use super::*;
+    use crate::session::udp::session_worker::detach_session_udp_worker;
+
+    async fn attach(
+        id: [u8; 8],
+        owner: &UserLifetime,
+    ) -> std::io::Result<SessionUdpWorker> {
+        let target: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (response_sender, _rx) = mpsc::channel(1);
+        attach_global_session_udp_session(GlobalSessionUdpAttachStart {
+            expected_token: None,
+            carrier_control: Arc::new(CarrierControl::new(
+                crate::session::user::SessionIdentity {
+                    lifetime: owner.clone(),
+                    ..Default::default()
+                },
+            )),
+            global_id: id,
+            session_id: 1,
+            generation: 1,
+            key: TargetedUdpSessionKey {
+                target_addr: target,
+                outbound_tag: None,
+            },
+            route_target: NetLocation::from_ip_addr(target.ip(), target.port()),
+            response_sender,
+            traffic_context: None,
+            idle_timeout: Duration::from_secs(60),
+            backend_start: GlobalUdpBackendStart::Direct,
+        })
+        .await
+    }
+
+    async fn wait_until_removed(id: [u8; 8]) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let globals = global_xudp_workers();
+                let mut g = globals.lock().await;
+                if !g.workers.contains_key(&id)
+                    && g.registry.current(id, Instant::now()).is_none()
+                {
+                    return;
+                }
+                drop(g);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelled attachment did not release the socket and registry");
+    }
+
+    #[tokio::test]
+    async fn detached_socket_is_owned_by_the_original_account_until_revoked() {
+        let owner = UserLifetime::managed();
+        let other = UserLifetime::managed();
+        let id = *b"t-xudp01";
+        let old = attach(id, &owner).await.unwrap();
+        let sender = global_xudp_workers().lock().await.workers[&id]
+            .sender
+            .clone();
+        // A second authenticated user cannot take over even an idle GlobalID.
+        assert!(attach(id, &other).await.is_err());
+        detach_session_udp_worker(old).await;
+        assert!(attach(id, &other).await.is_err());
+        let resumed = attach(id, &owner).await.unwrap();
+        assert!(
+            sender.same_channel(
+                &global_xudp_workers().lock().await.workers[&id].sender
+            )
+        );
+        detach_session_udp_worker(resumed).await;
+        owner.revoke();
+        tokio::time::timeout(Duration::from_secs(2), sender.closed())
+            .await
+            .unwrap();
+        assert!(attach(id, &owner).await.is_err());
+        let new = attach(id, &other).await.unwrap();
+        assert!(
+            !sender.same_channel(
+                &global_xudp_workers().lock().await.workers[&id].sender
+            )
+        );
+        drop(new);
+        wait_until_removed(id).await;
+    }
+
+    #[tokio::test]
+    async fn pending_attach_rollback_does_not_depend_on_the_blocked_attachment_lock()
+    {
+        let owner = UserLifetime::managed();
+        let id = *b"t-xudp02";
+        let old = attach(id, &owner).await.unwrap();
+        let globals = global_xudp_workers();
+        let state = globals.lock().await.workers[&id].attachment.clone();
+        let locked = state.read().await;
+        let token = locked.as_ref().unwrap().token;
+        // Reserve a successor, then cancel it before the attachment swap.
+        let pending = tokio::spawn(async move { attach(id, &owner).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if globals
+                    .lock()
+                    .await
+                    .registry
+                    .current(id, Instant::now())
+                    .is_some_and(|a| a.token != token)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.abort();
+        assert!(matches!(pending.await,Err(e) if e.is_cancelled()));
+        wait_until_removed(id).await;
+        drop(locked);
+        drop(old);
     }
 }

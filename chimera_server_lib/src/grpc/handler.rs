@@ -2,26 +2,15 @@ use tonic::{Request, Response, Status};
 
 #[cfg(test)]
 use crate::beginning::start_servers;
-#[cfg(feature = "reality")]
-use crate::config::server_config::RealityTransportConfig;
-#[cfg(feature = "tls")]
-use crate::config::server_config::TlsServerConfig;
 #[cfg(feature = "vless")]
 use crate::config::server_config::VlessUser;
-#[cfg(feature = "ws")]
-use crate::config::server_config::ws::WebsocketServerConfig;
-#[cfg(feature = "tls")]
-use crate::config::server_config::{TlsCertificateConfig, TlsCertificateUsage};
 #[cfg(feature = "vmess")]
 use crate::config::server_config::{VmessUser, normalize_vmess_user_id};
-#[cfg(feature = "ws")]
+#[cfg(all(test, feature = "vless", feature = "ws"))]
 use crate::util::option::OneOrSome;
 use crate::{
     address::{Address, BindLocation, NetLocation},
-    config::{
-        Transport,
-        server_config::{ServerConfig, ServerProxyConfig, SocksUser},
-    },
+    config::server_config::{ServerConfig, ServerProxyConfig, SocksUser},
     inbound::{
         AddInboundError, AlterInboundError, InboundManager, RemoveInboundError,
     },
@@ -126,7 +115,13 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
         let inbound = request
             .inbound
             .ok_or_else(|| Status::invalid_argument("inbound is required"))?;
-        let inbound = self.parse_add_inbound(inbound)?;
+        // Compiling a receiver may read certificate and geodata files. Publish
+        // only after the blocking compiler has returned a complete plan.
+        let service = self.clone();
+        let inbound =
+            tokio::task::spawn_blocking(move || service.parse_add_inbound(inbound))
+                .await
+                .map_err(|_| Status::internal("failed to compile inbound"))??;
         self.inbound_manager
             .add_started(self.runtime.data_plane(), inbound)
             .await
@@ -338,15 +333,22 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
         Status,
     > {
         let request = request.into_inner();
-        let mut inbounds = Vec::new();
-        for inbound in self.runtime.inbounds() {
-            let mut config = self.encode_inbound_config(&inbound);
-            if request.is_only_tags {
-                config.receiver_settings = None;
-                config.proxy_settings = None;
-            }
-            inbounds.push(config);
-        }
+        let inbounds = if request.is_only_tags {
+            self.inbound_manager
+                .tags()
+                .into_iter()
+                .map(|tag| proto::xray::core::InboundHandlerConfig {
+                    tag,
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            self.runtime
+                .inbounds()
+                .iter()
+                .map(|config| self.encode_inbound_config(config))
+                .collect::<Result<_, _>>()?
+        };
         Ok(Response::new(
             proto::xray::app::proxyman::command::ListInboundsResponse { inbounds },
         ))
@@ -430,6 +432,11 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
     > {
         let _mutation_guard = self.outbound_mutation_lock.lock().await;
         let request = request.into_inner();
+        if request.tag.is_empty() {
+            return Err(Status::unknown(
+                "cannot remove an anonymous outbound by tag",
+            ));
+        }
         let Some(_) = self.runtime.remove_outbound(&request.tag) else {
             return Err(Status::not_found("outbound not found"));
         };
@@ -455,10 +462,13 @@ impl proto::xray::app::proxyman::command::handler_service_server::HandlerService
         Response<proto::xray::app::proxyman::command::ListOutboundsResponse>,
         Status,
     > {
-        let outbounds = self
-            .runtime
-            .outbounds()
+        // Xray lists untagged handlers first. Preserve the routing
+        // publication and its default index, even for mixed additions.
+        let snapshot = self.runtime.outbounds();
+        let outbounds = snapshot
             .iter()
+            .filter(|handler| handler.tag.is_empty())
+            .chain(snapshot.iter().filter(|handler| !handler.tag.is_empty()))
             .map(|outbound| self.encode_outbound_config(outbound))
             .collect();
         Ok(Response::new(

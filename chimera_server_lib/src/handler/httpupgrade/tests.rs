@@ -31,6 +31,7 @@ impl TcpServerHandler for Inner {
         stream: Box<dyn AsyncStream>,
     ) -> std::io::Result<TcpServerSetupResult> {
         Ok(TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location: NetLocation::new(
                 Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),
                 443,
@@ -1076,9 +1077,20 @@ async fn accepts_proxy_protocol_v1_and_overrides_peer_address() {
 }
 
 #[tokio::test]
-async fn proxy_protocol_v1_spacing_matches_xray_v26_2_6() {
-    let request = b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+async fn proxy_protocol_v1_spacing_and_fields_match_xray_v26_12_22() {
+    for line in [
+        "PROXY TCP4 198.51.100.7 203.0.113.9 45678 443 EXTRA",
+        "PROXY  TCP4 198.51.100.7 203.0.113.9 45678 443",
+        "PROXY TCP4 198.51.100.7 203.0.113.9 45678 0443",
+        "PROXY TCP4 198.51.100.7 203.0.113.9 +123 443",
+        "PROXY TCP4 198.51.100.7 203.0.113.9 123 65536",
+        "PROXY TCP4 ::1 203.0.113.9 123 80",
+    ] {
+        assert_rejected_v1(line).await;
+    }
+}
 
+async fn assert_rejected_v1(line: &str) {
     let handler = HttpUpgradeTcpServerHandler::new(
         None,
         "/upgrade".into(),
@@ -1087,99 +1099,27 @@ async fn proxy_protocol_v1_spacing_matches_xray_v26_2_6() {
         Box::new(Inner),
     );
     let (mut client, server) = duplex(4096);
-    client
-        .write_all(b"PROXY TCP4 198.51.100.7 203.0.113.9 45678 443 EXTRA\r\n")
-        .await
-        .unwrap();
-    client.write_all(request).await.unwrap();
+    let request = format!(
+        "{line}\r\nGET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    client.shutdown().await.unwrap();
     let result = handler
         .setup_server_stream(Box::new(TestStream(server)))
-        .await
-        .expect("Xray v26.2.6 ignores trailing PROXY v1 tokens");
-    let TcpServerSetupResult::PeerAddrOverride { peer_addr, inner } = result else {
-        panic!("expected peer address override");
-    };
-    assert_eq!(peer_addr, "198.51.100.7:45678".parse().unwrap());
-    assert!(matches!(*inner, TcpServerSetupResult::TcpForward { .. }));
-
-    let handler = HttpUpgradeTcpServerHandler::new(
-        None,
-        "/upgrade".into(),
-        true,
-        Vec::new(),
-        Box::new(Inner),
+        .await;
+    assert!(
+        matches!(result, Err(err) if err.kind()==std::io::ErrorKind::InvalidData)
     );
-    let (mut client, server) = duplex(4096);
-    client
-        .write_all(b"PROXY  TCP4 198.51.100.7 203.0.113.9 45678 443\r\n")
-        .await
-        .unwrap();
-    client.write_all(request).await.unwrap();
-    let error = match handler
-        .setup_server_stream(Box::new(TestStream(server)))
-        .await
-    {
-        Ok(_) => panic!("Xray v26.2.6 rejects repeated spaces in PROXY v1"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("PROXY protocol v1 family"));
 }
 
 #[tokio::test]
-async fn proxy_protocol_v1_signature_prefix_matches_xray_v26_2_6() {
-    let request = b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
-
-    for prefix in ["PROXYjunk", "PROXY:"] {
-        let handler = HttpUpgradeTcpServerHandler::new(
-            None,
-            "/upgrade".into(),
-            true,
-            Vec::new(),
-            Box::new(Inner),
-        );
-        let (mut client, server) = duplex(4096);
-        client
-            .write_all(
-                format!("{prefix} TCP4 198.51.100.7 203.0.113.9 45678 443\r\n")
-                    .as_bytes(),
-            )
-            .await
-            .unwrap();
-        client.write_all(request).await.unwrap();
-
-        let result = handler
-            .setup_server_stream(Box::new(TestStream(server)))
-            .await
-            .expect("Xray v26.2.6 only checks the five-byte PROXY v1 prefix");
-        let TcpServerSetupResult::PeerAddrOverride { peer_addr, inner } = result
-        else {
-            panic!("expected peer address override");
-        };
-        assert_eq!(peer_addr, "198.51.100.7:45678".parse().unwrap());
-        assert!(matches!(*inner, TcpServerSetupResult::TcpForward { .. }));
+async fn proxy_protocol_v1_signature_must_be_an_exact_token() {
+    for prefix in ["PROXYjunk", "PROXY:", "proxy"] {
+        assert_rejected_v1(&format!(
+            "{prefix} TCP4 198.51.100.7 203.0.113.9 45678 443"
+        ))
+        .await;
     }
-
-    let handler = HttpUpgradeTcpServerHandler::new(
-        None,
-        "/upgrade".into(),
-        true,
-        Vec::new(),
-        Box::new(Inner),
-    );
-    let (mut client, server) = duplex(4096);
-    client
-        .write_all(b"proxy TCP4 198.51.100.7 203.0.113.9 45678 443\r\n")
-        .await
-        .unwrap();
-    client.write_all(request).await.unwrap();
-    let error = match handler
-        .setup_server_stream(Box::new(TestStream(server)))
-        .await
-    {
-        Ok(_) => panic!("Xray v26.2.6 keeps the PROXY signature case-sensitive"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("missing required PROXY"));
 }
 
 #[tokio::test]
@@ -1319,56 +1259,36 @@ async fn proxy_ipv4_mapped_ipv6_is_canonicalized_like_xray_v26_2_6() {
 }
 
 #[tokio::test]
-async fn proxy_v2_local_validates_known_family_length_like_xray_v26_2_6() {
-    let handler = HttpUpgradeTcpServerHandler::new(
-        None,
-        "/upgrade".into(),
-        true,
-        Vec::new(),
-        Box::new(Inner),
-    );
-
-    for family_protocol in [0x11, 0x13] {
-        let (mut client, server) = duplex(4096);
-        let mut request = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
-        request.extend_from_slice(&[0x20, family_protocol, 0x00, 0x00]);
-        request.extend_from_slice(
-                b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
-            );
-        client.write_all(&request).await.unwrap();
-
-        let error = match handler
-            .setup_server_stream(Box::new(TestStream(server)))
-            .await
-        {
-            Ok(_) => panic!("Xray v26.2.6 rejects short LOCAL IPv4 blocks"),
-            Err(error) => error,
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("PROXY protocol v2 LOCAL address length")
-        );
+async fn proxy_v2_local_skips_opaque_data_but_validates_family() {
+    for (family, len, accepted) in [
+        (0x00, 0, true),
+        (0x11, 0, true),
+        (0x11, 3, true),
+        (0x11, 12, true),
+        (0x13, 0, false),
+        (0x13, 12, false),
+    ] {
+        assert_proxy_v2(0x20, family, len, accepted).await;
     }
-
-    let (mut client, server) = duplex(4096);
-    let mut request = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
-    request.extend_from_slice(&[0x20, 0x13, 0x00, 0x0c]);
-    request.extend_from_slice(&[0; 12]);
-    request.extend_from_slice(
-            b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
-        );
-    client.write_all(&request).await.unwrap();
-
-    let result = handler
-        .setup_server_stream(Box::new(TestStream(server)))
-        .await
-        .expect("Xray v26.2.6 accepts LOCAL IPv4 blocks once length is sufficient");
-    assert!(matches!(result, TcpServerSetupResult::TcpForward { .. }));
 }
 
 #[tokio::test]
-async fn proxy_v2_non_ip_families_match_xray_v26_2_6() {
+async fn proxy_v2_non_ip_families_match_xray_v26_12_22() {
+    for (family, len, accepted) in [
+        (0x01, 0, false),
+        (0x40, 0, false),
+        (0x00, 0, false),
+        (0x41, 0, false),
+        (0x31, 216, true),
+        (0x32, 216, true),
+        (0x31, 215, false),
+        (0x13, 12, false),
+    ] {
+        assert_proxy_v2(0x21, family, len, accepted).await;
+    }
+}
+
+async fn assert_proxy_v2(command: u8, family: u8, len: u16, accepted: bool) {
     let handler = HttpUpgradeTcpServerHandler::new(
         None,
         "/upgrade".into(),
@@ -1376,53 +1296,25 @@ async fn proxy_v2_non_ip_families_match_xray_v26_2_6() {
         Vec::new(),
         Box::new(Inner),
     );
-
-    for (family_protocol, payload) in
-        [(0x01, Vec::new()), (0x40, Vec::new()), (0x31, vec![0; 216])]
-    {
-        let (mut client, server) = duplex(4096);
-        let mut request = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
-        request.extend_from_slice(&[
-            0x21,
-            family_protocol,
-            (payload.len() >> 8) as u8,
-            payload.len() as u8,
-        ]);
-        request.extend_from_slice(&payload);
-        request.extend_from_slice(
-                b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
-            );
-        client.write_all(&request).await.unwrap();
-
-        let result = handler
-            .setup_server_stream(Box::new(TestStream(server)))
-            .await
-            .expect("Xray v26.2.6 accepts non-IP PROXY v2 family combinations");
-        assert!(matches!(result, TcpServerSetupResult::TcpForward { .. }));
-    }
-
-    for family_protocol in [0x00, 0x41] {
-        let (mut client, server) = duplex(4096);
-        let mut request = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
-        request.extend_from_slice(&[0x21, family_protocol, 0x00, 0x00]);
-        request.extend_from_slice(
-                b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
-            );
-        client.write_all(&request).await.unwrap();
-
-        let error = match handler
-            .setup_server_stream(Box::new(TestStream(server)))
-            .await
-        {
-            Ok(_) => {
-                panic!("Xray v26.2.6 rejects this PROXY v2 family combination")
-            }
-            Err(error) => error,
-        };
+    let (mut client, server) = duplex(8192);
+    let mut request = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+    request.extend_from_slice(&[command, family]);
+    request.extend_from_slice(&len.to_be_bytes());
+    request.resize(16 + usize::from(len), 0);
+    request.extend_from_slice(b"GET /upgrade HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+    client.write_all(&request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let result = handler
+        .setup_server_stream(Box::new(TestStream(server)))
+        .await;
+    if accepted {
+        assert!(matches!(
+            result,
+            Ok(TcpServerSetupResult::TcpForward { .. })
+        ));
+    } else {
         assert!(
-            error
-                .to_string()
-                .contains("unsupported PROXY protocol v2 address family")
+            matches!(result,Err(e) if e.kind()==std::io::ErrorKind::InvalidData)
         );
     }
 }

@@ -88,6 +88,10 @@ impl IpMatcher {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SniffExclusionMatcher {
+    // Preserve original patterns for HandlerService. Do not reconstruct or
+    // expand them from the runtime geodata matchers during ListInbounds.
+    #[cfg(feature = "api")]
+    pub(crate) source: (Vec<String>, Vec<String>),
     domains: Vec<DomainMatcher>,
     ips: IpMatcher,
 }
@@ -97,6 +101,18 @@ impl SniffExclusionMatcher {
         domains: Vec<String>,
         ips: Vec<String>,
     ) -> Result<Self, String> {
+        #[cfg(feature = "api")]
+        let source = {
+            // Match the whitespace handling in geodata expansion and matcher
+            // parsing. Keep tags such as full: and CIDR prefixes unambiguous.
+            let normalized = |values: &[String]| {
+                values
+                    .iter()
+                    .map(|v| v.trim().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            (normalized(&domains), normalized(&ips))
+        };
         let mut geodata = GeodataStore::default();
         let rule = RuleConfig {
             domain: domains,
@@ -117,7 +133,12 @@ impl SniffExclusionMatcher {
             .collect::<Result<Vec<_>, _>>()?;
         let ips =
             IpMatcher::from_xray_values(expand_geoip_values(&geodata, rule.ip)?)?;
-        Ok(Self { domains, ips })
+        Ok(Self {
+            domains,
+            ips,
+            #[cfg(feature = "api")]
+            source,
+        })
     }
 
     pub(crate) fn excludes_domain(&self, domain: &str) -> bool {

@@ -15,16 +15,15 @@ use crate::handler::tuic::run_tuic_server;
 use crate::util::rustls_util::create_hysteria2_server_config;
 #[cfg(feature = "tuic")]
 use crate::util::rustls_util::create_server_config;
+#[cfg(not(any(feature = "hysteria", feature = "tuic")))]
+use crate::{config::server_config::ServerConfig, runtime::DataPlaneRuntime};
 #[cfg(any(feature = "hysteria", feature = "tuic"))]
 use crate::{
-    address::BindLocation,
     config::server_config::{
         ServerConfig, ServerProxyConfig, quic::ServerQuicConfig,
     },
     runtime::DataPlaneRuntime,
 };
-#[cfg(not(any(feature = "hysteria", feature = "tuic")))]
-use crate::{config::server_config::ServerConfig, runtime::DataPlaneRuntime};
 
 pub(crate) async fn start_quic_server(
     config: ServerConfig,
@@ -42,9 +41,7 @@ pub(crate) async fn start_quic_server(
         } = config;
 
         info!("Starting {} QUIC server at {}", &protocol, &bind_location);
-        let bind_address = match bind_location {
-            BindLocation::Address(a) => a.to_socket_addr()?,
-        };
+        let bind_address = bind_location.single()?.to_socket_addr()?;
 
         let ServerQuicConfig {
             cert,

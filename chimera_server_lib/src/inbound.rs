@@ -57,7 +57,7 @@ struct InboundInstance {
     tasks: Option<Vec<JoinHandle<()>>>,
     config: ServerConfig,
     #[cfg(feature = "vless")]
-    vless_users: Option<VlessUserStore>,
+    vless: Option<identity::VlessOwner>,
     #[cfg(feature = "vmess")]
     vmess_users: Option<Arc<VmessUserStore>>,
     #[cfg(feature = "trojan")]
@@ -71,11 +71,15 @@ struct InboundInstance {
 }
 
 mod identity;
+#[cfg(all(feature = "ws", feature = "vless"))]
+mod targets;
+#[cfg(all(feature = "ws", feature = "vless"))]
+pub(crate) use targets::VlessTarget;
 #[cfg(feature = "api")]
 pub(crate) mod managed;
 
 #[cfg(feature = "vless")]
-use identity::VlessUserStore;
+pub(crate) use identity::VlessListener;
 
 mod state;
 use state::{InboundLifecycleState, PendingInboundLifecycle};
@@ -120,6 +124,33 @@ pub(crate) enum AlterInboundError<E> {
     },
 }
 
+/// The public standalone TCP helper has a single private manager. Keep the
+/// owner separate from observers held by accepted connections, even before
+/// the first poll of the public JoinHandle.
+pub(crate) fn standalone_listener(
+    config: ServerConfig,
+) -> (DataPlaneRuntime, impl Drop + Send + 'static) {
+    struct Owner {
+        manager: Arc<InboundManager>,
+        tag: String,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.manager.remove_config(&self.tag);
+        }
+    }
+    let tag = config.tag.clone();
+    let runtime = crate::runtime::RuntimeState::new(vec![config], vec![]);
+    let manager = runtime.inbound_manager();
+    let listener = manager
+        .state
+        .read()
+        .expect("inbound manager lock poisoned")
+        .configs[0]
+        .listener_runtime(runtime.data_plane());
+    (listener, Owner { manager, tag })
+}
+
 #[allow(dead_code)] // Lifecycle/mutation edges are selected by startup and API paths.
 impl InboundManager {
     pub(crate) fn new(configs: Vec<ServerConfig>) -> Self {
@@ -150,6 +181,17 @@ impl InboundManager {
         let mut hasher = DefaultHasher::new();
         tag.hash(&mut hasher);
         &self.operation_locks[(hasher.finish() as usize) % OPERATION_LOCK_SHARDS]
+    }
+
+    #[cfg(feature = "api")]
+    pub(crate) fn tags(&self) -> Vec<String> {
+        self.state
+            .read()
+            .expect("inbound manager lock poisoned")
+            .configs
+            .iter()
+            .map(|entry| entry.config.tag.clone())
+            .collect()
     }
 
     pub(crate) fn configs(&self) -> Vec<ServerConfig> {
@@ -194,8 +236,8 @@ impl InboundManager {
             .configs
             .iter()
             .find(|entry| entry.config.tag == tag)
-            .and_then(|entry| entry.vless_users.as_ref())
-            .map(VlessUserStore::compiled_snapshot)
+            .and_then(InboundInstance::vless_users)
+            .map(identity::VlessUserStore::compiled_snapshot)
     }
 
     #[cfg(feature = "vmess")]
@@ -291,6 +333,7 @@ impl InboundManager {
         let removed = state.configs.remove(index);
         #[cfg(feature = "api")]
         self.retire_scope(tag);
+        drop(state);
         if let Some(handles) = removed.tasks {
             abort_tasks(&handles);
         }
@@ -356,11 +399,15 @@ impl InboundManager {
         let mut add_guard =
             PendingAddGuard::new(Arc::clone(self), tag.clone(), generation);
 
+        let instance = InboundInstance::new(generation, config);
         let pending = PendingTasks::new(
-            start_bound_servers(config.clone(), runtime)
-                .await
-                .map_err(AddInboundError::Start)?
-                .into_handles(),
+            start_bound_servers(
+                instance.config.clone(),
+                instance.listener_runtime(runtime),
+            )
+            .await
+            .map_err(AddInboundError::Start)?
+            .into_handles(),
         );
         let mut state = self.state.write().expect("inbound manager lock poisoned");
         if !tag.is_empty()
@@ -381,10 +428,9 @@ impl InboundManager {
             ));
         }
         state.pending.remove(&tag);
-        state.configs.push(
-            InboundInstance::new(generation, config)
-                .running_with_tasks(pending.commit()),
-        );
+        state
+            .configs
+            .push(instance.running_with_tasks(pending.commit()));
         add_guard.disarm();
         Ok(())
     }
@@ -448,11 +494,12 @@ impl InboundManager {
                         Ok((
                             state.configs[index].generation,
                             state.configs[index].config_view(),
+                            state.configs[index].listener_runtime(runtime.clone()),
                         ))
                     }
                 }
             };
-            let (generation, config) = match prepared {
+            let (generation, config, listener_runtime) = match prepared {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     rollback.rollback().await;
@@ -465,7 +512,6 @@ impl InboundManager {
                 tag.clone(),
                 generation,
             );
-            let listener_runtime = runtime.clone();
             #[cfg(feature = "api")]
             let listener_runtime =
                 listener_runtime.with_session_scope(self.scope(&tag).cloned());
@@ -507,7 +553,7 @@ impl InboundManager {
             return Err(RemoveInboundError::NotFound);
         }
         let _operation_guard = self.operation_lock(tag).lock().await;
-        let (generation, task_set) = {
+        let (generation, task_set, removed) = {
             let mut state =
                 self.state.write().expect("inbound manager lock poisoned");
             let Some(index) = state
@@ -532,8 +578,9 @@ impl InboundManager {
                     lifecycle: InboundLifecycleState::Stopping,
                 },
             );
-            (generation, task_set)
+            (generation, task_set, removed)
         };
+        drop(removed);
         let mut cleanup = RemoveCleanupGuard::new(
             Arc::clone(self),
             tag.to_string(),
@@ -583,7 +630,7 @@ impl InboundManager {
             // Take the capability and store from the same generation under the
             // operation guard. A separate lookup can race with replacement.
             (
-                entry.vless_users.clone(),
+                entry.vless_users().cloned(),
                 crate::config::server_config::vless_inbound::supports_vision(
                     &entry.config,
                 ),
@@ -599,6 +646,57 @@ impl InboundManager {
             }
         }
 
+        #[cfg(feature = "ws")]
+        {
+            let multiple = {
+                let state =
+                    self.state.read().expect("inbound manager lock poisoned");
+                state
+                    .configs
+                    .iter()
+                    .find(|entry| entry.config.tag == tag)
+                    .and_then(|entry| {
+                        let listener = entry.multi_vless()?;
+                        let tree = listener.targets()?;
+                        tree.only_vless().then(|| {
+                            (
+                                entry.generation,
+                                Arc::clone(listener),
+                                tree,
+                                entry.config_view(),
+                            )
+                        })
+                    })
+            };
+            if let Some((generation, listener, previous, config)) = multiple {
+                // HandlerService applies a user operation to all WS targets.
+                // Validate the complete candidate before changing any path.
+                let updated =
+                    update_config(&config).map_err(AlterInboundError::Update)?;
+                let next = VlessTarget::compile(&updated.protocol, Some(&previous));
+                {
+                    let mut state =
+                        self.state.write().expect("inbound manager lock poisoned");
+                    let Some(entry) = state.configs.iter_mut().find(|entry| {
+                        entry.generation == generation && entry.config.tag == tag
+                    }) else {
+                        return Err(AlterInboundError::State(
+                            "inbound generation changed during user update",
+                        ));
+                    };
+                    let Some(targets) = listener.targets.as_ref() else {
+                        return Err(AlterInboundError::State(
+                            "missing VLESS target snapshot",
+                        ));
+                    };
+                    *targets.write().expect("VLESS target lock poisoned") =
+                        Arc::clone(&next);
+                    entry.config = updated;
+                }
+                previous.revoke_replaced_by(Some(&next));
+                return Ok(());
+            }
+        }
         self.alter_started_locked(runtime, tag, update_config).await
     }
 
@@ -835,14 +933,20 @@ impl InboundManager {
             ));
         }
 
-        match start_bound_servers(updated.clone(), runtime.clone()).await {
+        let candidate = InboundInstance::new(generation, updated);
+        match start_bound_servers(
+            candidate.config.clone(),
+            candidate.listener_runtime(runtime.clone()),
+        )
+        .await
+        {
             Ok(bound) => {
                 let handles = bound.into_handles();
                 let pending = PendingTasks::new(handles);
                 self.replace_running_generation(
                     tag,
                     generation,
-                    updated,
+                    candidate,
                     pending.commit(),
                 )
                 .map_err(AlterInboundError::State)?;
@@ -856,14 +960,20 @@ impl InboundManager {
                     InboundLifecycleState::Recovering,
                 );
                 tokio::task::yield_now().await;
-                match start_bound_servers(original.clone(), runtime).await {
+                let rollback = InboundInstance::new(generation, original);
+                match start_bound_servers(
+                    rollback.config.clone(),
+                    rollback.listener_runtime(runtime),
+                )
+                .await
+                {
                     Ok(bound) => {
                         let handles = bound.into_handles();
                         let pending = PendingTasks::new(handles);
                         self.replace_running_generation(
                             tag,
                             generation,
-                            original,
+                            rollback,
                             pending.commit(),
                         )
                         .map_err(AlterInboundError::State)?;
@@ -903,7 +1013,12 @@ impl InboundManager {
             return Err("inbound generation changed during update");
         };
         let generation = allocate_generation(&mut state)?;
-        state.configs[index] = InboundInstance::new(generation, config);
+        let old = std::mem::replace(
+            &mut state.configs[index],
+            InboundInstance::new(generation, config),
+        );
+        drop(state);
+        drop(old);
         Ok(())
     }
 
@@ -911,7 +1026,7 @@ impl InboundManager {
         &self,
         tag: &str,
         expected_generation: u64,
-        config: ServerConfig,
+        mut instance: InboundInstance,
         handles: Vec<JoinHandle<()>>,
     ) -> Result<(), &'static str> {
         let mut state = self.state.write().expect("inbound manager lock poisoned");
@@ -928,8 +1043,13 @@ impl InboundManager {
                 return Err(error);
             }
         };
-        state.configs[index] =
-            InboundInstance::new(generation, config).running_with_tasks(handles);
+        instance.generation = generation;
+        let old = std::mem::replace(
+            &mut state.configs[index],
+            instance.running_with_tasks(handles),
+        );
+        drop(state);
+        drop(old);
         Ok(())
     }
 }

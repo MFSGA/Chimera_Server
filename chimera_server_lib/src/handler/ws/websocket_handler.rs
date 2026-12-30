@@ -257,7 +257,8 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
         let websocket_key = websocket_key.expect("validated websocket key");
 
         let mut saw_xray_mismatch = false;
-        'outer: for server_target in self.server_targets.iter() {
+        'outer: for (_index, server_target) in self.server_targets.iter().enumerate()
+        {
             debug!("checking server target {:?}", server_target);
             let WebsocketServerTarget {
                 matching_path,
@@ -366,6 +367,10 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
                     websocket_stream
                 };
 
+            #[cfg(feature = "vless")]
+            if let Some(runtime) = context.handshake_runtime.as_mut() {
+                runtime.select_websocket_target(_index);
+            }
             let mut target_setup_result = handler
                 .setup_server_stream_with_context(websocket_stream, context.clone())
                 .await;

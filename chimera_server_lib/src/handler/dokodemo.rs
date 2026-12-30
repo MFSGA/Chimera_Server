@@ -29,6 +29,7 @@ impl DokodemoDoorTcpHandler {
         remote_location: crate::address::NetLocation,
     ) -> TcpServerSetupResult {
         TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location,
             stream: server_stream,
             need_initial_flush: true,

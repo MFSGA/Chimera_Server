@@ -335,6 +335,7 @@ impl TrojanTcpHandler {
         }
 
         Ok(TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location,
             stream: server_stream,
             need_initial_flush: false,
@@ -569,6 +570,7 @@ fn fallback_forward(
     let stream: Box<dyn AsyncStream> = Box::new(PrefixedStream::new(prefix, stream));
     if fallback.xver == 0 {
         TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location: fallback.dest.clone(),
             stream,
             need_initial_flush: false,

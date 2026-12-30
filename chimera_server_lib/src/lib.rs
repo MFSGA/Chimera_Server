@@ -727,7 +727,7 @@ mod tests {
 
     #[cfg(feature = "vless-reverse")]
     #[test]
-    fn reverse_inbound_publishes_routable_outbound_capability() {
+    fn reverse_inbound_waits_for_an_authenticated_holder_before_publication() {
         let config: crate::config::def::LiteralConfig =
             serde_json::from_value(serde_json::json!({
                 "inbounds": [{
@@ -749,14 +749,7 @@ mod tests {
 
         let plan = ValidatedServerPlan::compile(config)
             .expect("compile Reverse capability");
-        let reverse = plan
-            .outbounds
-            .iter()
-            .find(|outbound| outbound.tag == "reverse-out")
-            .expect("Reverse tag is published as an outbound capability");
-        assert_eq!(reverse.protocol, "vless-reverse");
-        assert!(reverse.proxy_settings_type.is_none());
-        assert!(reverse.sender_settings_type.is_none());
+        assert!(plan.outbounds.iter().all(|out| out.tag != "reverse-out"));
     }
 
     #[cfg(feature = "vless-reverse")]

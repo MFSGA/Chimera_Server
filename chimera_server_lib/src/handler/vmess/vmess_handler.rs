@@ -490,6 +490,7 @@ impl TcpServerHandler for VmessTcpServerHandler {
 
         match command {
             COMMAND_TCP => Ok(TcpServerSetupResult::TcpForward {
+                session_identity: Default::default(),
                 remote_location,
                 stream: Box::new(vmess_stream),
                 need_initial_flush: false,
@@ -497,11 +498,13 @@ impl TcpServerHandler for VmessTcpServerHandler {
                 traffic_context,
             }),
             COMMAND_UDP => Ok(TcpServerSetupResult::BidirectionalUdp {
+                session_identity: Default::default(),
                 remote_location,
                 stream: Box::new(vmess_stream),
                 traffic_context,
             }),
             COMMAND_MUX => Ok(TcpServerSetupResult::SessionBasedUdp {
+                session_identity: Default::default(),
                 stream: Box::new(XudpMessageStream::new(Box::new(vmess_stream))),
                 traffic_context,
             }),

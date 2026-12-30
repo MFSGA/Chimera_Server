@@ -2,20 +2,41 @@
 //! All errors here are literals. A decryption string or account ID can be secret.
 use serde::Deserialize;
 
-use super::{ServerConfig, ServerProxyConfig, VlessReverseConfig, VlessUser};
+use super::{
+    ServerConfig, ServerProxyConfig, VlessDecryption, VlessReverseConfig, VlessUser,
+};
 use crate::config::Transport;
 
-pub(crate) fn validate_decryption(
+/// File inputs are the complete decryption expression. Xray's protobuf
+/// passes its decoded parameters and only the key segments in decryption.
+pub(crate) fn compile_decryption(
     decryption: Option<&str>,
     xor_mode: u32,
     seconds_from: i64,
     seconds_to: i64,
     padding: &str,
-) -> Result<(), &'static str> {
-    match decryption {
-        None | Some("") => return Err("decryption must be explicitly set to none"),
-        Some("none") => {}
-        Some(_) => return Err("decryption must be none"),
+    wire: bool,
+) -> Result<VlessDecryption, &'static str> {
+    let text = match decryption {
+        None | Some("") => {
+            return Err(
+                "decryption must be explicitly set to none or an encryption scheme",
+            );
+        }
+        Some(text) => text,
+    };
+    if wire && text != "none" && !text.starts_with("mlkem768x25519plus.") {
+        #[cfg(feature = "vless-encryption")]
+        return chimera_vless_wire::encryption::Config::from_wire(
+            text,
+            xor_mode,
+            seconds_from,
+            seconds_to,
+            padding,
+        )
+        .map(VlessDecryption::Encrypted);
+        #[cfg(not(feature = "vless-encryption"))]
+        return Err("decryption requires the vless-encryption feature");
     }
     if xor_mode != 0 {
         return Err("decryption parameter xorMode is unsupported");
@@ -29,13 +50,66 @@ pub(crate) fn validate_decryption(
     if !padding.is_empty() {
         return Err("decryption parameter padding is unsupported");
     }
-    Ok(())
+    if text == "none" {
+        return Ok(VlessDecryption::None);
+    }
+    if !text.starts_with("mlkem768x25519plus.") {
+        return Err("decryption must be none or mlkem768x25519plus");
+    }
+    #[cfg(feature = "vless-encryption")]
+    return chimera_vless_wire::encryption::Config::parse(text)
+        .map(VlessDecryption::Encrypted);
+    #[cfg(not(feature = "vless-encryption"))]
+    Err("decryption requires the vless-encryption feature")
+}
+
+pub(crate) fn deserialize_testseed<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<u32>, D::Error> {
+    let seed = Option::<Vec<u32>>::deserialize(d)?.unwrap_or_default();
+    Ok(seed)
 }
 
 pub(crate) fn validate_testseed(seed: &[u32]) -> Result<(), &'static str> {
+    // A setting is copied to each inheriting account and also returned
+    // by GetInboundUsers. Bound the unused tail before that expansion.
+    if seed.len() > 64 {
+        return Err("testseed exceeds 64 entries");
+    }
     // Xray's Vision writer only consults the seed when four values exist.
-    if seed.len() >= 4 {
-        return Err("testseed for Vision padding is unsupported");
+    if let &[threshold, long, base, short, ..] = seed {
+        // Xray casts its padding arithmetic to int32. Reject ranges
+        // that can yield negative lengths or an invalid random bound.
+        if long == 0
+            || short == 0
+            || threshold.saturating_sub(1) > base
+            || threshold > i32::MAX as u32
+            || short - 1 > i32::MAX as u32
+            || base.saturating_add(long - 1) > i32::MAX as u32
+        {
+            return Err("testseed padding ranges are invalid");
+        }
+    }
+    Ok(())
+}
+
+/// Xray uses the middle UUID word as client-selected routing data.
+/// Never let two configured identities authorize the same wire credential.
+pub(crate) fn lookup_key(id: &str) -> Result<[u8; 16], &'static str> {
+    crate::outbound::parse_xray_uuid(id)
+        .map(|id| chimera_vless_wire::split_id(id).0)
+        .map_err(|_| "VLESS account ID is invalid")
+}
+
+pub(crate) const DUPLICATE_KEY: &str =
+    "VLESS account IDs must be unique after excluding the two vlessRoute bytes";
+
+pub(crate) fn validate_lookup_keys(users: &[VlessUser]) -> Result<(), &'static str> {
+    let mut keys = std::collections::HashSet::with_capacity(users.len());
+    for user in users {
+        if !keys.insert(lookup_key(&user.user_id)?) {
+            return Err(DUPLICATE_KEY);
+        }
     }
     Ok(())
 }
@@ -54,6 +128,7 @@ pub(crate) struct Account {
     pub email: String,
     pub level: u32,
     pub flow: String,
+    #[serde(deserialize_with = "deserialize_testseed")]
     pub testseed: Vec<u32>,
     pub encryption: Option<String>,
     pub xor_mode: u32,
@@ -119,9 +194,6 @@ impl Account {
                 if reverse.sniffing {
                     return Err("reverse cannot have sniffing");
                 }
-                if !flow.is_empty() {
-                    return Err("reverse users currently require an empty flow");
-                }
                 Ok(VlessReverseConfig { tag: reverse.tag })
             })
             .transpose()?;
@@ -134,14 +206,24 @@ impl Account {
             user_id: self.id,
             user_level: self.level,
             flow,
+            testseed: self.testseed,
             reverse,
         })
     }
 }
 
-// Only these two handlers own the record layer needed to switch individual
-// users to Vision. TLS wrapping WebSocket, XHTTP or gRPC is not sufficient.
+// A VLESS encryption layer owns its own records, including on a wrapped
+// transport. Otherwise switching to Direct requires direct TLS or REALITY.
 pub(crate) fn supports_vision(config: &ServerConfig) -> bool {
+    let mut selected = false;
+    let mut all_encrypted = true;
+    visit_users(&config.protocol, &mut |_, encrypted| {
+        selected = true;
+        all_encrypted &= encrypted;
+    });
+    if selected && all_encrypted {
+        return true;
+    }
     if !matches!(config.transport, Transport::Tcp) {
         return false;
     }
@@ -158,16 +240,16 @@ pub(crate) fn supports_vision(config: &ServerConfig) -> bool {
     }
 }
 
-pub(crate) const VISION_TRANSPORT_ERROR: &str =
-    "xtls-rprx-vision requires direct VLESS over TCP with TLS or REALITY";
+pub(crate) const VISION_TRANSPORT_ERROR: &str = "xtls-rprx-vision requires direct VLESS over TCP with TLS or REALITY, or VLESS Encryption";
 
 pub(crate) fn validate_transport(config: &ServerConfig) -> Result<(), &'static str> {
     if supports_vision(config) {
         return Ok(());
     }
     let mut uses_vision = false;
-    visit_users(&config.protocol, &mut |users| {
-        uses_vision |= users.iter().any(|user| user.flow == "xtls-rprx-vision");
+    visit_users(&config.protocol, &mut |users, encrypted| {
+        uses_vision |=
+            !encrypted && users.iter().any(|user| user.flow == "xtls-rprx-vision");
     });
     if uses_vision {
         return Err(VISION_TRANSPORT_ERROR);
@@ -182,18 +264,42 @@ pub(crate) fn single_user_list(
 ) -> Option<&[VlessUser]> {
     let mut first = None;
     let mut multiple = false;
-    visit_users(protocol, &mut |users| {
+    visit_users(protocol, &mut |users, _| {
         multiple |= first.replace(users).is_some();
     });
     first.filter(|_| !multiple)
 }
 
+pub(crate) fn has_vless_target(protocol: &ServerProxyConfig) -> bool {
+    let mut found = false;
+    visit_users(protocol, &mut |_, _| found = true);
+    found
+}
+
+/// Resolve wrappers which do not choose between multiple protocol targets.
+pub(crate) fn leaf(protocol: &ServerProxyConfig) -> &ServerProxyConfig {
+    match protocol {
+        #[cfg(feature = "tls")]
+        ServerProxyConfig::Tls(config) => leaf(&config.inner),
+        #[cfg(feature = "reality")]
+        ServerProxyConfig::Reality(config) => leaf(&config.inner),
+        ServerProxyConfig::Xhttp { inner, .. } => leaf(inner),
+        #[cfg(feature = "httpupgrade")]
+        ServerProxyConfig::HttpUpgrade(config) => leaf(&config.inner),
+        #[cfg(feature = "grpc_transport")]
+        ServerProxyConfig::Grpc(config) => leaf(&config.inner),
+        _ => protocol,
+    }
+}
+
 fn visit_users<'a>(
     protocol: &'a ServerProxyConfig,
-    visit: &mut impl FnMut(&'a [VlessUser]),
+    visit: &mut impl FnMut(&'a [VlessUser], bool),
 ) {
-    match protocol {
-        ServerProxyConfig::Vless { users, .. } => visit(users),
+    match leaf(protocol) {
+        ServerProxyConfig::Vless {
+            users, decryption, ..
+        } => visit(users, decryption.is_encrypted()),
         #[cfg(feature = "ws")]
         ServerProxyConfig::Websocket { targets } => match targets.as_ref() {
             crate::util::option::OneOrSome::One(target) => {
@@ -205,15 +311,6 @@ fn visit_users<'a>(
                 }
             }
         },
-        #[cfg(feature = "tls")]
-        ServerProxyConfig::Tls(config) => visit_users(&config.inner, visit),
-        #[cfg(feature = "reality")]
-        ServerProxyConfig::Reality(config) => visit_users(&config.inner, visit),
-        ServerProxyConfig::Xhttp { inner, .. } => visit_users(inner, visit),
-        #[cfg(feature = "httpupgrade")]
-        ServerProxyConfig::HttpUpgrade(config) => visit_users(&config.inner, visit),
-        #[cfg(feature = "grpc_transport")]
-        ServerProxyConfig::Grpc(config) => visit_users(&config.inner, visit),
         _ => {}
     }
 }

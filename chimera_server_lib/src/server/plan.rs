@@ -119,20 +119,11 @@ pub(crate) fn resolve_api_config(
 }
 
 fn api_inbound_listen(inbound: &ServerConfig) -> Result<ApiListen, Error> {
-    match &inbound.protocol {
-        ServerProxyConfig::Tunnel => match &inbound.bind_location {
-            crate::address::BindLocation::Address(addr) if addr.port() != 0 => {
-                Ok(ApiListen::Tcp(addr.to_socket_addr()?))
-            }
-            crate::address::BindLocation::Address(addr) => {
-                ApiListen::abstract_unix(&addr.address().to_string())
-            }
-        },
-        _ => match &inbound.bind_location {
-            crate::address::BindLocation::Address(addr) => {
-                Ok(ApiListen::Tcp(addr.to_socket_addr()?))
-            }
-        },
+    let addr = inbound.bind_location.single()?;
+    if matches!(&inbound.protocol, ServerProxyConfig::Tunnel) && addr.port() == 0 {
+        ApiListen::abstract_unix(&addr.address().to_string())
+    } else {
+        Ok(ApiListen::Tcp(addr.to_socket_addr()?))
     }
 }
 
@@ -473,12 +464,9 @@ impl ValidatedServerPlan {
                 }
             }
         }
-        #[cfg(feature = "vless-reverse")]
-        let mut outbounds = compile_configured_outbounds(&outbounds)?;
-        #[cfg(not(feature = "vless-reverse"))]
         let outbounds = compile_configured_outbounds(&outbounds)?;
         #[cfg(feature = "vless-reverse")]
-        append_vless_reverse_outbounds(&inbounds, &mut outbounds)?;
+        validate_vless_reverse_tags(&inbounds, &outbounds)?;
         let resolver = compile_configured_resolver(dns.as_ref())?;
         let routing_state = RoutingState::from_config(routing.as_ref())
             .map_err(Error::InvalidConfig)?;
@@ -616,9 +604,9 @@ impl ValidatedServerPlan {
 }
 
 #[cfg(feature = "vless-reverse")]
-fn append_vless_reverse_outbounds(
+fn validate_vless_reverse_tags(
     inbounds: &[ServerConfig],
-    outbounds: &mut Vec<OutboundSummary>,
+    outbounds: &[OutboundSummary],
 ) -> Result<(), Error> {
     let mut reverse_tags = std::collections::BTreeSet::new();
     for inbound in inbounds {
@@ -631,14 +619,6 @@ fn append_vless_reverse_outbounds(
                 "VLESS Reverse tag {tag} conflicts with configured outbound {tag}"
             )));
         }
-        outbounds.push(OutboundSummary {
-            tag,
-            protocol: "vless-reverse".to_string(),
-            proxy_settings_type: None,
-            proxy_settings_value: None,
-            sender_settings_type: None,
-            sender_settings_value: None,
-        });
     }
     Ok(())
 }

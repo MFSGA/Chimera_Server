@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::runtime::RuntimeState;
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -5,7 +7,7 @@ use crate::{
         Transport,
         server_config::{ServerConfig, ServerProxyConfig},
     },
-    runtime::{DataPlaneRuntime, RuntimeState},
+    runtime::DataPlaneRuntime,
     traffic::register_identity,
 };
 
@@ -78,9 +80,11 @@ pub(crate) async fn start_bound_servers(
     config: ServerConfig,
     runtime: DataPlaneRuntime,
 ) -> std::io::Result<BoundInboundTasks> {
-    start_server_tasks(config, runtime)
-        .await
-        .map(BoundInboundTasks::new)
+    let tasks =
+        BoundInboundTasks::new(start_server_tasks(&config, runtime.clone()).await?);
+    // Failed listener groups must not publish users into the statistics registry.
+    register_configured_identities(&config.protocol, &runtime);
+    Ok(tasks)
 }
 
 #[cfg(test)]
@@ -94,7 +98,7 @@ pub async fn start_servers(
 }
 
 async fn start_server_tasks(
-    config: ServerConfig,
+    config: &ServerConfig,
     runtime: DataPlaneRuntime,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     // Reject an unavailable transport before dispatching protocol wrappers:
@@ -106,24 +110,27 @@ async fn start_server_tasks(
             "mKCP transport requires the mkcp feature",
         ));
     }
-    register_configured_identities(&config.protocol, &runtime);
     #[cfg(feature = "wireguard")]
     if matches!(config.protocol, ServerProxyConfig::WireGuard { .. }) {
-        return crate::wireguard::start_server(config, runtime)
+        return crate::wireguard::start_server(config.clone(), runtime)
             .await
             .map(|handle| vec![handle]);
     }
     match crate::transport::compile_listener_plan(&config.protocol) {
         crate::transport::InboundListenerPlan::Xhttp(plan) => {
             return crate::transport::xhttp::start_xhttp_server(
-                config, runtime, *plan,
+                config.clone(),
+                runtime,
+                *plan,
             )
             .await;
         }
         #[cfg(feature = "grpc_transport")]
         crate::transport::InboundListenerPlan::Grpc(plan) => {
             return crate::transport::grpc::start_grpc_server(
-                config, runtime, *plan,
+                config.clone(),
+                runtime,
+                *plan,
             )
             .await;
         }
@@ -134,27 +141,19 @@ async fn start_server_tasks(
 
     match config.transport {
         Transport::Tcp => {
-            match crate::transport::tcp::start_tcp_server(config.clone(), runtime)
-                .await
-            {
-                Ok(Some(handle)) => {
-                    join_handles.push(handle);
-                }
-                Ok(None) => (),
-                Err(e) => return Err(e),
-            }
+            join_handles.handles.extend(
+                crate::transport::tcp::start_tcp_server(config.clone(), runtime)
+                    .await?,
+            );
         }
         Transport::TcpAndUdp => {
-            match crate::transport::tcp::start_tcp_server(
-                config.clone(),
-                runtime.clone(),
-            )
-            .await
-            {
-                Ok(Some(handle)) => join_handles.push(handle),
-                Ok(None) => {}
-                Err(error) => return Err(error),
-            }
+            join_handles.handles.extend(
+                crate::transport::tcp::start_tcp_server(
+                    config.clone(),
+                    runtime.clone(),
+                )
+                .await?,
+            );
             match crate::transport::udp::start_udp_server(config.clone(), runtime)
                 .await
             {
@@ -176,17 +175,14 @@ async fn start_server_tasks(
         }
         Transport::Mkcp(mkcp) => {
             #[cfg(feature = "mkcp")]
-            match crate::transport::mkcp::server::start_mkcp_server(
-                config.clone(),
-                runtime,
-                mkcp,
-            )
-            .await
-            {
-                Ok(Some(handle)) => join_handles.push(handle),
-                Ok(None) => {}
-                Err(error) => return Err(error),
-            }
+            join_handles.handles.extend(
+                crate::transport::mkcp::server::start_mkcp_server(
+                    config.clone(),
+                    runtime,
+                    mkcp,
+                )
+                .await?,
+            );
             #[cfg(not(feature = "mkcp"))]
             {
                 let _ = mkcp;
@@ -332,6 +328,17 @@ fn register_configured_identities(
                 }
             }
         }
+        #[cfg(feature = "ws")]
+        ServerProxyConfig::Websocket { targets } => {
+            use crate::util::option::OneOrSome;
+            let targets = match targets.as_ref() {
+                OneOrSome::One(target) => std::slice::from_ref(target),
+                OneOrSome::Some(targets) => targets.as_slice(),
+            };
+            for target in targets {
+                register_configured_identities(&target.protocol, runtime);
+            }
+        }
         ServerProxyConfig::Xhttp { inner, .. } => {
             register_configured_identities(inner, runtime);
         }
@@ -355,11 +362,20 @@ fn register_configured_identities(
     }
 }
 
+/// Start a standalone TCP receiver. The returned task owns all listening
+/// sockets. Aborting it also revokes accepted VLESS connections, including
+/// those still waiting for their first handshake byte.
 pub async fn start_tcp_server(
     config: ServerConfig,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
-    let runtime = RuntimeState::new(vec![config.clone()], Vec::new());
-    crate::transport::tcp::start_tcp_server(config, runtime.data_plane()).await
+    use futures::{StreamExt, stream::FuturesUnordered};
+    let (runtime, owner) = crate::inbound::standalone_listener(config.clone());
+    let loops = crate::transport::tcp::prepare_tcp_server(config, runtime).await?;
+    let mut group = FuturesUnordered::from_iter(loops);
+    Ok(Some(tokio::spawn(async move {
+        let _owner = owner;
+        let _ = group.next().await;
+    })))
 }
 
 #[cfg(test)]

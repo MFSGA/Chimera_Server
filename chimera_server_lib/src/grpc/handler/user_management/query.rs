@@ -178,6 +178,7 @@ impl HandlerServiceImpl {
                             value: VlessAccountWirePayload {
                                 id: user.user_id.clone(),
                                 flow: user.flow.clone(),
+                                testseed: user.testseed.clone(),
                                 reverse: user.reverse.as_ref().map(|reverse| {
                                     VlessReversePayload {
                                         tag: reverse.tag.clone(),

@@ -36,11 +36,26 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub struct InboundHandshakeRuntime {
+    #[cfg(all(feature = "ws", feature = "vless"))]
+    selected: Option<Arc<crate::inbound::VlessTarget>>,
+    #[cfg(feature = "vless")]
+    vless: Option<Arc<crate::inbound::VlessListener>>,
     inbound_manager: Arc<InboundManager>,
     policy: TrafficPolicyRuntime,
 }
 
 impl InboundHandshakeRuntime {
+    #[cfg(all(feature = "ws", feature = "vless"))]
+    pub(crate) fn select_websocket_target(&mut self, index: usize) {
+        if let Some(root) = self
+            .selected
+            .take()
+            .or_else(|| self.vless.as_ref()?.targets())
+        {
+            self.selected = Some(root.select(index));
+        }
+    }
+
     pub fn xray_handshake_timeout_for_level(&self, level: u32) -> Duration {
         self.policy.xray_handshake_timeout_for_level(level)
     }
@@ -50,6 +65,13 @@ impl InboundHandshakeRuntime {
         &self,
         tag: &str,
     ) -> Option<Arc<CompiledVlessUsers>> {
+        if let Some(bound) = &self.vless {
+            #[cfg(feature = "ws")]
+            if let Some(target) = &self.selected {
+                return Some(target.snapshot(bound, tag));
+            }
+            return bound.snapshot(tag);
+        }
         self.inbound_manager.vless_users_snapshot(tag)
     }
 
@@ -103,13 +125,6 @@ impl std::fmt::Debug for DataPlaneState {
 // handlers; not every feature build links every capability.
 #[allow(dead_code)]
 impl DataPlaneState {
-    pub(super) fn spawn_inbound_connection<F>(&self, future: F) -> bool
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.connection_tasks.spawn(future)
-    }
-
     #[cfg(test)]
     pub(super) fn tracked_inbound_connection_count(&self) -> usize {
         self.connection_tasks.len()
@@ -119,8 +134,16 @@ impl DataPlaneState {
 #[derive(Debug, Clone)]
 pub struct DataPlaneRuntime(
     pub(super) Arc<DataPlaneState>,
-    #[cfg(feature = "api")] pub(super) Option<crate::session::control::Scope>,
+    pub(super) ListenerCapabilities,
 );
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct ListenerCapabilities {
+    #[cfg(feature = "api")]
+    panel: Option<crate::session::control::Scope>,
+    #[cfg(feature = "vless")]
+    vless: Option<Arc<crate::inbound::VlessListener>>,
+}
 
 #[allow(dead_code)]
 impl DataPlaneRuntime {
@@ -129,13 +152,34 @@ impl DataPlaneRuntime {
         mut self,
         scope: Option<crate::session::control::Scope>,
     ) -> Self {
-        self.1 = scope;
+        self.1.panel = scope;
         self
     }
 
     #[cfg(feature = "api")]
     pub(crate) fn session_scope(&self) -> Option<&crate::session::control::Scope> {
-        self.1.as_ref()
+        self.1.panel.as_ref()
+    }
+
+    #[cfg(feature = "vless")]
+    pub(crate) fn with_vless_listener(
+        mut self,
+        listener: Arc<crate::inbound::VlessListener>,
+    ) -> Self {
+        self.1.vless = Some(listener);
+        self
+    }
+
+    pub(crate) fn can_interrupt_stream(&self) -> bool {
+        #[cfg(feature = "vless")]
+        if self.1.vless.is_some() {
+            return true;
+        }
+        #[cfg(feature = "api")]
+        if self.session_scope().is_some() {
+            return true;
+        }
+        false
     }
 
     pub(crate) fn outbound_routing(&self) -> OutboundRoutingRuntime {
@@ -177,6 +221,10 @@ impl DataPlaneRuntime {
 
     pub fn inbound_handshake_runtime(&self) -> InboundHandshakeRuntime {
         InboundHandshakeRuntime {
+            #[cfg(all(feature = "ws", feature = "vless"))]
+            selected: None,
+            #[cfg(feature = "vless")]
+            vless: self.1.vless.clone(),
             inbound_manager: Arc::clone(&self.0.inbound_manager),
             policy: self.traffic_policy(),
         }
@@ -186,7 +234,14 @@ impl DataPlaneRuntime {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.0.spawn_inbound_connection(future)
+        #[cfg(feature = "vless")]
+        if let Some(listener) = &self.1.vless {
+            return self
+                .0
+                .connection_tasks
+                .spawn_for_listener(future, listener.lifetime.clone());
+        }
+        self.0.connection_tasks.spawn(future)
     }
 
     #[cfg(test)]
@@ -211,6 +266,9 @@ impl DataPlaneRuntime {
         &self,
         tag: &str,
     ) -> Option<Arc<CompiledVlessUsers>> {
+        if let Some(bound) = &self.1.vless {
+            return bound.snapshot(tag);
+        }
         self.0.inbound_manager.vless_users_snapshot(tag)
     }
 
@@ -262,46 +320,20 @@ impl DataPlaneRuntime {
     }
 
     #[cfg(feature = "vless-reverse")]
-    pub(crate) fn ensure_reverse_portal(&self, tag: &str) -> std::io::Result<()> {
-        let routing = &self.0.outbound_routing;
-        let _update = routing.update_guard();
-        if let Some(existing) = routing.outbound(tag) {
-            if existing.protocol != "vless-reverse" {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "VLESS Reverse portal tag {tag} conflicts with outbound protocol {}",
-                        existing.protocol
-                    ),
-                ));
-            }
-            self.0.reverse_portals.ensure_tag(tag);
-            return Ok(());
-        }
-
-        let mut outbounds = routing.outbound_snapshot().as_ref().clone();
-        outbounds.push(OutboundSummary {
-            tag: tag.to_string(),
-            protocol: "vless-reverse".to_string(),
-            proxy_settings_type: None,
-            proxy_settings_value: None,
-            sender_settings_type: None,
-            sender_settings_value: None,
-        });
-        self.0.reverse_portals.ensure_tag(tag);
-        routing.replace_outbounds_locked(outbounds);
-        Ok(())
+    pub(crate) async fn attach_reverse_worker(
+        &self,
+        tag: &str,
+        token: &crate::handler::vless_reverse::portal::PortalToken,
+        physical: Box<dyn AsyncStream>,
+        traffic: Option<crate::traffic::TrafficContext>,
+    ) -> std::io::Result<PortalWorkerLease> {
+        self.0
+            .reverse_portals
+            .attach_for(tag, token, physical, traffic)
+            .await
     }
 
-    #[cfg(feature = "vless-reverse")]
-    pub(crate) fn remove_reverse_portal(&self, tag: &str) -> bool {
-        let routing = &self.0.outbound_routing;
-        let _update = routing.update_guard();
-        let removed_portal = self.0.reverse_portals.remove_tag(tag);
-        routing.remove_outbound_locked(tag).is_some() || removed_portal
-    }
-
-    #[cfg(feature = "vless-reverse")]
+    #[cfg(all(test, feature = "vless-reverse"))]
     pub(crate) async fn attach_reverse_portal(
         &self,
         tag: &str,
