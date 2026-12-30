@@ -309,7 +309,8 @@ mod traffic_noop {
         }
 
         pub fn with_outbound_tag(mut self, tag: impl Into<String>) -> Self {
-            self.outbound_tag = Some(tag.into());
+            let tag = tag.into();
+            self.outbound_tag = (!tag.is_empty()).then_some(tag);
             self
         }
 

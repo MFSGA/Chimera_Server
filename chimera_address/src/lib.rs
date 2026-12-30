@@ -5,12 +5,97 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 #[serde(rename_all = "lowercase")]
 pub enum BindLocation {
     Address(NetLocation),
+    /// Created by the inbound compiler. A listener group is never a
+    /// destination and cannot be constructed by deserializing unchecked ranges.
+    #[serde(skip)]
+    Ports(ListenerPorts),
+}
+
+/// One listening address with nonoverlapping port ranges, in request order.
+#[derive(Debug, Clone)]
+pub struct ListenerPorts {
+    address: Address,
+    ranges: Box<[(u16, u16)]>,
+}
+
+impl BindLocation {
+    /// Validate ranges before expansion. Reject duplicates, including overlap
+    /// between a range and singletons, even on platforms allowing socket reuse.
+    pub fn from_port_ranges(
+        address: Address,
+        ranges: Vec<(u16, u16)>,
+    ) -> Result<Self, &'static str> {
+        if ranges.is_empty() {
+            return Err("at least one receiver port is required");
+        }
+        if ranges.iter().any(|&(from, to)| from == 0 || to < from) {
+            return Err(
+                "receiver ports must be non-zero and ranges must be ascending",
+            );
+        }
+        if let &[(from, to)] = ranges.as_slice()
+            && from == to
+        {
+            return Ok(Self::Address(NetLocation::new(address, from)));
+        }
+        let mut ordered = ranges.clone();
+        ordered.sort_unstable();
+        if ordered.windows(2).any(|r| r[0].1 >= r[1].0) {
+            return Err("overlapping receiver port ranges");
+        }
+        Ok(Self::Ports(ListenerPorts {
+            address,
+            ranges: ranges.into_boxed_slice(),
+        }))
+    }
+
+    pub fn address(&self) -> &Address {
+        match self {
+            Self::Address(location) => location.address(),
+            Self::Ports(group) => &group.address,
+        }
+    }
+
+    /// Inclusive ranges without expanding large lists into individual ports.
+    pub fn port_ranges(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        let (one, many): (Option<_>, &[_]) = match self {
+            Self::Address(location) => {
+                (Some((location.port(), location.port())), &[])
+            }
+            Self::Ports(group) => (None, &group.ranges),
+        };
+        one.into_iter().chain(many.iter().copied())
+    }
+
+    /// Consumers requiring exactly one address must never discard extra ports.
+    pub fn single(&self) -> std::io::Result<&NetLocation> {
+        match self {
+            Self::Address(addr) => Ok(addr),
+            Self::Ports(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a single listener port is required",
+            )),
+        }
+    }
 }
 
 impl std::fmt::Display for BindLocation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BindLocation::Address(n) => write!(f, "{}", n),
+            Self::Address(n) => write!(f, "{}", n),
+            Self::Ports(group) => {
+                write!(f, "{}:", group.address)?;
+                for (index, (from, to)) in self.port_ranges().enumerate() {
+                    if index != 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{from}")?;
+                    if from != to {
+                        write!(f, "-{to}")?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -218,5 +303,34 @@ impl std::fmt::Display for Address {
             Address::Ipv6(i) => write!(f, "{}", i),
             Address::Hostname(h) => write!(f, "{}", h),
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_port_tests {
+    use super::*;
+    #[test]
+    fn listener_ranges_are_validated_before_expansion() {
+        let make =
+            |ranges| BindLocation::from_port_ranges(Address::UNSPECIFIED, ranges);
+        for invalid in [
+            vec![],
+            vec![(0, 1)],
+            vec![(9, 3)],
+            vec![(9, 9), (9, 9)],
+            vec![(8, 12), (4, 8)],
+            vec![(1, 65535), (3, 5)],
+        ] {
+            assert!(make(invalid).is_err());
+        }
+        assert_eq!(
+            make(vec![(123, 123)]).unwrap().single().unwrap().port(),
+            123
+        );
+        let ranges = vec![(65535, 65535), (1, 3), (8, 9)];
+        let group = make(ranges.clone()).unwrap();
+        assert!(group.single().is_err());
+        assert_eq!(group.port_ranges().collect::<Vec<_>>(), ranges);
+        assert_eq!(group.to_string(), "0.0.0.0:65535,1-3,8-9");
     }
 }
