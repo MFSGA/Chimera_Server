@@ -1,3 +1,8 @@
+#[path = "grpc_xray_compat_e2e/vless_reverse_lifetime.rs"]
+mod vless_reverse_lifetime;
+#[path = "grpc_xray_compat_e2e/vless_revocation.rs"]
+mod vless_revocation;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     env,
