@@ -11,6 +11,7 @@ use std::{
 use bytes::Bytes;
 use rand::RngExt as _;
 use tokio::time::{MissedTickBehavior, interval};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     address::{Address, NetLocation},
@@ -29,14 +30,43 @@ use super::{
 const CONTROL_HEARTBEAT_TICK: Duration = Duration::from_secs(2);
 const CONTROL_ACTIVE_EVERY_TICKS: u8 = 5;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct PortalEntry {
     picker: MuxClientPicker,
 }
 
+/// A retired endpoint cannot be confused with a new endpoint of the same
+/// name. Weak references avoid retaining a disconnected worker pool.
+#[derive(Debug, Clone)]
+pub(crate) struct PortalToken {
+    entry: std::sync::Weak<PortalEntry>,
+    // All reconnects for this one account share a parent. Removing it
+    // retires its workers even if a different account still holds the tag.
+    workers: CancellationToken,
+}
+
+impl PortalToken {
+    fn new(entry: &Arc<PortalEntry>) -> Self {
+        Self {
+            entry: Arc::downgrade(entry),
+            workers: CancellationToken::new(),
+        }
+    }
+
+    fn matches(&self, entry: &Arc<PortalEntry>) -> bool {
+        self.entry.ptr_eq(&Arc::downgrade(entry))
+    }
+}
+
+#[derive(Debug, Default)]
+struct RegisteredPortal {
+    entry: Arc<PortalEntry>,
+    holders: usize,
+}
+
 #[derive(Debug)]
 pub(crate) struct ReversePortalRegistry {
-    entries: Mutex<HashMap<String, Arc<PortalEntry>>>,
+    entries: Mutex<HashMap<String, RegisteredPortal>>,
     next_worker_id: AtomicU64,
 }
 
@@ -45,41 +75,89 @@ impl ReversePortalRegistry {
     where
         I: IntoIterator<Item = String>,
     {
-        let entries = tags
-            .into_iter()
-            .map(|tag| {
-                (
-                    tag,
-                    Arc::new(PortalEntry {
-                        picker: MuxClientPicker::default(),
-                    }),
-                )
-            })
-            .collect();
         Self {
-            entries: Mutex::new(entries),
+            entries: Mutex::new(
+                tags.into_iter()
+                    .map(|tag| (tag, RegisteredPortal::default()))
+                    .collect(),
+            ),
             next_worker_id: AtomicU64::new(1),
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn ensure_tag(&self, tag: &str) {
         self.entries
             .lock()
             .expect("Reverse portal registry lock poisoned")
-            .entry(tag.to_string())
-            .or_insert_with(|| {
-                Arc::new(PortalEntry {
-                    picker: MuxClientPicker::default(),
-                })
-            });
+            .entry(tag.to_owned())
+            .or_default();
+    }
+
+    /// Callers serialize account publication with outbound changes. A
+    /// reconnect or another worker on the same account adds no new holder.
+    pub(crate) fn retain(
+        &self,
+        tag: &str,
+        previous: Option<&PortalToken>,
+    ) -> PortalToken {
+        let mut entries = self
+            .entries
+            .lock()
+            .expect("Reverse portal registry lock poisoned");
+        if let Some(previous) = previous
+            && entries
+                .get(tag)
+                .is_some_and(|slot| previous.matches(&slot.entry))
+        {
+            return previous.clone();
+        }
+        let slot = entries.entry(tag.to_owned()).or_default();
+        slot.holders += 1;
+        PortalToken::new(&slot.entry)
+    }
+
+    /// True only if the last holder retired this exact endpoint generation.
+    pub(crate) fn release(&self, tag: &str, token: &PortalToken) -> bool {
+        let removed = {
+            let mut entries = self
+                .entries
+                .lock()
+                .expect("Reverse portal registry lock poisoned");
+            let Some(slot) = entries.get_mut(tag) else {
+                return false;
+            };
+            if !token.matches(&slot.entry)
+                || token.workers.is_cancelled()
+                || slot.holders == 0
+            {
+                return false;
+            }
+            token.workers.cancel();
+            slot.holders -= 1;
+            if slot.holders != 0 {
+                return false;
+            }
+            entries.remove(tag)
+        };
+        if let Some(slot) = removed {
+            slot.entry.picker.close_all();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn remove_tag(&self, tag: &str) -> bool {
-        self.entries
+        let removed = self
+            .entries
             .lock()
             .expect("Reverse portal registry lock poisoned")
-            .remove(tag)
-            .is_some()
+            .remove(tag);
+        if let Some(slot) = removed {
+            slot.entry.picker.close_all();
+            return true;
+        }
+        false
     }
 
     #[cfg(test)]
@@ -90,29 +168,42 @@ impl ReversePortalRegistry {
             .contains_key(tag)
     }
 
+    #[cfg(test)]
     pub(crate) async fn attach_physical(
         &self,
         tag: &str,
         physical: Box<dyn AsyncStream>,
     ) -> std::io::Result<PortalWorkerLease> {
-        let entry = self
-            .entries
-            .lock()
-            .expect("Reverse portal registry lock poisoned")
-            .get(tag)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("VLESS Reverse portal tag {tag} is not configured"),
-                )
-            })?;
+        let token = {
+            let entries = self
+                .entries
+                .lock()
+                .expect("Reverse portal registry lock poisoned");
+            let entry = entries.get(tag).ok_or_else(retired)?;
+            PortalToken::new(&entry.entry)
+        };
+        self.attach_for(tag, &token, physical, None).await
+    }
 
+    pub(crate) async fn attach_for(
+        &self,
+        tag: &str,
+        token: &PortalToken,
+        physical: Box<dyn AsyncStream>,
+        traffic: Option<crate::traffic::TrafficContext>,
+    ) -> std::io::Result<PortalWorkerLease> {
+        let entry = token
+            .entry
+            .upgrade()
+            .filter(|_| !token.workers.is_cancelled())
+            .ok_or_else(retired)?;
         let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        let worker = Arc::new(MuxClientWorker::new(
+        let worker = Arc::new(MuxClientWorker::for_account(
             worker_id,
             physical,
             SessionLimits::default(),
+            token.workers.child_token(),
+            traffic,
         ));
         let control_session_id = worker.allocate_internal_session()?;
         let control = Arc::new(PortalControlSession::new(worker.clone()));
@@ -131,7 +222,23 @@ impl ReversePortalRegistry {
             return Err(error);
         }
         control.on_control_sent(&active)?;
-        let worker_count = entry.picker.add(worker.clone());
+        // An administrative removal may race the initial control write.
+        // Revalidate and publish the worker under one registry lock.
+        let worker_count = {
+            let entries = self
+                .entries
+                .lock()
+                .expect("Reverse portal registry lock poisoned");
+            if token.workers.is_cancelled()
+                || !entries
+                    .get(tag)
+                    .is_some_and(|slot| token.matches(&slot.entry))
+            {
+                worker.close();
+                return Err(retired());
+            }
+            entry.picker.add(worker.clone())
+        };
         let (_, active_workers, mux_sessions) = entry.picker.observation();
         tracing::info!(
             event = "vless_reverse_portal_worker_attached",
@@ -162,7 +269,7 @@ impl ReversePortalRegistry {
             .lock()
             .expect("Reverse portal registry lock poisoned")
             .get(tag)
-            .cloned()
+            .map(|slot| Arc::clone(&slot.entry))
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -203,7 +310,7 @@ impl ReversePortalRegistry {
             .lock()
             .expect("Reverse portal registry lock poisoned")
             .get(tag)
-            .cloned()
+            .map(|slot| Arc::clone(&slot.entry))
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::NotFound,
@@ -231,6 +338,13 @@ impl ReversePortalRegistry {
         );
         Ok(session)
     }
+}
+
+fn retired() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "VLESS Reverse endpoint is not current",
+    )
 }
 
 pub(crate) struct PortalWorkerLease {
@@ -320,6 +434,8 @@ impl PortalWorkerLease {
 
 impl Drop for PortalWorkerLease {
     fn drop(&mut self) {
+        // The picker can outlive this authenticated control task.
+        self.worker.close();
         if let Some(session_id) = self.control_session_id.take() {
             self.worker.release_internal_session(session_id);
         }

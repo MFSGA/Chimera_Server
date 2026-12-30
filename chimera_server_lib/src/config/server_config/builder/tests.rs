@@ -373,7 +373,7 @@ fn tcp_sockopt_preserves_xray_listener_and_connection_options() {
     assert!(policy.ipv6_only);
     assert_eq!(policy.bind_interface.as_deref(), Some("lo"));
     assert_eq!(policy.mark, Some(17));
-    assert!(policy.transparent);
+    assert!(policy.tproxy.enabled());
     assert_eq!(policy.custom_sockopt.len(), 1);
 }
 
@@ -1443,7 +1443,7 @@ fn dokodemo_udp_preserves_generic_listener_sockopts() {
         .expect("UDP listener policy should be retained");
     assert_eq!(policy.bind_interface.as_deref(), Some("lo"));
     assert_eq!(policy.mark, Some(17));
-    assert!(policy.transparent);
+    assert!(policy.tproxy.enabled());
     assert!(policy.receive_original_destination);
     assert_eq!(policy.custom_sockopt.len(), 1);
     assert!(!policy.has_tcp_only_options());
@@ -1502,12 +1502,9 @@ fn xray_internal_tunnel_preserves_control_plane_identity() {
     let config =
         ServerConfig::try_from(inbound).expect("internal API tunnel should build");
     assert!(matches!(config.protocol, ServerProxyConfig::Tunnel));
-    match config.bind_location {
-        crate::address::BindLocation::Address(location) => {
-            assert_eq!(location.address().to_string(), "@chimera-api");
-            assert_eq!(location.port(), 0);
-        }
-    }
+    let location = config.bind_location.single().unwrap();
+    assert_eq!(location.address().to_string(), "@chimera-api");
+    assert_eq!(location.port(), 0);
 }
 
 #[test]
@@ -1524,12 +1521,9 @@ fn xray_tcp_api_tunnel_accepts_listen_and_port() {
     let config =
         ServerConfig::try_from(inbound).expect("TCP API tunnel should build");
     assert!(matches!(config.protocol, ServerProxyConfig::Tunnel));
-    match config.bind_location {
-        crate::address::BindLocation::Address(location) => {
-            assert_eq!(location.address().to_string(), "127.0.0.1");
-            assert_eq!(location.port(), 62789);
-        }
-    }
+    let location = config.bind_location.single().unwrap();
+    assert_eq!(location.address().to_string(), "127.0.0.1");
+    assert_eq!(location.port(), 62789);
 }
 
 #[test]
@@ -1616,6 +1610,31 @@ fn base_reality_settings() -> serde_json::Value {
         "minClient": "",
         "maxClient": ""
     })
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_rejects_route_alias_collisions_without_showing_credentials() {
+    let id = "3ac9b383-75a1-431c-8184-106c80eb2273";
+    let alias = "3ac9b383-75a1-abcd-8184-106c80eb2273";
+    for field in ["clients", "users"] {
+        for other in [alias, id] {
+            let item:InboudItem=serde_json::from_value(serde_json::json!({
+                "listen":"127.0.0.1","port":1443,"tag":"route-test","protocol":"vless",
+                "settings":{"decryption":"none",(field):[
+                    {"id":id,"email":"sensitive-label-a"},
+                    {"id":other,"email":"sensitive-label-b"}
+                ]}
+            })).unwrap();
+            let err = ServerConfig::try_from(item).unwrap_err().to_string();
+            assert!(err.contains("vlessRoute") && err.contains(field), "{err}");
+            assert!(
+                !err.contains(id)
+                    && !err.contains(alias)
+                    && !err.contains("sensitive-label")
+            );
+        }
+    }
 }
 
 #[cfg(feature = "vless")]
@@ -1727,17 +1746,15 @@ fn vless_builder_preserves_reverse_tag_and_rejects_invalid_inbound_fields() {
 
 #[cfg(feature = "vless-reverse")]
 #[test]
-fn vless_reverse_current_slice_rejects_nonempty_flow() {
+fn vless_reverse_vision_requires_a_secure_transport() {
     let error = ServerConfig::try_from(reverse_vless_inbound(
         serde_json::json!({"tag": "reverse-out"}),
         "xtls-rprx-vision",
     ))
-    .expect_err("the first reverse slice must not imply Vision support");
-    assert!(
-        error
-            .to_string()
-            .contains("reverse users currently require an empty flow")
-    );
+    .expect_err("Vision still needs a secure transport");
+    assert!(error.to_string().contains(
+        "xtls-rprx-vision requires streamSettings.security=tls or reality"
+    ));
 }
 
 #[cfg(feature = "vless")]
@@ -1821,11 +1838,11 @@ fn vless_invalid_user_list_fails_instead_of_falling_back() {
 fn vless_unsupported_security_settings_are_rejected_with_safe_context() {
     for (mut settings, path) in [
         (
-            serde_json::json!({"testseed":[1,2,3,4]}),
+            serde_json::json!({"testseed":[1,0,3,4]}),
             "settings.testseed",
         ),
         (
-            serde_json::json!({"users":[{"id":"a", "testseed":[1,2,3,4]}]}),
+            serde_json::json!({"users":[{"id":"a", "testseed":[1,0,3,4]}]}),
             "users[0].testseed",
         ),
         (serde_json::json!({"xorMode": 1}), "settings.decryption"),
@@ -2445,7 +2462,7 @@ fn vless_xhttp_accepts_http3_tls_configuration() {
     assert!(policy.ipv6_only);
     assert_eq!(policy.bind_interface.as_deref(), Some("lo"));
     assert_eq!(policy.mark, Some(17));
-    assert!(policy.transparent);
+    assert!(policy.tproxy.enabled());
     assert_eq!(policy.custom_sockopt.len(), 1);
     assert!(!policy.has_tcp_only_options());
     let ServerProxyConfig::Tls(tls) = server.protocol else {
@@ -2994,8 +3011,8 @@ fn vless_builder_preserves_fallback_match_fields() {
     match config.protocol {
         ServerProxyConfig::Vless { fallbacks, .. } => {
             assert_eq!(fallbacks.len(), 1);
-            assert_eq!(fallbacks[0].name, "example.com");
-            assert_eq!(fallbacks[0].alpn, "h2");
+            assert_eq!(fallbacks[0].name, "EXAMPLE.COM");
+            assert_eq!(fallbacks[0].alpn, "H2");
             assert_eq!(fallbacks[0].path, "/fallback");
             assert_eq!(fallbacks[0].xver, 0);
         }
@@ -3433,4 +3450,227 @@ fn wireguard_builder_rejects_invalid_key_and_stream_settings() {
     let error = ServerConfig::try_from(stream_settings)
         .expect_err("WireGuard must not accept proxy stream settings");
     assert!(error.to_string().contains("UDP"));
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_encryption_requires_explicit_capability_and_no_fallbacks() {
+    let key = "A".repeat(43);
+    let value = format!("mlkem768x25519plus.native.0s.{key}");
+    let build = |settings| ServerConfig::try_from(vless_settings_inbound(settings));
+    let settings = serde_json::json!({"decryption": value,"users":[{"id":"u","flow":"xtls-rprx-vision"}]});
+    #[cfg(feature = "vless-encryption")]
+    {
+        let config = build(settings.clone()).unwrap();
+        let ServerProxyConfig::Vless { decryption, .. } = config.protocol else {
+            panic!("VLESS")
+        };
+        assert!(decryption.is_encrypted());
+        assert!(!format!("{decryption:?}").contains(&key));
+    }
+    #[cfg(not(feature = "vless-encryption"))]
+    {
+        let error = build(settings.clone()).unwrap_err().to_string();
+        assert!(error.contains("vless-encryption"));
+        assert!(!error.contains(&key));
+    }
+    for (field, invalid) in [
+        ("fallbacks", serde_json::json!([])),
+        ("fallbacks", serde_json::json!([{"dest":8080}])),
+        ("xorMode", serde_json::json!(1)),
+        ("secondsTo", serde_json::json!(90)),
+        ("padding", serde_json::json!("100-100-100")),
+    ] {
+        let mut candidate = settings.clone();
+        candidate[field] = invalid;
+        let error = build(candidate).unwrap_err().to_string();
+        assert!(!error.contains(&key));
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_vision_testseed_inherits_all_four_values_or_uses_user_override() {
+    let config=ServerConfig::try_from(vless_settings_inbound(serde_json::json!({
+        "decryption":"none",
+        "testseed":[300,20,300,1],
+        "users":[{"id":"a"},{"id":"b","testseed":[1,2,3]},{"id":"c","testseed":[5,1,10,1,2]}]
+    }))).unwrap();
+    let ServerProxyConfig::Vless { users, .. } = config.protocol else {
+        panic!("VLESS")
+    };
+    assert_eq!(users[0].testseed, [300, 20, 300, 1]);
+    assert_eq!(users[1].testseed, users[0].testseed);
+    assert_eq!(users[2].testseed, [5, 1, 10, 1, 2]);
+    let null = vless_settings_inbound(
+        serde_json::json!({"decryption":"none","testseed":null,"users":[{"id":"a","testseed":null}]}),
+    );
+    assert!(ServerConfig::try_from(null).is_ok());
+    for invalid in [
+        serde_json::json!({"decryption":"none","testseed":vec![1;65],"users":[{"id":"x"}]}),
+        serde_json::json!({"decryption":"none","users":[{"id":"x","testseed":vec![1;65]}]}),
+    ] {
+        assert!(
+            ServerConfig::try_from(vless_settings_inbound(invalid))
+                .unwrap_err()
+                .to_string()
+                .contains("testseed")
+        );
+    }
+    for seed in [
+        [1, 0, 10, 1],
+        [1, 10, 10, 0],
+        [100, 1, 10, 1],
+        [1, u32::MAX, 1, 1],
+    ] {
+        let invalid = vless_settings_inbound(
+            serde_json::json!({"decryption":"none","users":[{"id":"a","testseed":seed}]}),
+        );
+        assert!(
+            ServerConfig::try_from(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("testseed")
+        );
+    }
+}
+
+#[cfg(all(feature = "reality", feature = "vless"))]
+#[test]
+fn vless_reality_diagnoses_unsupported_inbound_security_and_limits() {
+    for (name, value) in [
+        ("mldsa65Seed", serde_json::json!("do-not-echo")),
+        ("masterKeyLog", serde_json::json!("do-not-echo")),
+        (
+            "limitFallbackDownload",
+            serde_json::json!({"bytesPerSec":4096}),
+        ),
+        (
+            "limitFallbackUpload",
+            serde_json::json!({"BurstBytesPerSec":2048}),
+        ),
+    ] {
+        let mut raw = base_reality_settings();
+        raw[name] = value;
+        let error = ServerConfig::try_from(vless_reality_inbound(raw))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported REALITY"));
+        assert!(!error.contains("do-not-echo"));
+    }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn method_raw_settings_and_socket_proxy_requirement_have_xray_precedence() {
+    let compile = |stream: serde_json::Value| {
+        let inbound: InboudItem = serde_json::from_value(serde_json::json!({
+            "tag":"raw","listen":"127.0.0.1","port":8443,"protocol":"vless",
+            "settings":{"decryption":"none","clients":[]},"streamSettings":stream
+        }))
+        .unwrap();
+        ServerConfig::try_from(inbound)
+    };
+    for stream in [
+        serde_json::json!({"network":"ws","method":"raw","rawSettings":{"header":{"type":"none"},"acceptProxyProtocol":true}}),
+        serde_json::json!({"network":"tcp","tcpSettings":{"acceptProxyProtocol":true}}),
+        serde_json::json!({"network":"raw","rawSettings":{"acceptProxyProtocol":false},"sockopt":{"acceptProxyProtocol":true}}),
+    ] {
+        let config = compile(stream).unwrap();
+        assert!(matches!(config.protocol, ServerProxyConfig::Vless { .. }));
+        assert!(config.tcp_socket_policy.unwrap().accept_proxy_protocol);
+    }
+    let ignored=compile(serde_json::json!({"tcpSettings":{"acceptProxyProtocol":true},"rawSettings":{}})).unwrap();
+    assert!(ignored.tcp_socket_policy.is_none());
+    assert!(
+        compile(serde_json::json!({"rawSettings":{"header":{"type":"http"}}}))
+            .is_err()
+    );
+    assert!(compile(serde_json::json!({"network":"mkcp","sockopt":{"acceptProxyProtocol":true}})).is_err());
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn vless_receiver_port_ranges_validate_before_binding() {
+    let build = |listen: &str, port: serde_json::Value| {
+        let item:InboudItem=serde_json::from_value(serde_json::json!({
+            "protocol":"vless","tag":"range","settings":{"decryption":"none","clients":[]},
+            "listen":listen,"port":port
+        })).unwrap();
+        ServerConfig::try_from(item)
+    };
+    let compiled =
+        build("localhost", serde_json::json!(" 3000-3002, 1000 , 65535, ")).unwrap();
+    let location = compiled.bind_location;
+    assert_eq!(location.address().to_string(), "localhost");
+    assert_eq!(
+        location.port_ranges().collect::<Vec<_>>(),
+        vec![(3000, 3002), (1000, 1000), (65535, 65535)]
+    );
+    assert!(location.single().is_err());
+    assert_eq!(
+        build("::1", serde_json::json!("123"))
+            .unwrap()
+            .bind_location
+            .single()
+            .unwrap()
+            .port(),
+        123
+    );
+    assert_eq!(
+        build("[::1]", serde_json::json!(443))
+            .unwrap()
+            .bind_location
+            .address(),
+        &Address::Ipv6(std::net::Ipv6Addr::LOCALHOST)
+    );
+    assert_eq!(
+        build("", serde_json::json!(443))
+            .unwrap()
+            .bind_location
+            .address(),
+        &Address::UNSPECIFIED
+    );
+    assert!(build("env:", serde_json::json!(443)).is_err());
+    assert!(build("localhost", serde_json::json!("0080-0081")).is_ok());
+    assert!(build("example.test", serde_json::json!(80)).is_err());
+    assert!(build("127.0.0.1", serde_json::json!(0)).is_err());
+    for port in [
+        "",
+        " , ",
+        "0",
+        "0080",
+        "1,0080",
+        "2-1",
+        "1-2,2",
+        "1-2,1-3",
+        "443,443",
+        "44-",
+        "20-70000",
+        "65536",
+        "1--2",
+        "env:",
+        "env:NOT=VALID",
+    ] {
+        assert!(
+            build("127.0.0.1", serde_json::json!(port)).is_err(),
+            "{port}"
+        );
+    }
+}
+
+#[test]
+fn listener_group_rejected_for_single_port_protocols() {
+    for protocol in ["dokodemo-door", "tunnel"] {
+        let item:InboudItem=serde_json::from_value(serde_json::json!({
+            "protocol":protocol,"tag":"single","listen":"127.0.0.1","port":"12000,13000"
+        })).unwrap();
+        let error =
+            ServerConfig::try_from(item).expect_err("should reject extra ports");
+        assert!(
+            error.to_string().contains("single port")
+                || error.to_string().contains("only for VLESS"),
+            "{error}"
+        );
+    }
 }

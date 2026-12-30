@@ -197,6 +197,14 @@ impl HandlerServiceImpl {
                 user.user_label
             )));
         }
+        let key = vless_inbound::lookup_key(&user.user_id)
+            .map_err(Status::invalid_argument)?;
+        if users
+            .iter()
+            .any(|existing| vless_inbound::lookup_key(&existing.user_id) == Ok(key))
+        {
+            return Err(Status::already_exists(vless_inbound::DUPLICATE_KEY));
+        }
         users.push(user);
         Ok(())
     }
@@ -213,10 +221,6 @@ impl HandlerServiceImpl {
         else {
             return Err(Status::not_found(format!("VLESS user {email} not found")));
         };
-        #[cfg(feature = "vless-reverse")]
-        if let Some(reverse) = users[index].reverse.as_ref() {
-            self.runtime.remove_reverse_portal(&reverse.tag);
-        }
         users.remove(index);
         Ok(())
     }

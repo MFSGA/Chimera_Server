@@ -44,6 +44,7 @@ pub struct RealityVisionServerStream<IO, S> {
     tcp: IO,
     session: S,
     user_uuid: [u8; 16],
+    padding: super::Padding,
     unpadder: VisionUnpadder,
     tls_state: VisionTlsState,
     read_mode: ReadMode,
@@ -72,6 +73,11 @@ where
     IO: AsyncStream,
     S: VisionSession + Unpin + Send,
 {
+    pub(super) fn with_padding(mut self, padding: super::Padding) -> Self {
+        self.padding = padding;
+        self
+    }
+
     pub fn new(
         tcp: IO,
         mut session: S,
@@ -83,6 +89,7 @@ where
             tcp,
             session,
             user_uuid,
+            padding: Default::default(),
             unpadder: VisionUnpadder::new(user_uuid),
             tls_state: VisionTlsState::default(),
             read_mode: ReadMode::Padding,
@@ -275,6 +282,8 @@ where
             &self.user_uuid,
             content,
             command,
+            self.tls_state.is_tls,
+            self.padding,
         )
     }
 
@@ -547,5 +556,64 @@ where
         (self.raw_tcp_relay_state() == RawTcpRelayState::Ready)
             .then(|| self.tcp.raw_tcp_fd())
             .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FrameSink;
+    impl VisionSession for FrameSink {
+        type Reader<'a> = io::Empty;
+        type Writer<'a> = io::Sink;
+        fn read_tls(&mut self, _: &mut dyn io::Read) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn process_new_packets(&mut self) -> io::Result<VisionIoState> {
+            unreachable!()
+        }
+        fn reader(&mut self) -> Self::Reader<'_> {
+            io::empty()
+        }
+        fn writer(&mut self) -> Self::Writer<'_> {
+            io::sink()
+        }
+        fn write_tls(&mut self, _: &mut dyn io::Write) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn wants_write(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn fragmented_downlink_uses_uplink_tls_state_for_testseed() {
+        use super::super::{Padding, vision_pad::pad_with_uuid_and_command};
+        use crate::async_stream::test_support::duplex;
+        let uuid = [11; 16];
+        for (uplink, expected) in [(&[0x16, 3, 3, 0, 1, 1], 97u16), (b"abcdef", 0)] {
+            let initial =
+                pad_with_uuid_and_command(uplink, &uuid, COMMAND_CONTINUE, false)
+                    .unwrap();
+            let (_, server) = duplex(256);
+            let mut stream =
+                RealityVisionServerStream::new(server, FrameSink, uuid, &initial)
+                    .unwrap()
+                    .with_padding(Padding([100, 1, 100, 1]));
+            for fragment in [&[0x16, 3, 3], &[0, 8, 2]] {
+                stream.tls_state.observe_downlink(fragment);
+                let start = if stream.first_write { 16 } else { 0 };
+                stream
+                    .queue_padded_write(fragment, COMMAND_CONTINUE)
+                    .unwrap();
+                let bytes = &stream.pending_write;
+                assert_eq!(
+                    u16::from_be_bytes([bytes[start + 3], bytes[start + 4]]),
+                    expected
+                );
+                stream.pending_write.clear();
+            }
+        }
     }
 }

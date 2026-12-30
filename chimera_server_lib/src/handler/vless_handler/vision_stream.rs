@@ -15,7 +15,9 @@ use super::{
     vision_unpad::{UnpadCommand, VisionUnpadder},
 };
 
-const COMMAND_CONTINUE: u8 = 0x00;
+// Non-TLS payloads such as Mux leave padding one packet before
+// Xray's shared eight-packet observation window expires.
+const PADDING_PACKETS: u8 = 7;
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 const MAX_WRITE_CONTENT_LEN: usize = 16 * 1024;
 
@@ -28,9 +30,12 @@ enum VisionReadMode {
 pub struct VisionServerStream {
     stream: Box<dyn AsyncStream>,
     user_uuid: [u8; 16],
+    padding: super::Padding,
     unpadder: VisionUnpadder,
     read_mode: VisionReadMode,
     first_write: bool,
+    padding_left: u8,
+    write_plain: bool,
     vless_response_to_send: bool,
     pending_read: BytesMut,
     pending_write: BytesMut,
@@ -50,13 +55,21 @@ impl std::fmt::Debug for VisionServerStream {
 }
 
 impl VisionServerStream {
+    pub(super) fn with_padding(mut self, padding: super::Padding) -> Self {
+        self.padding = padding;
+        self
+    }
+
     pub fn new(stream: Box<dyn AsyncStream>, user_uuid: [u8; 16]) -> Self {
         Self {
             stream,
             user_uuid,
+            padding: Default::default(),
             unpadder: VisionUnpadder::new(user_uuid),
             read_mode: VisionReadMode::Padding,
             first_write: true,
+            padding_left: PADDING_PACKETS,
+            write_plain: false,
             vless_response_to_send: true,
             pending_read: BytesMut::new(),
             pending_write: BytesMut::new(),
@@ -125,18 +138,27 @@ impl VisionServerStream {
             }
             Some(UnpadCommand::Direct) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "xtls-rprx-vision direct mode is not implemented yet",
+                "xtls-rprx-vision Direct cannot penetrate a protected carrier",
             )),
         }
     }
 
     fn queue_padded_write(&mut self, content: &[u8]) -> io::Result<()> {
+        self.padding_left = self.padding_left.saturating_sub(1);
+        let command = if self.padding_left == 0 {
+            self.write_plain = true;
+            UnpadCommand::End
+        } else {
+            UnpadCommand::Continue
+        };
         queue_padded_packet(
             &mut self.pending_write,
             &mut self.first_write,
             &self.user_uuid,
             content,
-            COMMAND_CONTINUE,
+            command as u8,
+            super::looks_like_tls_record(content),
+            self.padding,
         )
     }
 }
@@ -183,6 +205,9 @@ impl AsyncRead for VisionServerStream {
                 &this.read_buffer[..filled_len],
             )?;
 
+            if !this.pending_read.is_empty() {
+                this.padding_left = this.padding_left.saturating_sub(1);
+            }
             if drain_pending_read(&mut this.pending_read, buf) {
                 return Poll::Ready(Ok(()));
             }
@@ -217,6 +242,10 @@ impl AsyncWrite for VisionServerStream {
                 Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                 Poll::Pending => return Poll::Pending,
             }
+        }
+
+        if this.write_plain {
+            return Pin::new(&mut this.stream).poll_write(cx, buf);
         }
 
         let chunk = bounded_write_chunk(buf, MAX_WRITE_CONTENT_LEN);
@@ -281,6 +310,49 @@ mod tests {
             .expect("vision unpad should succeed");
         assert_eq!(result.content, payload);
         assert_eq!(result.command, Some(UnpadCommand::Continue));
+    }
+
+    #[cfg(feature = "vless-reverse")]
+    #[tokio::test(start_paused = true)]
+    async fn reverse_vision_flushes_active_before_any_heartbeat() {
+        use crate::handler::vless_reverse::portal::ReversePortalRegistry;
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        let registry = ReversePortalRegistry::new(["portal".to_string()]);
+        let (mut peer, physical) = crate::async_stream::test_support::duplex(2);
+        let carrier = super::VisionServerStream::new(Box::new(physical), [7; 16]);
+        let _lease = registry
+            .attach_physical("portal", Box::new(carrier))
+            .await
+            .unwrap();
+        let mut header = [0; 18];
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            peer.read_exact(&mut header),
+        )
+        .await
+        .expect("buffered control write must flush without a second packet")
+        .unwrap();
+        assert_eq!(header[..2], [0, 0]);
+        assert_eq!(header[2..], [7; 16]);
+    }
+
+    #[tokio::test]
+    async fn carrier_ends_padding_once_and_preserves_unpadded_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = crate::async_stream::test_support::duplex(16384);
+        let mut stream = super::VisionServerStream::new(Box::new(server), [3; 16]);
+        for byte in 1..=10 {
+            stream.write_all(&[byte]).await.unwrap();
+        }
+        stream.shutdown().await.unwrap();
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(&wire[..2], &[0, 0]);
+        let result = VisionUnpadder::new([3; 16]).unpad(&wire[2..]).unwrap();
+        assert_eq!(result.command, Some(UnpadCommand::End));
+        assert_eq!(result.content, (1..=10).collect::<Vec<_>>());
+        assert!(wire.ends_with(&[8, 9, 10]));
     }
 
     #[test]

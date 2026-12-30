@@ -37,6 +37,40 @@ pub struct ServerConfig {
     pub tcp_socket_policy: Option<TcpSocketPolicy>,
 }
 
+/// Both transparent modes select the same native listener option. Preserve
+/// the selected Xray mode for HandlerService inspection and resubmission.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TProxyMode {
+    #[default]
+    Off,
+    TProxy,
+    Redirect,
+}
+
+impl TProxyMode {
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    // Older serialized TcpSocketPolicy values used a transparent boolean.
+    fn deserialize_compat<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Mode {
+            Name(TProxyMode),
+            Legacy(bool),
+        }
+        Ok(match Mode::deserialize(d)? {
+            Mode::Name(mode) => mode,
+            Mode::Legacy(true) => Self::TProxy,
+            Mode::Legacy(false) => Self::Off,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct TcpSocketPolicy {
     pub congestion: String,
@@ -62,8 +96,14 @@ pub struct TcpSocketPolicy {
     pub bind_interface: Option<String>,
     #[serde(default)]
     pub mark: Option<i32>,
+    #[serde(
+        default,
+        alias = "transparent",
+        deserialize_with = "TProxyMode::deserialize_compat"
+    )]
+    pub tproxy: TProxyMode,
     #[serde(default)]
-    pub transparent: bool,
+    pub accept_proxy_protocol: bool,
     #[serde(default)]
     pub receive_original_destination: bool,
     #[serde(default)]
@@ -84,6 +124,7 @@ impl TcpSocketPolicy {
     #[allow(dead_code)] // Socket-policy consumers are selected by transport feature.
     pub(crate) fn has_tcp_only_options(&self) -> bool {
         self.has_connection_options()
+            || self.accept_proxy_protocol
             || self.fast_open.is_some()
             || self.max_seg.is_some()
             || self.multipath
@@ -411,19 +452,39 @@ impl<'de> Deserialize<'de> for SocksUserStore {
 }
 
 #[cfg(feature = "vless")]
-#[derive(Debug, Clone, Deserialize)]
-pub struct VlessFallback {
-    pub name: String,
-    pub alpn: String,
-    pub path: String,
-    pub dest: NetLocation,
-    pub xver: u8,
-}
+use super::VlessFallback;
 
 #[cfg(feature = "vless")]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct VlessReverseConfig {
     pub tag: String,
+}
+
+/// Validated inbound decryption state. Secret key material is never formatted.
+#[cfg(feature = "vless")]
+#[derive(Default, Debug, Clone, Deserialize)]
+#[serde(try_from = "String")]
+pub enum VlessDecryption {
+    #[default]
+    None,
+    #[cfg(feature = "vless-encryption")]
+    Encrypted(chimera_vless_wire::encryption::Config),
+}
+
+#[cfg(feature = "vless")]
+impl VlessDecryption {
+    pub(crate) fn is_encrypted(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[cfg(feature = "vless")]
+impl TryFrom<String> for VlessDecryption {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        super::vless_inbound::compile_decryption(Some(&text), 0, 0, 0, "", false)
+    }
 }
 
 #[cfg(feature = "vless")]
@@ -435,6 +496,8 @@ pub struct VlessUser {
     pub user_level: u32,
     #[serde(default)]
     pub flow: String,
+    #[serde(default)]
+    pub testseed: Vec<u32>,
     #[serde(default)]
     pub reverse: Option<VlessReverseConfig>,
 }
@@ -725,6 +788,8 @@ pub enum ServerProxyConfig {
     #[cfg(feature = "vless")]
     Vless {
         users: Vec<VlessUser>,
+        #[serde(default)]
+        decryption: VlessDecryption,
         #[serde(default)]
         fallbacks: Vec<VlessFallback>,
     },

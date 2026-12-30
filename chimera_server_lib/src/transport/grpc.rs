@@ -24,7 +24,6 @@ use crate::handler::reality::accept_reality_stream;
 #[cfg(feature = "tls")]
 use crate::handler::tls::build_server_config;
 use crate::{
-    address::BindLocation,
     config::server_config::{InboundSniffingConfig, ServerConfig},
     handler::tcp::{
         tcp_handler::TcpServerHandler, tcp_handler_util::create_tcp_server_handler,
@@ -35,7 +34,7 @@ use crate::{
         GrpcListenerPlan, ListenerSecurityPlan,
         tcp::{
             TcpAcceptHealth, accept_tcp_with_health, apply_tcp_socket_policy,
-            create_tcp_listener,
+            create_tcp_listeners,
         },
     },
 };
@@ -213,31 +212,47 @@ pub(crate) async fn start_grpc_server(
         protocol: inner_protocol,
         security,
     } = plan;
-    let security = prepare_grpc_security(security)?;
+    let security = Arc::new(prepare_grpc_security(security)?);
+    let require_proxy = tcp_socket_policy
+        .as_ref()
+        .is_some_and(|p| p.accept_proxy_protocol);
     let mut rules_stack = Vec::new();
     let server_handler: Arc<Box<dyn TcpServerHandler>> = Arc::new(
         create_tcp_server_handler(inner_protocol, &tag, &mut rules_stack)?,
     );
     let resolver = runtime.resolver();
     let data_plane = runtime;
-    let listen_addr = match bind_location {
-        BindLocation::Address(location) => location.to_socket_addr()?,
-    };
-    let listener =
-        create_tcp_listener(listen_addr, tcp_socket_policy.as_ref()).await?;
+    let listeners =
+        create_tcp_listeners(&bind_location, tcp_socket_policy.as_ref()).await?;
     info!(
         service = %grpc_config.service_name,
         multi_mode = grpc_config.multi_mode,
-        address = %listen_addr,
+        address = %bind_location,
         "Starting gRPC transport server"
     );
     let (tun_service_path, tun_multi_service_path) =
         grpc_service_paths(&grpc_config.service_name);
 
-    let handle = tokio::spawn(async move {
+    let trusted_x_forwarded_for = Arc::new(grpc_config.trusted_x_forwarded_for);
+    let keepalive = GrpcKeepalive {
+        idle_timeout: grpc_config.idle_timeout,
+        health_check_timeout: grpc_config.health_check_timeout,
+    };
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for (listen_addr, listener) in listeners {
+        let trusted_x_forwarded_for = trusted_x_forwarded_for.clone();
+        let tcp_socket_policy = tcp_socket_policy.clone();
+        let server_handler = server_handler.clone();
+        let data_plane = data_plane.clone();
+        let resolver = resolver.clone();
+        let sniffing = sniffing.clone();
+        let security = security.clone();
+        let tun_service_path = tun_service_path.clone();
+        let tun_multi_service_path = tun_multi_service_path.clone();
+        tasks.push(tokio::spawn(async move {
         let mut accept_health = TcpAcceptHealth::default();
         loop {
-            let (stream, peer_addr) = match accept_tcp_with_health(
+            let (mut stream, peer_addr) = match accept_tcp_with_health(
                 &listener,
                 &mut accept_health,
                 "grpc_transport",
@@ -268,42 +283,52 @@ pub(crate) async fn start_grpc_server(
             };
             let tun_service_path = tun_service_path.clone();
             let tun_multi_service_path = tun_multi_service_path.clone();
-            let keepalive = GrpcKeepalive {
-                idle_timeout: grpc_config.idle_timeout,
-                health_check_timeout: grpc_config.health_check_timeout,
-            };
-            let trusted_x_forwarded_for =
-                Arc::new(grpc_config.trusted_x_forwarded_for.clone());
+            let trusted_x_forwarded_for = trusted_x_forwarded_for.clone();
             let server_handler = server_handler.clone();
             let resolver = resolver.clone();
-            let runtime = data_plane.clone();
-            let connection_runtime = runtime.clone();
+            let connection_runtime = data_plane.clone();
             let sniffing = sniffing.clone();
-            match &security {
-                GrpcSecurity::Plain => {
-                    runtime.spawn_inbound_connection(serve_grpc_connection(
-                        stream,
-                        GrpcConnectionContext {
-                            peer_addr,
-                            local_addr,
-                            setup_deadline: Instant::now()
-                                + GRPC_CONNECTION_SETUP_TIMEOUT,
-                            trusted_x_forwarded_for,
-                            sniffing,
-                        },
-                        (tun_service_path, tun_multi_service_path),
-                        keepalive,
-                        server_handler,
-                        resolver,
-                        connection_runtime,
-                    ));
-                }
-                #[cfg(feature = "tls")]
-                GrpcSecurity::Tls(server_config) => {
-                    let acceptor = TlsAcceptor::from(server_config.clone());
-                    runtime.spawn_inbound_connection(async move {
-                        let setup_deadline =
-                            Instant::now() + GRPC_CONNECTION_SETUP_TIMEOUT;
+            let security = security.clone();
+            data_plane.spawn_inbound_connection(async move {
+                let (peer_addr, local_addr) = if require_proxy {
+                    let Some(peer) = super::tcp::proxy_endpoints(
+                        &mut stream,
+                        peer_addr,
+                        local_addr,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    peer
+                } else {
+                    (peer_addr, local_addr)
+                };
+                let setup_deadline = Instant::now() + GRPC_CONNECTION_SETUP_TIMEOUT;
+                let context = GrpcConnectionContext {
+                    peer_addr,
+                    local_addr,
+                    setup_deadline,
+                    trusted_x_forwarded_for,
+                    sniffing,
+                };
+                let paths = (tun_service_path, tun_multi_service_path);
+                match security.as_ref() {
+                    GrpcSecurity::Plain => {
+                        serve_grpc_connection(
+                            stream,
+                            context,
+                            paths,
+                            keepalive,
+                            server_handler,
+                            resolver,
+                            connection_runtime,
+                        )
+                        .await
+                    }
+                    #[cfg(feature = "tls")]
+                    GrpcSecurity::Tls(config) => {
+                        let acceptor = TlsAcceptor::from(config.clone());
                         match tokio::time::timeout_at(
                             setup_deadline,
                             acceptor.accept(stream),
@@ -313,69 +338,51 @@ pub(crate) async fn start_grpc_server(
                             Ok(Ok(stream)) => {
                                 serve_grpc_connection(
                                     stream,
-                                    GrpcConnectionContext {
-                                        peer_addr,
-                                        local_addr,
-                                        setup_deadline,
-                                        trusted_x_forwarded_for,
-                                        sniffing,
-                                    },
-                                    (tun_service_path, tun_multi_service_path),
+                                    context,
+                                    paths,
                                     keepalive,
                                     server_handler,
                                     resolver,
                                     connection_runtime,
                                 )
-                                .await;
+                                .await
                             }
                             Ok(Err(error)) => {
-                                debug!("gRPC TLS handshake failed: {error}");
+                                debug!("gRPC TLS handshake failed: {error}")
                             }
-                            Err(_) => {
-                                debug!("gRPC TLS handshake timed out");
-                            }
+                            Err(_) => debug!("gRPC TLS handshake timed out"),
                         }
-                    });
-                }
-                #[cfg(feature = "reality")]
-                GrpcSecurity::Reality(reality_config) => {
-                    let reality_config = reality_config.clone();
-                    runtime.spawn_inbound_connection(async move {
-                        match accept_reality_stream(
-                            Box::new(stream),
-                            &reality_config,
-                        )
-                        .await
-                        {
+                    }
+                    #[cfg(feature = "reality")]
+                    GrpcSecurity::Reality(config) => {
+                        match accept_reality_stream(Box::new(stream), config).await {
                             Ok(stream) => {
                                 serve_grpc_connection(
                                     stream,
                                     GrpcConnectionContext {
-                                        peer_addr,
-                                        local_addr,
                                         setup_deadline: Instant::now()
                                             + GRPC_CONNECTION_SETUP_TIMEOUT,
-                                        trusted_x_forwarded_for,
-                                        sniffing,
+                                        ..context
                                     },
-                                    (tun_service_path, tun_multi_service_path),
+                                    paths,
                                     keepalive,
                                     server_handler,
                                     resolver,
                                     connection_runtime,
                                 )
-                                .await;
+                                .await
                             }
                             Err(error) => {
-                                debug!("gRPC REALITY handshake failed: {error}");
+                                debug!("gRPC REALITY handshake failed: {error}")
                             }
                         }
-                    });
+                    }
                 }
-            }
+            });
         }
-    });
-    Ok(vec![handle])
+    }));
+    }
+    Ok(tasks)
 }
 
 fn prepare_grpc_security(

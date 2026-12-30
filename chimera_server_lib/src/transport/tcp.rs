@@ -159,47 +159,129 @@ pub(crate) async fn accept_tcp_with_health(
     }
 }
 
+/// Xray wraps the system listener with go-proxyproto (v0.16.0). Its
+/// default ten-second deadline is independent of the HTTP request deadline.
+/// Always run inside the accepted connection's owner, never in the accept loop.
+pub(super) async fn proxy_endpoints(
+    stream: &mut tokio::net::TcpStream,
+    peer: SocketAddr,
+    local: SocketAddr,
+) -> Option<(SocketAddr, SocketAddr)> {
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::handler::proxy_protocol::read_proxy_endpoints(stream),
+    )
+    .await
+    {
+        Ok(Ok(reported)) => {
+            Some(reported.map_or((peer, local), |e| (e.source, e.destination)))
+        }
+        Ok(Err(error)) => {
+            tracing::debug!(%peer,kind=?error.kind(),"rejected missing or invalid PROXY header");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(%peer,"PROXY header deadline exceeded");
+            None
+        }
+    }
+}
+
+/// Move the legacy per-transport flag into the physical listener. Keep the
+/// original compiled config intact for queries. Clearing the handler copy
+/// prevents a second read from the decrypted stream.
+fn take_proxy_requirement(
+    protocol: &mut crate::config::server_config::ServerProxyConfig,
+) -> bool {
+    #[cfg(any(feature = "tls", feature = "httpupgrade", feature = "ws"))]
+    use crate::config::server_config::ServerProxyConfig;
+    match protocol {
+        #[cfg(feature = "tls")]
+        ServerProxyConfig::Tls(config) => take_proxy_requirement(&mut config.inner),
+        #[cfg(feature = "httpupgrade")]
+        ServerProxyConfig::HttpUpgrade(config) => {
+            std::mem::take(&mut config.accept_proxy_protocol)
+        }
+        #[cfg(feature = "ws")]
+        ServerProxyConfig::Websocket { targets } => {
+            use crate::util::option::OneOrSome;
+            let targets = match targets.as_mut() {
+                OneOrSome::One(target) => std::slice::from_mut(target),
+                OneOrSome::Some(targets) => targets.as_mut_slice(),
+            };
+            let mut required = false;
+            for target in targets {
+                required |= std::mem::take(&mut target.accept_proxy_protocol);
+            }
+            required
+        }
+        _ => false,
+    }
+}
+
 pub(crate) async fn start_tcp_server(
     config: ServerConfig,
     runtime: DataPlaneRuntime,
-) -> std::io::Result<Option<JoinHandle<()>>> {
+) -> std::io::Result<Vec<JoinHandle<()>>> {
+    Ok(prepare_tcp_server(config, runtime)
+        .await?
+        .into_iter()
+        .map(tokio::spawn)
+        .collect())
+}
+
+/// Return owned accept loops. The managed path supervises each loop. A
+/// standalone handle instead owns their futures directly so joining it after
+/// abort also guarantees every listener socket has been dropped.
+pub(crate) async fn prepare_tcp_server(
+    config: ServerConfig,
+    runtime: DataPlaneRuntime,
+) -> std::io::Result<Vec<impl std::future::Future<Output = ()> + Send + 'static>> {
     let ServerConfig {
         tag,
         bind_location,
-        protocol,
+        mut protocol,
         sniffing,
-        tcp_socket_policy,
+        mut tcp_socket_policy,
         ..
     } = config;
 
     tracing::info!("Starting {} TCP server at {}", &protocol, &bind_location);
 
+    if take_proxy_requirement(&mut protocol) {
+        tcp_socket_policy
+            .get_or_insert_default()
+            .accept_proxy_protocol = true;
+    }
     let mut rules_stack = vec![];
 
     let tcp_handler: Arc<Box<dyn TcpServerHandler>> =
         Arc::new(create_tcp_server_handler(protocol, &tag, &mut rules_stack)?);
     tracing::debug!("TCP handler: {:?}", tcp_handler);
 
-    let listener = match bind_location {
-        BindLocation::Address(a) => {
-            let socket_addr = a.to_socket_addr()?;
-            create_tcp_listener(socket_addr, tcp_socket_policy.as_ref()).await?
-        }
-    };
-
-    Ok(Some(tokio::spawn(async move {
-        if let Err(err) = run_tcp_server(
-            listener,
-            tcp_handler,
-            runtime,
-            sniffing,
-            tcp_socket_policy,
-        )
-        .await
-        {
-            error!("TCP server stopped with error: {}", err);
-        }
-    })))
+    let listeners =
+        create_tcp_listeners(&bind_location, tcp_socket_policy.as_ref()).await?;
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for (_, listener) in listeners {
+        let tcp_handler = tcp_handler.clone();
+        let runtime = runtime.clone();
+        let sniffing = sniffing.clone();
+        let tcp_socket_policy = tcp_socket_policy.clone();
+        tasks.push(async move {
+            if let Err(err) = run_tcp_server(
+                listener,
+                tcp_handler,
+                runtime,
+                sniffing,
+                tcp_socket_policy,
+            )
+            .await
+            {
+                error!("TCP server stopped with error: {}", err);
+            }
+        });
+    }
+    Ok(tasks)
 }
 
 async fn run_tcp_server(
@@ -211,10 +293,13 @@ async fn run_tcp_server(
 ) -> std::io::Result<()> {
     let resolver = runtime.resolver();
     let listener_addr = listener.local_addr()?;
+    let require_proxy = tcp_socket_policy
+        .as_ref()
+        .is_some_and(|p| p.accept_proxy_protocol);
 
     let mut accept_health = TcpAcceptHealth::default();
     loop {
-        let (stream, addr) =
+        let (mut stream, addr) =
             accept_tcp_with_health(&listener, &mut accept_health, "tcp").await?;
         if let Err(e) = stream.set_nodelay(true) {
             error!("Failed to set TCP nodelay: {}", e);
@@ -238,7 +323,7 @@ async fn run_tcp_server(
         let sniffing = sniffing.clone();
 
         runtime.spawn_inbound_connection(async move {
-            let connection_context = match tcp_server_connection_context(
+            let mut connection_context = match tcp_server_connection_context(
                 &stream,
                 cloned_handler.as_ref().as_ref(),
             ) {
@@ -258,6 +343,19 @@ async fn run_tcp_server(
                     );
                     return;
                 }
+            };
+            let addr = if require_proxy {
+                let local = connection_context.local_addr.unwrap_or(listener_addr);
+                let Some((peer, local)) =
+                    proxy_endpoints(&mut stream, addr, local).await
+                else {
+                    return;
+                };
+                connection_context.peer_addr = Some(peer);
+                connection_context.local_addr = Some(local);
+                peer
+            } else {
+                addr
             };
             if let Err(e) = process_stream_with_context(
                 stream,
@@ -282,10 +380,33 @@ async fn run_tcp_server(
     }
 }
 
-pub(crate) async fn create_tcp_listener(
+/// Bind the entire group before any socket starts listening. A failure in
+/// either phase drops all prepared sockets before a task can accept traffic.
+pub(crate) async fn create_tcp_listeners(
+    location: &BindLocation,
+    policy: Option<&TcpSocketPolicy>,
+) -> std::io::Result<Vec<(SocketAddr, tokio::net::TcpListener)>> {
+    let sockets = super::listen_addresses(location)
+        .await?
+        .map(|addr| {
+            bind_tcp_socket(addr, policy).inspect_err(|error| {
+                error!(listener = %addr, %error, "failed to bind inbound TCP listener");
+            })
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    sockets
+        .into_iter()
+        .map(|socket| {
+            let listener = socket.listen(1024)?;
+            Ok((listener.local_addr()?, listener))
+        })
+        .collect()
+}
+
+fn bind_tcp_socket(
     bind_addr: SocketAddr,
     policy: Option<&TcpSocketPolicy>,
-) -> std::io::Result<tokio::net::TcpListener> {
+) -> std::io::Result<tokio::net::TcpSocket> {
     let bind_interface = policy.and_then(|policy| policy.bind_interface.clone());
     let multipath = policy.is_some_and(|policy| policy.multipath);
     let socket = crate::util::socket::new_xray_tcp_listener_socket(
@@ -309,7 +430,7 @@ pub(crate) async fn create_tcp_listener(
         if let Some(mark) = policy.mark {
             crate::util::socket::configure_socket_mark(fd, mark)?;
         }
-        if policy.transparent {
+        if policy.tproxy.enabled() {
             crate::util::socket::configure_ip_transparent(fd)?;
         }
         if let Some(value) = policy.fast_open {
@@ -329,7 +450,7 @@ pub(crate) async fn create_tcp_listener(
     if policy.is_some_and(|policy| {
         policy.ipv6_only
             || policy.mark.is_some()
-            || policy.transparent
+            || policy.tproxy.enabled()
             || policy.fast_open.is_some()
             || policy.max_seg.is_some()
             || !policy.custom_sockopt.is_empty()
@@ -341,7 +462,7 @@ pub(crate) async fn create_tcp_listener(
     }
 
     socket.bind(bind_addr)?;
-    socket.listen(1024)
+    Ok(socket)
 }
 
 #[cfg(target_os = "linux")]

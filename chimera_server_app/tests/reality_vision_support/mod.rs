@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[path = "../vless_support/ipv6.rs"]
+mod ipv6;
 #[path = "../tls_test_support/mod.rs"]
 mod tls_test_support;
 
@@ -267,6 +269,7 @@ pub async fn start_vision_harness(
     write_json(
         &chimera_config_path,
         json!({
+            "dns": {"hosts": {"vision-target.example.test": target.ip().to_string()}},
             "inbounds": [{
                 "listen": "127.0.0.1",
                 "port": chimera_port,
@@ -779,7 +782,10 @@ pub fn start_tcp_echo_server() -> SocketAddr {
 }
 
 pub fn try_start_tcp_echo_server_v6() -> Option<SocketAddr> {
-    start_tcp_echo_server_on(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).ok()
+    ipv6::loopback(start_tcp_echo_server_on(SocketAddr::from((
+        Ipv6Addr::LOCALHOST,
+        0,
+    ))))
 }
 
 fn start_tcp_echo_server_on(bind_addr: SocketAddr) -> io::Result<SocketAddr> {
@@ -875,31 +881,7 @@ pub async fn start_tls_echo_server() -> SocketAddr {
 
 async fn start_tls13_dest() -> (SocketAddr, Arc<AtomicUsize>) {
     install_rustls_provider();
-    let acceptor =
-        TlsAcceptor::from(Arc::new(tls_test_support::reality_destination_config()));
-    let listener = TokioTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind REALITY TLS 1.3 destination");
-    let addr = listener.local_addr().expect("REALITY destination address");
-    let accepts = Arc::new(AtomicUsize::new(0));
-    let accepts_task = accepts.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            accepts_task.fetch_add(1, Ordering::SeqCst);
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let Ok(mut tls) = acceptor.accept(stream).await else {
-                    return;
-                };
-                let mut byte = [0u8; 1];
-                let _ = tls.read(&mut byte).await;
-            });
-        }
-    });
-    (addr, accepts)
+    tls_test_support::start_reality_destination().await
 }
 
 pub fn assert_socks5_echo(

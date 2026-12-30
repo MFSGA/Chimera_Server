@@ -23,6 +23,9 @@ pub(crate) enum SessionUdpSender {
     Global {
         sender: mpsc::Sender<GlobalUdpPayload>,
         attachment_token: u64,
+        // Only the first payload of a NEW reusing a global backend is
+        // eligible for a retry, as in Xray multiplex/xudp.go.
+        retry_first: bool,
     },
 }
 
@@ -74,6 +77,7 @@ impl SessionUdpSender {
             Self::Global {
                 sender,
                 attachment_token,
+                ..
             } => {
                 let (payload, retry_payload) =
                     if payload.len() >= GLOBAL_UDP_SHARED_PAYLOAD_THRESHOLD {
@@ -119,7 +123,7 @@ pub(crate) struct LocalSessionUdpTask {
 impl LocalSessionUdpTask {
     async fn stop(mut self) {
         self.cancellation.cancel();
-        if let Some(join) = self.join.take() {
+        if let Some(join) = self.join.as_mut() {
             let _ = join.await;
         }
     }
@@ -135,6 +139,7 @@ impl Drop for LocalSessionUdpTask {
 }
 
 pub(crate) struct SessionUdpWorker {
+    pub(crate) binding: Option<GlobalBinding>,
     pub(crate) key: TargetedUdpSessionKey,
     pub(crate) route_target: NetLocation,
     pub(crate) global_id: Option<[u8; 8]>,
@@ -150,6 +155,7 @@ pub(crate) enum SessionUdpWorkerPlan {
 }
 
 pub(crate) struct SessionUdpWorkerStart {
+    pub(crate) carrier_control: Arc<CarrierControl>,
     pub(crate) key: TargetedUdpSessionKey,
     pub(crate) route_target: NetLocation,
     pub(crate) response_sender: mpsc::Sender<SessionUdpEvent>,
@@ -184,6 +190,7 @@ pub(crate) struct VlessSessionUdpWorkerStart {
 
 #[cfg(feature = "vless-reverse")]
 pub(crate) struct ReverseSessionUdpWorkerStart {
+    pub(crate) carrier_control: Arc<CarrierControl>,
     pub(crate) key: TargetedUdpSessionKey,
     pub(crate) response_sender: mpsc::Sender<SessionUdpEvent>,
     pub(crate) traffic_context: Option<TrafficContext>,
@@ -253,22 +260,58 @@ pub(crate) fn plan_session_generation(
     Ok((next_generation, following_generation))
 }
 
+// Do not detach then unconditionally reattach the same GlobalID. A
+// concurrent NEW may already have moved it to a different carrier.
+async fn prepare_replacement(
+    sessions: &mut HashMap<u16, SessionUdpWorker>,
+    id: u16,
+    global_id: Option<[u8; 8]>,
+) -> Option<u64> {
+    if let Some(previous) = sessions.get(&id)
+        && global_id.is_some()
+        && previous.global_id == global_id
+        && let SessionUdpSender::Global {
+            attachment_token, ..
+        } = previous.sender
+    {
+        return Some(attachment_token);
+    }
+    terminate_session_udp_worker(sessions, id).await;
+    None
+}
+
+fn install_worker(
+    sessions: &mut HashMap<u16, SessionUdpWorker>,
+    session_id: u16,
+    mut worker: SessionUdpWorker,
+) -> SessionUdpSender {
+    let first = worker.sender.clone();
+    if let SessionUdpSender::Global { retry_first, .. } = &mut worker.sender {
+        *retry_first = false;
+    }
+    sessions.insert(session_id, worker);
+    first
+}
+
 pub(crate) async fn replace_session_udp_worker(
     sessions: &mut HashMap<u16, SessionUdpWorker>,
     session_id: u16,
     next_generation: &mut u64,
     start: SessionUdpWorkerStart,
 ) -> std::io::Result<SessionUdpSender> {
-    terminate_session_udp_worker(sessions, session_id).await;
+    let expected_token =
+        prepare_replacement(sessions, session_id, start.global_id).await;
     let (generation, following_generation) =
         plan_session_generation(*next_generation)?;
     *next_generation = following_generation;
-    let worker =
-        start_session_udp_session_with_route_target(session_id, generation, start)
-            .await?;
-    let sender = worker.sender.clone();
-    sessions.insert(session_id, worker);
-    Ok(sender)
+    let worker = start_session_udp_session_with_route_target(
+        session_id,
+        generation,
+        expected_token,
+        start,
+    )
+    .await?;
+    Ok(install_worker(sessions, session_id, worker))
 }
 
 #[cfg(feature = "trojan")]
@@ -313,13 +356,16 @@ pub(crate) async fn replace_reverse_session_udp_worker(
     next_generation: &mut u64,
     start: ReverseSessionUdpWorkerStart,
 ) -> std::io::Result<SessionUdpSender> {
-    terminate_session_udp_worker(sessions, session_id).await;
+    let expected_token =
+        prepare_replacement(sessions, session_id, start.global_id).await;
     let (generation, following_generation) =
         plan_session_generation(*next_generation)?;
     *next_generation = following_generation;
     let worker = if let Some(global_id) = start.global_id {
         let route_target = start.target.clone();
         attach_global_session_udp_session(GlobalSessionUdpAttachStart {
+            expected_token,
+            carrier_control: start.carrier_control,
             global_id,
             session_id,
             generation,
@@ -339,9 +385,7 @@ pub(crate) async fn replace_reverse_session_udp_worker(
     } else {
         start_reverse_session_udp_session(session_id, generation, start)?
     };
-    let sender = worker.sender.clone();
-    sessions.insert(session_id, worker);
-    Ok(sender)
+    Ok(install_worker(sessions, session_id, worker))
 }
 
 pub(crate) async fn resolve_session_udp_location(
@@ -369,7 +413,7 @@ pub(crate) async fn terminate_session_udp_worker(
     sessions: &mut HashMap<u16, SessionUdpWorker>,
     session_id: u16,
 ) {
-    let Some(worker) = sessions.remove(&session_id) else {
+    let Some(mut worker) = sessions.remove(&session_id) else {
         return;
     };
     if let Some(task) = worker.task {
@@ -383,6 +427,9 @@ pub(crate) async fn terminate_session_udp_worker(
     ) = (worker.global_id, worker.sender)
     {
         terminate_global_udp_worker(global_id, attachment_token).await;
+        if let Some(binding) = &mut worker.binding {
+            binding.disarm();
+        }
     }
 }
 
@@ -395,7 +442,7 @@ pub(crate) async fn expire_session_udp_worker(
     }
 }
 
-pub(crate) async fn detach_session_udp_worker(worker: SessionUdpWorker) {
+pub(crate) async fn detach_session_udp_worker(mut worker: SessionUdpWorker) {
     if let Some(task) = worker.task {
         stop_local_session_udp_task(task).await;
     }
@@ -407,6 +454,9 @@ pub(crate) async fn detach_session_udp_worker(worker: SessionUdpWorker) {
     ) = (worker.global_id, worker.sender)
     {
         detach_global_udp_worker(global_id, attachment_token).await;
+        if let Some(binding) = &mut worker.binding {
+            binding.disarm();
+        }
     }
 }
 
@@ -446,7 +496,9 @@ pub(crate) async fn start_session_udp_session(
     start_session_udp_session_with_route_target(
         session_id,
         generation,
+        None,
         SessionUdpWorkerStart {
+            carrier_control: Default::default(),
             key,
             route_target,
             response_sender,
@@ -461,11 +513,14 @@ pub(crate) async fn start_session_udp_session(
 async fn start_session_udp_session_with_route_target(
     session_id: u16,
     generation: u64,
+    expected_token: Option<u64>,
     start: SessionUdpWorkerStart,
 ) -> std::io::Result<SessionUdpWorker> {
     match start.global_id {
         Some(global_id) => {
             attach_global_session_udp_session(GlobalSessionUdpAttachStart {
+                expected_token,
+                carrier_control: start.carrier_control,
                 global_id,
                 session_id,
                 generation,
@@ -573,6 +628,7 @@ async fn start_vless_session_udp_session(
     }));
 
     Ok(SessionUdpWorker {
+        binding: None,
         key: worker_key,
         route_target,
         global_id: None,
@@ -687,6 +743,7 @@ fn start_reverse_session_udp_session(
     }));
 
     Ok(SessionUdpWorker {
+        binding: None,
         key: worker_key,
         route_target,
         global_id: None,
@@ -806,6 +863,7 @@ async fn start_local_session_udp_session(
     }));
 
     Ok(SessionUdpWorker {
+        binding: None,
         key: worker_key,
         route_target,
         global_id: None,
@@ -827,6 +885,8 @@ async fn start_trojan_session_udp_session(
 ) -> std::io::Result<SessionUdpWorker> {
     if let Some(global_id) = start.global_id {
         return attach_global_session_udp_session(GlobalSessionUdpAttachStart {
+            expected_token: None,
+            carrier_control: Default::default(),
             global_id,
             session_id,
             generation,
@@ -951,6 +1011,7 @@ async fn start_trojan_session_udp_session(
     }));
 
     Ok(SessionUdpWorker {
+        binding: None,
         key: worker_key,
         route_target,
         global_id: None,

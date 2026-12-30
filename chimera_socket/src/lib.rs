@@ -33,6 +33,11 @@ pub fn new_xray_tcp_listener_socket(
     multipath: bool,
 ) -> std::io::Result<tokio::net::TcpSocket> {
     let socket = new_tcp_socket_with_mptcp(bind_interface, is_ipv6, multipath)?;
+    // Like Tokio's Unix TcpListener and Go's listener, allow an immediate
+    // restart after server-initiated close leaves accepted sockets in TIME_WAIT.
+    // SO_REUSEADDR has different semantics on Windows.
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
     #[cfg(any(
         target_os = "android",
         target_os = "freebsd",
@@ -590,6 +595,8 @@ mod portable_tests {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let tcp = new_xray_tcp_listener_socket(None, false, false)
             .expect("create TCP listener socket");
+        #[cfg(unix)]
+        assert!(tcp.reuseaddr().expect("TCP address reuse"));
         tcp.bind(address).expect("bind TCP listener socket");
         let listener = tcp.listen(16).expect("listen on TCP socket");
         assert_ne!(listener.local_addr().expect("TCP local address").port(), 0);

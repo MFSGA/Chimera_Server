@@ -5,8 +5,10 @@ impl HandlerServiceImpl {
         &self,
         outbound: proto::xray::core::OutboundHandlerConfig,
     ) -> Result<OutboundSummary, Status> {
-        if outbound.tag.trim().is_empty() {
-            return Err(Status::invalid_argument("outbound tag is required"));
+        if !outbound.tag.is_empty() && outbound.tag.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "outbound tag cannot be whitespace",
+            ));
         }
         let proxy_settings = outbound.proxy_settings.as_ref().ok_or_else(|| {
             Status::invalid_argument("outbound.proxy_settings is required")
@@ -213,10 +215,23 @@ impl HandlerServiceImpl {
             }
         };
         if protocol == "freedom" {
-            if outbound.sender_settings.is_some() {
-                return Err(Status::unimplemented(
-                    "freedom outbound sender_settings are not implemented",
-                ));
+            if let Some(sender) = &outbound.sender_settings {
+                // Xray's JSON builder emits a typed empty SenderConfig for
+                // plain Freedom. Comparing the bytes prevents prost from
+                // discarding unknown options and silently accepting them.
+                if !matches!(
+                    Self::parse_typed_message_type(sender),
+                    TYPE_APP_SENDER_CONFIG | TYPE_APP_SENDER_CONFIG_V2RAY
+                ) {
+                    return Err(Status::invalid_argument(
+                        "freedom outbound requires SenderConfig",
+                    ));
+                }
+                if !sender.value.is_empty() {
+                    return Err(Status::unimplemented(
+                        "non-default freedom sender settings are not implemented",
+                    ));
+                }
             }
             crate::outbound::validate_freedom_outbound_settings(&OutboundSummary {
                 tag: outbound.tag.clone(),
@@ -275,24 +290,88 @@ impl HandlerServiceImpl {
     fn encode_receiver_settings(
         &self,
         inbound: &ServerConfig,
-        stream_settings: Option<StreamConfigPayload>,
-    ) -> proto::xray::common::serial::TypedMessage {
-        let (address, port) = match &inbound.bind_location {
-            BindLocation::Address(location) => location.components(),
-        };
-        Self::typed_message(
+        mut stream_settings: Option<StreamConfigPayload>,
+    ) -> Result<proto::xray::common::serial::TypedMessage, Status> {
+        let address = inbound.bind_location.address();
+        if let crate::config::Transport::Mkcp(config) = &inbound.transport {
+            stream_settings.get_or_insert_default().set_transport(
+                "mkcp",
+                Self::typed_message(
+                    "xray.transport.internet.kcp.Config",
+                    KcpConfigPayload {
+                        mtu: config.mtu,
+                        tti: config.tti,
+                        uplink_capacity: config.uplink_capacity,
+                        downlink_capacity: config.downlink_capacity,
+                        cwnd_multiplier: config.cwnd_multiplier,
+                        max_sending_window: config.max_sending_window,
+                    },
+                ),
+                &[],
+            );
+        }
+        if let Some(policy) = &inbound.tcp_socket_policy {
+            let stream =
+                stream_settings.get_or_insert_with(StreamConfigPayload::raw);
+            let socket = stream.socket_settings.get_or_insert_default();
+            socket.tfo = match policy.fast_open {
+                Some(0) => -1,
+                other => other.unwrap_or_default(),
+            };
+            socket.tcp_keep_alive_idle = policy.keep_alive_idle;
+            socket.tcp_keep_alive_interval = policy.keep_alive_interval;
+            socket.tcp_user_timeout = policy.user_timeout_ms.unwrap_or_default();
+            socket.tcp_congestion = policy.congestion.clone();
+            socket.tcp_window_clamp = policy.window_clamp.unwrap_or_default();
+            socket.tcp_max_seg = policy.max_seg.unwrap_or_default();
+            socket.tcp_mptcp = policy.multipath;
+            socket.v6only = policy.ipv6_only;
+            socket.interface = policy.bind_interface.clone().unwrap_or_default();
+            socket.mark = policy.mark.unwrap_or_default();
+            use crate::config::server_config::TProxyMode;
+            socket.tproxy = match policy.tproxy {
+                TProxyMode::Off => 0,
+                TProxyMode::TProxy => 1,
+                TProxyMode::Redirect => 2,
+            };
+            socket.accept_proxy_protocol = policy.accept_proxy_protocol;
+            socket.receive_original_dest_address =
+                policy.receive_original_destination;
+            socket.custom_sockopt = policy
+                .custom_sockopt
+                .iter()
+                .map(|opt| CustomSockoptPayload {
+                    system: opt.system.clone(),
+                    network: opt.network.clone(),
+                    level: opt.level.clone(),
+                    opt: opt.opt.clone(),
+                    value: opt.value.clone(),
+                    value_type: opt.value_type.clone(),
+                })
+                .collect();
+        }
+        let sniffing = inbound.sniffing.as_ref()
+            .map(crate::config::server_config::sniffing_wire::SniffingPayload::from_compiled)
+            .transpose().map_err(|_|Status::failed_precondition("cannot encode sniffing exclusions"))?;
+        Ok(Self::typed_message(
             TYPE_APP_RECEIVER_CONFIG,
             ReceiverConfigPayload {
                 port_list: Some(PortListPayload {
-                    range: vec![PortRangePayload {
-                        from: u32::from(port),
-                        to: u32::from(port),
-                    }],
+                    range: inbound
+                        .bind_location
+                        .port_ranges()
+                        .map(|(from, to)| PortRangePayload {
+                            from: u32::from(from),
+                            to: u32::from(to),
+                        })
+                        .collect(),
                 }),
                 listen: Self::encode_address(address),
                 stream_settings,
+                sniffing,
+                ..Default::default()
             },
-        )
+        ))
     }
 
     fn encode_user_manager_protocol(
@@ -301,16 +380,38 @@ impl HandlerServiceImpl {
     ) -> Option<proto::xray::common::serial::TypedMessage> {
         match protocol {
             #[cfg(feature = "vless")]
-            ServerProxyConfig::Vless { users, .. } => {
+            ServerProxyConfig::Vless {
+                users,
+                fallbacks,
+                decryption,
+            } => {
+                use crate::config::server_config::VlessFallbackTarget;
+                let fallbacks = fallbacks
+                    .iter()
+                    .map(|f| VlessFallbackPayload {
+                        name: f.name.clone(),
+                        alpn: f.alpn.clone(),
+                        path: f.path.clone(),
+                        kind: match &f.dest {
+                            VlessFallbackTarget::Tcp(_) => "tcp",
+                            #[cfg(unix)]
+                            VlessFallbackTarget::Unix { .. } => "unix",
+                        }
+                        .into(),
+                        dest: f.dest.to_string(),
+                        xver: u64::from(f.xver),
+                    })
+                    .collect();
                 let clients = users
                     .iter()
                     .map(|user| proto::xray::common::protocol::User {
-                        level: 0,
+                        level: user.user_level,
                         email: user.user_label.clone(),
                         account: Some(Self::typed_message(
                             TYPE_PROXY_VLESS_ACCOUNT,
                             VlessAccountWirePayload {
                                 id: user.user_id.clone(),
+                                testseed: user.testseed.clone(),
                                 flow: user.flow.clone(),
                                 reverse: user.reverse.as_ref().map(|reverse| {
                                     VlessReversePayload {
@@ -327,6 +428,14 @@ impl HandlerServiceImpl {
                     TYPE_PROXY_VLESS_INBOUND_CONFIG,
                     VlessInboundConfigPayload {
                         clients,
+                        fallbacks,
+                        // An omitted string means plain VLESS for older panels.
+                        // A redacted secret must fail closed if resubmitted.
+                        decryption: if decryption.is_encrypted() {
+                            "[redacted]".into()
+                        } else {
+                            "none".into()
+                        },
                         ..Default::default()
                     },
                 ))
@@ -442,16 +551,16 @@ impl HandlerServiceImpl {
     pub(super) fn encode_inbound_config(
         &self,
         inbound: &ServerConfig,
-    ) -> proto::xray::core::InboundHandlerConfig {
+    ) -> Result<proto::xray::core::InboundHandlerConfig, Status> {
         let (stream_settings, proxy_settings) =
             self.encode_inbound_protocol_layers(&inbound.protocol);
-        proto::xray::core::InboundHandlerConfig {
+        Ok(proto::xray::core::InboundHandlerConfig {
             tag: inbound.tag.clone(),
             receiver_settings: Some(
-                self.encode_receiver_settings(inbound, stream_settings),
+                self.encode_receiver_settings(inbound, stream_settings)?,
             ),
             proxy_settings,
-        }
+        })
     }
 
     fn encode_xhttp_config(
@@ -590,56 +699,92 @@ impl HandlerServiceImpl {
                 );
                 let (mut stream_settings, proxy_settings) =
                     self.encode_inbound_protocol_layers(&target.protocol);
-                let settings =
-                    stream_settings.get_or_insert_with(|| StreamConfigPayload {
-                        protocol_name: "websocket".to_string(),
-                        transport_settings: Vec::new(),
-                        security_type: String::new(),
-                        security_settings: Vec::new(),
-                        quic_params: None,
-                    });
-                settings.protocol_name = "websocket".to_string();
-                settings.transport_settings.push(TransportConfigPayload {
-                    settings: Some(websocket),
-                    protocol_name: "websocket".to_string(),
-                });
+                stream_settings.get_or_insert_default().set_transport(
+                    "websocket",
+                    websocket,
+                    &target.trusted_x_forwarded_for,
+                );
                 (stream_settings, proxy_settings)
+            }
+            #[cfg(feature = "grpc_transport")]
+            ServerProxyConfig::Grpc(config) => {
+                let (mut stream, proxy) =
+                    self.encode_inbound_protocol_layers(&config.inner);
+                stream.get_or_insert_default().set_transport(
+                    "grpc",
+                    Self::typed_message(
+                        TYPE_TRANSPORT_GRPC_CONFIG,
+                        GrpcConfigPayload {
+                            service_name: config.service_name.clone(),
+                            multi_mode: config.multi_mode,
+                            idle_timeout: config.idle_timeout.min(i32::MAX as u32)
+                                as i32,
+                            health_check_timeout: config
+                                .health_check_timeout
+                                .min(i32::MAX as u32)
+                                as i32,
+                            ..Default::default()
+                        },
+                    ),
+                    &config.trusted_x_forwarded_for,
+                );
+                (stream, proxy)
+            }
+            #[cfg(feature = "httpupgrade")]
+            ServerProxyConfig::HttpUpgrade(config) => {
+                let (mut stream, proxy) =
+                    self.encode_inbound_protocol_layers(&config.inner);
+                stream.get_or_insert_default().set_transport(
+                    "httpupgrade",
+                    Self::typed_message(
+                        TYPE_TRANSPORT_HTTPUPGRADE_CONFIG,
+                        HttpUpgradeConfigPayload {
+                            host: config.host.clone().unwrap_or_default(),
+                            path: config.path.clone(),
+                            accept_proxy_protocol: config.accept_proxy_protocol,
+                            ..Default::default()
+                        },
+                    ),
+                    &config.trusted_x_forwarded_for,
+                );
+                (stream, proxy)
             }
             #[cfg(feature = "tls")]
             ServerProxyConfig::Tls(tls) => {
                 let (mut stream_settings, proxy_settings) =
                     self.encode_inbound_protocol_layers(&tls.inner);
                 let settings =
-                    stream_settings.get_or_insert_with(|| StreamConfigPayload {
-                        protocol_name: "tcp".to_string(),
-                        transport_settings: Vec::new(),
-                        security_type: String::new(),
-                        security_settings: Vec::new(),
-                        quic_params: None,
-                    });
-                settings.security_type = "tls".to_string();
+                    stream_settings.get_or_insert_with(StreamConfigPayload::raw);
+                settings.security_type = TYPE_TRANSPORT_TLS_CONFIG.to_string();
+                // Return certificate metadata only. A combined PEM might also
+                // contain private material, so omit the original PEM and paths.
+                let certificate = tls
+                    .certificates
+                    .iter()
+                    .map(|certificate| {
+                        use crate::config::server_config::TlsCertificateUsage;
+                        TlsCertificatePayload {
+                            usage: match certificate.usage {
+                                TlsCertificateUsage::Encipherment => 0,
+                                TlsCertificateUsage::Verify => 1,
+                                TlsCertificateUsage::Issue => 2,
+                            },
+                            one_time_loading: true,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
                 settings.security_settings.push(Self::typed_message(
                     TYPE_TRANSPORT_TLS_CONFIG,
                     TlsConfigPayload {
-                        certificate: tls
-                            .certificates
-                            .iter()
-                            .map(|certificate| TlsCertificatePayload {
-                                certificate: certificate.certificate_pem.clone(),
-                                key: certificate.key_pem.clone().unwrap_or_default(),
-                                certificate_path: certificate
-                                    .certificate_path
-                                    .clone()
-                                    .unwrap_or_default(),
-                                key_path: certificate
-                                    .key_path
-                                    .clone()
-                                    .unwrap_or_default(),
-                            })
-                            .collect(),
+                        certificate,
                         server_name: tls.server_name.clone().unwrap_or_default(),
                         next_protocol: tls.alpn_protocols.clone(),
-                        disable_system_root: false,
+                        enable_session_resumption: tls.enable_session_resumption,
+                        reject_unknown_sni: tls.reject_unknown_sni,
+                        min_version: tls.min_version.clone().unwrap_or_default(),
+                        max_version: tls.max_version.clone().unwrap_or_default(),
+                        ..Default::default()
                     },
                 ));
                 (stream_settings, proxy_settings)
@@ -649,20 +794,14 @@ impl HandlerServiceImpl {
                 let (mut stream_settings, proxy_settings) =
                     self.encode_inbound_protocol_layers(&reality.inner);
                 let settings =
-                    stream_settings.get_or_insert_with(|| StreamConfigPayload {
-                        protocol_name: "tcp".to_string(),
-                        transport_settings: Vec::new(),
-                        security_type: String::new(),
-                        security_settings: Vec::new(),
-                        quic_params: None,
-                    });
-                settings.security_type = "reality".to_string();
+                    stream_settings.get_or_insert_with(StreamConfigPayload::raw);
+                settings.security_type = TYPE_TRANSPORT_REALITY_CONFIG.to_string();
                 settings.security_settings.push(Self::typed_message(
                     TYPE_TRANSPORT_REALITY_CONFIG,
                     RealityConfigPayload {
                         dest: reality.dest.to_string(),
                         server_names: reality.server_names.clone(),
-                        private_key: reality.private_key.to_vec(),
+                        r#type: "tcp".into(),
                         min_client_ver: reality
                             .min_client_version
                             .map(|version| version.to_vec())
@@ -685,33 +824,31 @@ impl HandlerServiceImpl {
             ServerProxyConfig::Xhttp { config, inner } => {
                 let (mut stream_settings, proxy_settings) =
                     self.encode_inbound_protocol_layers(inner);
-                let settings =
-                    stream_settings.get_or_insert_with(|| StreamConfigPayload {
-                        protocol_name: "xhttp".to_string(),
-                        transport_settings: Vec::new(),
-                        security_type: String::new(),
-                        security_settings: Vec::new(),
-                        quic_params: None,
-                    });
-                settings.protocol_name = "xhttp".to_string();
-                settings.transport_settings.push(TransportConfigPayload {
-                    settings: Some(Self::typed_message(
+                let settings = stream_settings.get_or_insert_default();
+                settings.set_transport(
+                    "xhttp",
+                    Self::typed_message(
                         TYPE_TRANSPORT_XHTTP_CONFIG,
                         Self::encode_xhttp_config(config),
-                    )),
-                    protocol_name: "xhttp".to_string(),
-                });
-                settings.quic_params = match (
-                    config.xray_max_idle_timeout_secs,
-                    config.xray_max_incoming_streams,
-                    config.xray_max_stream_receive_window,
-                    config.xray_max_connection_receive_window,
-                    config.xray_disable_path_mtu_discovery,
-                ) {
-                    (None, None, None, None, None) => None,
-                    _ => Some(QuicParamsPayload {
-                        congestion: String::new(),
-                        bbr_profile: String::new(),
+                    ),
+                    &config.trusted_x_forwarded_for,
+                );
+                if config.xray_congestion.is_some()
+                    || config.xray_max_idle_timeout_secs.is_some()
+                    || config.xray_max_incoming_streams.is_some()
+                    || config.xray_init_stream_receive_window.is_some()
+                    || config.xray_init_connection_receive_window.is_some()
+                    || config.xray_max_stream_receive_window.is_some()
+                    || config.xray_max_connection_receive_window.is_some()
+                    || config.xray_disable_path_mtu_discovery.is_some()
+                    || config.xray_brutal_up.is_some()
+                {
+                    settings.quic_params = Some(QuicParamsPayload {
+                        congestion: config
+                            .xray_congestion
+                            .clone()
+                            .unwrap_or_default(),
+                        brutal_up: config.xray_brutal_up.unwrap_or_default(),
                         init_stream_receive_window: config
                             .xray_init_stream_receive_window
                             .unwrap_or_default(),
@@ -736,8 +873,9 @@ impl HandlerServiceImpl {
                             .xray_max_incoming_streams
                             .unwrap_or_default()
                             as i64,
-                    }),
-                };
+                        ..Default::default()
+                    });
+                }
                 (stream_settings, proxy_settings)
             }
             protocol => (None, self.encode_user_manager_protocol(protocol)),
@@ -772,10 +910,46 @@ impl HandlerServiceImpl {
         };
         proto::xray::core::OutboundHandlerConfig {
             tag: outbound.tag.clone(),
-            sender_settings: None,
+            sender_settings: (matches!(
+                outbound.protocol.as_str(),
+                "freedom" | "blackhole"
+            ) && outbound
+                .sender_settings_value
+                .as_ref()
+                .is_none_or(Vec::is_empty))
+            .then(|| proto::xray::common::serial::TypedMessage {
+                r#type: TYPE_APP_SENDER_CONFIG.to_string(),
+                value: Vec::new(),
+            }),
             proxy_settings,
             expire: 0,
             comment: String::new(),
+        }
+    }
+}
+
+impl StreamConfigPayload {
+    fn raw() -> Self {
+        Self {
+            protocol_name: "raw".into(),
+            ..Default::default()
+        }
+    }
+    fn set_transport(
+        &mut self,
+        name: &str,
+        payload: proto::xray::common::serial::TypedMessage,
+        trusted: &[String],
+    ) {
+        self.protocol_name = name.to_owned();
+        self.transport_settings.push(TransportConfigPayload {
+            protocol_name: name.to_owned(),
+            settings: Some(payload),
+        });
+        if !trusted.is_empty() {
+            self.socket_settings
+                .get_or_insert_default()
+                .trusted_x_forwarded_for = trusted.to_vec();
         }
     }
 }

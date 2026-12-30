@@ -823,11 +823,94 @@ fn parse_yaml_config(content: &str) -> Result<LiteralConfig, ConfigError> {
     })
 }
 
+/// Xray's listener port syntax differs from routing port lists. It accepts
+/// one integer or a comma-separated string of ports and inclusive ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListenPort {
+    Number(u16),
+    List(String),
+}
+
+impl ListenPort {
+    /// Leave overlap, zero and listener capability checks to the shared compiler.
+    /// Diagnostics do not print expanded environment values.
+    pub fn ranges(&self) -> Result<Vec<(u16, u16)>, &'static str> {
+        let list = match self {
+            Self::Number(port) => return Ok(vec![(*port, *port)]),
+            Self::List(list) => list,
+        };
+        list.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|item| {
+                parse_xray_port_token(item).ok_or("invalid listener port or range")
+            })
+            .collect()
+    }
+}
+
+// Xray platform.NewEnvFlag checks the exact name before the normalized one.
+fn env_value(key: &str) -> Option<String> {
+    if key.is_empty() || key.contains(['=', char::from(0)]) {
+        return None;
+    }
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => {
+            std::env::var(key.trim().to_uppercase().replace('.', "_")).ok()
+        }
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
+}
+
+/// Expand the file-only Xray env: prefix. Never broaden a listener when
+/// a referenced environment value is absent or empty.
+pub fn expand_listener_address(value: &str) -> Option<std::borrow::Cow<'_, str>> {
+    match value.strip_prefix("env:") {
+        Some(key) => env_value(key)
+            .filter(|v| !v.trim().is_empty())
+            .map(std::borrow::Cow::Owned),
+        None => Some(std::borrow::Cow::Borrowed(value)),
+    }
+}
+
+/// Xray parses a single numeric token as JSON but accepts decimal strings
+/// in a range or environment variable. Each caller decides how to handle
+/// zero and inverted ranges.
+pub(crate) fn parse_xray_port_token(text: &str) -> Option<(u16, u16)> {
+    let resolved;
+    let value = if let Some(key) = text.strip_prefix("env:") {
+        resolved = env_value(key)?;
+        resolved.as_str()
+    } else if !text.contains('-') {
+        // Go treats a literal null token as zero in a uint32 field.
+        let n = serde_json::from_str::<Option<u16>>(text)
+            .ok()?
+            .unwrap_or_default();
+        return Some((n, n));
+    } else {
+        text
+    };
+    let decimal = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u16>().ok())
+            .flatten()
+    };
+    if let Some((a, b)) = value.split_once('-') {
+        Some((decimal(a)?, decimal(b)?))
+    } else {
+        let n = decimal(value)?;
+        Some((n, n))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct InboudItem {
     pub allocate: Option<Value>,
     pub listen: Option<String>,
-    pub port: Option<u16>,
+    pub port: Option<ListenPort>,
     pub protocol: Protocol,
     pub settings: Option<SettingObject>,
     pub sniffing: Option<Value>,
@@ -842,8 +925,14 @@ impl InboudItem {
             return Transport::Tcp;
         };
 
-        match settings.network.to_ascii_lowercase().as_str() {
-            "" | "tcp" => Transport::Tcp,
+        match settings
+            .method
+            .as_ref()
+            .unwrap_or(&settings.network)
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "tcp" | "raw" => Transport::Tcp,
             "quic" => Transport::Quic,
             "kcp" | "mkcp" => {
                 Transport::Mkcp(mkcp_transport_config_from_kcp_settings(
@@ -860,11 +949,20 @@ impl InboudItem {
 #[serde(rename_all = "camelCase")]
 pub struct OutboundItem {
     pub protocol: String,
+    /// Xray permits anonymous handlers. Only nonempty tags name a handler.
+    #[serde(default, deserialize_with = "deserialize_outbound_tag")]
     pub tag: String,
     #[serde(default)]
     pub settings: Option<SettingObject>,
     #[serde(default, alias = "streamSettings")]
     pub stream_settings: Option<Value>,
+}
+
+fn deserialize_outbound_tag<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1259,6 +1357,29 @@ mod tests {
                 .expect("shutdown config missing")
                 .grace_period_seconds,
             DEFAULT_SHUTDOWN_GRACE_PERIOD_SECONDS
+        );
+    }
+
+    #[test]
+    fn untagged_outbound_requires_a_string_or_null_when_present() {
+        for tag in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("")),
+        ] {
+            let mut item = serde_json::json!({"protocol":"freedom"});
+            if let Some(tag) = tag {
+                item["tag"] = tag;
+            }
+            let outbound: super::OutboundItem =
+                serde_json::from_value(item).unwrap();
+            assert!(outbound.tag.is_empty());
+        }
+        assert!(
+            serde_json::from_value::<super::OutboundItem>(
+                serde_json::json!({"protocol":"freedom", "tag": 5})
+            )
+            .is_err()
         );
     }
 

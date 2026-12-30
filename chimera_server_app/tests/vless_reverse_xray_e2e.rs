@@ -1,3 +1,10 @@
+#[path = "vless_support/ipv6.rs"]
+mod ipv6;
+#[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+#[allow(dead_code, reason = "other tests also use the plain TLS echo config")]
+mod tls_test_support;
+#[path = "vless_support/encryption.rs"]
+mod vless_fixture;
 mod xhttp_support;
 
 use std::{
@@ -155,7 +162,20 @@ fn chimera_bridge_xhttp_forwarded_source_does_not_replace_reverse_client_source(
 #[cfg(any(feature = "full", feature = "vless-reverse"))]
 #[test]
 fn multiple_xray_bridges_keep_chimera_portal_usable_after_one_disconnects() {
-    run_multiple_xray_bridge_failover();
+    run_multiple_xray_bridge_failover(BridgeChange::Disconnect);
+}
+
+#[test]
+#[cfg(any(feature = "full", all(feature = "api", feature = "vless-reverse")))]
+#[ignore = "requires two real Xray bridges and the Xray CLI"]
+fn remove_one_xray_bridge_account_from_chimera() {
+    run_multiple_xray_bridge_failover(BridgeChange::RemoveFromChimera);
+}
+
+#[test]
+#[ignore = "runs two real Xray bridges and an Xray portal"]
+fn remove_one_xray_bridge_account_from_xray() {
+    run_multiple_xray_bridge_failover(BridgeChange::RemoveFromXray);
 }
 
 #[test]
@@ -605,8 +625,8 @@ fn run_hub_overlay_access_interop() {
         IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
         0,
     ));
-    match ipv6_probe {
-        Ok(listener) => {
+    match ipv6::loopback(ipv6_probe) {
+        Some(listener) => {
             drop(listener);
             targets.push(HubOverlayEchoTarget::new(
                 "2001:db8:30::/64",
@@ -616,50 +636,50 @@ fn run_hub_overlay_access_interop() {
                 "::1".parse().expect("parse IPv6 Edge target"),
             ));
         }
-        Err(error) => {
-            assert!(
-                std::env::var_os("REQUIRE_HUB_IPV6_OVERLAY").is_none(),
-                "IPv6 Overlay test was required but IPv6 loopback is unavailable: {error}"
-            );
-            eprintln!(
-                "skipping IPv6 Overlay CIDR subcase because IPv6 loopback is unavailable: {error}"
-            );
-        }
+        None => assert!(
+            std::env::var_os("REQUIRE_HUB_IPV6_OVERLAY").is_none(),
+            "IPv6 Overlay test was required but IPv6 loopback is unavailable"
+        ),
     }
-    let hub_grpc_port = free_localhost_port();
-    let hub_port = free_localhost_port();
-    let hub_tls_port = free_localhost_port();
-    let hub_ws_port = free_localhost_port();
-    let hub_xhttp_port = free_localhost_port();
-    let hub_xhttp_stream_up_port = free_localhost_port();
-    let hub_xhttp_auto_port = free_localhost_port();
-    let hub_xhttp_h3_port = free_localhost_udp_port();
-    let hub_xhttp_h3_stream_up_port = free_localhost_udp_port();
-    let hub_xhttp_h3_auto_port = free_localhost_udp_port();
-    let hub_reality_port = free_localhost_port();
-    let allowed_client_socks = free_localhost_port();
-    let denied_client_socks = free_localhost_port();
-    let allowed_tls_client_socks = free_localhost_port();
-    let denied_tls_client_socks = free_localhost_port();
-    let allowed_ws_client_socks = free_localhost_port();
-    let denied_ws_client_socks = free_localhost_port();
-    let allowed_xhttp_client_socks = free_localhost_port();
-    let denied_xhttp_client_socks = free_localhost_port();
-    let allowed_xhttp_stream_up_client_socks = free_localhost_port();
-    let denied_xhttp_stream_up_client_socks = free_localhost_port();
-    let allowed_xhttp_auto_client_socks = free_localhost_port();
-    let denied_xhttp_auto_client_socks = free_localhost_port();
-    let allowed_xhttp_h3_client_socks = free_localhost_port();
-    let denied_xhttp_h3_client_socks = free_localhost_port();
-    let unauthenticated_xhttp_h3_client_socks = free_localhost_port();
-    let unauthenticated_xhttp_h3_stream_up_client_socks = free_localhost_port();
-    let unauthenticated_xhttp_h3_auto_client_socks = free_localhost_port();
-    let allowed_xhttp_h3_stream_up_client_socks = free_localhost_port();
-    let denied_xhttp_h3_stream_up_client_socks = free_localhost_port();
-    let allowed_xhttp_h3_auto_client_socks = free_localhost_port();
-    let denied_xhttp_h3_auto_client_socks = free_localhost_port();
-    let allowed_reality_client_socks = free_localhost_port();
-    let denied_reality_client_socks = free_localhost_port();
+    // The Xray SOCKS endpoints bind both protocols. Returning the
+    // same ephemeral port twice can send a denial probe to an allowed client.
+    // Hold every pair until all listener addresses have been assigned.
+    let mut reservations = Vec::new();
+    let mut reserve_port = || reserve_loopback_pair(&mut reservations);
+    let hub_grpc_port = reserve_port();
+    let hub_port = reserve_port();
+    let hub_tls_port = reserve_port();
+    let hub_ws_port = reserve_port();
+    let hub_xhttp_port = reserve_port();
+    let hub_xhttp_stream_up_port = reserve_port();
+    let hub_xhttp_auto_port = reserve_port();
+    let hub_xhttp_h3_port = reserve_port();
+    let hub_xhttp_h3_stream_up_port = reserve_port();
+    let hub_xhttp_h3_auto_port = reserve_port();
+    let hub_reality_port = reserve_port();
+    let allowed_client_socks = reserve_port();
+    let denied_client_socks = reserve_port();
+    let allowed_tls_client_socks = reserve_port();
+    let denied_tls_client_socks = reserve_port();
+    let allowed_ws_client_socks = reserve_port();
+    let denied_ws_client_socks = reserve_port();
+    let allowed_xhttp_client_socks = reserve_port();
+    let denied_xhttp_client_socks = reserve_port();
+    let allowed_xhttp_stream_up_client_socks = reserve_port();
+    let denied_xhttp_stream_up_client_socks = reserve_port();
+    let allowed_xhttp_auto_client_socks = reserve_port();
+    let denied_xhttp_auto_client_socks = reserve_port();
+    let allowed_xhttp_h3_client_socks = reserve_port();
+    let denied_xhttp_h3_client_socks = reserve_port();
+    let unauthenticated_xhttp_h3_client_socks = reserve_port();
+    let unauthenticated_xhttp_h3_stream_up_client_socks = reserve_port();
+    let unauthenticated_xhttp_h3_auto_client_socks = reserve_port();
+    let allowed_xhttp_h3_stream_up_client_socks = reserve_port();
+    let denied_xhttp_h3_stream_up_client_socks = reserve_port();
+    let allowed_xhttp_h3_auto_client_socks = reserve_port();
+    let denied_xhttp_h3_auto_client_socks = reserve_port();
+    let allowed_reality_client_socks = reserve_port();
+    let denied_reality_client_socks = reserve_port();
     let hub_config = work_dir.join("hub.json");
     let edge_config = work_dir.join("edge.json");
     let allowed_client_config = work_dir.join("allowed-client.json");
@@ -1537,6 +1557,7 @@ fn run_hub_overlay_access_interop() {
         );
     }
 
+    drop(reservations);
     let mut hub = start_chimera(&workspace, &hub_dir, &hub_config);
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, hub_port)));
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, hub_tls_port)));
@@ -4781,16 +4802,15 @@ fn run_chimera_bridge_interop(
         case_suffix
     ));
     let (echo_addr, echoed_bytes) = start_observed_echo_server();
-    let reverse_port = if security.is_xhttp_h3() {
-        free_localhost_udp_port()
-    } else {
-        free_localhost_port()
-    };
-    let public_port = free_localhost_port();
+    let mut reservations = Vec::new();
+    let reverse_port = reserve_loopback_pair(&mut reservations);
+    let public_port = reserve_loopback_pair(&mut reservations);
     let chimera_config = work_dir.join("chimera.json");
     let chimera_bad_auth_config = work_dir.join("chimera-bad-auth.json");
     let xray_config = work_dir.join("xray.json");
 
+    #[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+    let reality_target;
     let (mut xray_stream, chimera_stream) = match security {
         ReverseSecurity::Raw => (
             json!({"network": "tcp", "security": "none"}),
@@ -4825,29 +4845,32 @@ fn run_chimera_bridge_interop(
             )
         }
         #[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
-        ReverseSecurity::Reality => (
-            json!({
-                "network": "tcp",
-                "security": "reality",
-                "realitySettings": {
-                    "dest": "www.apple.com:443",
-                    "serverNames": ["www.apple.com"],
-                    "privateKey": "dnprBfWdJgo5yaGClSaZ12TZW-SiD988YmjDKOhXLKI",
-                    "shortIds": ["4ac97aaf8b9b0356"],
-                    "minClientVer": "26.2.6"
-                }
-            }),
-            json!({
-                "network": "tcp",
-                "security": "reality",
-                "realitySettings": {
-                    "serverName": "www.apple.com",
-                    "fingerprint": "chrome",
-                    "publicKey": "lpaMu0U01fKbRO9mgkSiOArWZz4V0TRW7pR543Pm9Xg",
-                    "shortId": "4ac97aaf8b9b0356"
-                }
-            }),
-        ),
+        ReverseSecurity::Reality => {
+            reality_target = RealityTarget::new();
+            (
+                json!({
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "dest": reality_target.addr,
+                        "serverNames": ["www.apple.com"],
+                        "privateKey": "dnprBfWdJgo5yaGClSaZ12TZW-SiD988YmjDKOhXLKI",
+                        "shortIds": ["4ac97aaf8b9b0356"],
+                        "minClientVer": "26.2.6"
+                    }
+                }),
+                json!({
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": "www.apple.com",
+                        "fingerprint": "chrome",
+                        "publicKey": "lpaMu0U01fKbRO9mgkSiOArWZz4V0TRW7pR543Pm9Xg",
+                        "shortId": "4ac97aaf8b9b0356"
+                    }
+                }),
+            )
+        }
         #[cfg(any(feature = "full", feature = "ws"))]
         ReverseSecurity::Websocket => (
             json!({
@@ -5111,6 +5134,7 @@ fn run_chimera_bridge_interop(
     } else {
         &chimera_config
     };
+    drop(reservations);
     let mut chimera = start_chimera(&workspace, &work_dir, bridge_config);
     chimera.assert_running();
 
@@ -5301,7 +5325,21 @@ fn run_xray_to_xray_h3_reference(mode: &str) {
     bridge.assert_running();
 }
 
-fn run_multiple_xray_bridge_failover() {
+#[derive(Clone, Copy, PartialEq)]
+enum BridgeChange {
+    #[cfg(any(feature = "full", feature = "vless-reverse"))]
+    Disconnect,
+    #[cfg(any(feature = "full", all(feature = "api", feature = "vless-reverse")))]
+    RemoveFromChimera,
+    RemoveFromXray,
+}
+
+fn run_multiple_xray_bridge_failover(change: BridgeChange) {
+    let remove_user = match change {
+        #[cfg(any(feature = "full", feature = "vless-reverse"))]
+        BridgeChange::Disconnect => false,
+        _ => true,
+    };
     let workspace = workspace_root();
     let xray_binary = xray_binary(&workspace);
     if !xray_binary.is_file() {
@@ -5313,7 +5351,8 @@ fn run_multiple_xray_bridge_failover() {
     }
 
     let _serial = serial_xray_guard();
-    let work_dir = create_test_dir("vless-reverse-multi-bridge-failover");
+    let dir = vless_fixture::Fixture::new("vless-reverse-multi-bridge-failover");
+    let work_dir = &dir.0;
     let bridge_a_dir = work_dir.join("bridge-a");
     let bridge_b_dir = work_dir.join("bridge-b");
     fs::create_dir_all(&bridge_a_dir).expect("create first Xray Bridge directory");
@@ -5326,56 +5365,79 @@ fn run_multiple_xray_bridge_failover() {
     let bridge_a_config = bridge_a_dir.join("xray.json");
     let bridge_b_config = bridge_b_dir.join("xray.json");
 
-    write_json(
-        &chimera_config,
-        json!({
-            "log": {"loglevel": "debug"},
-            "inbounds": [
-                {
-                    "listen": "127.0.0.1",
-                    "port": reverse_port,
-                    "protocol": "vless",
-                    "tag": "reverse-vless-in",
-                    "settings": {
-                        "clients": [{
-                            "id": TEST_UUID,
-                            "email": "multi-bridge@example.test",
-                            "reverse": {"tag": "reverse-out"}
-                        }],
-                        "decryption": "none"
-                    },
-                    "streamSettings": {"network": "tcp", "security": "none"}
+    let mut portal = json!({
+        "log": {"loglevel": "debug"},
+        "inbounds": [
+            {
+                "listen": "127.0.0.1",
+                "port": reverse_port,
+                "protocol": "vless",
+                "tag": "reverse-vless-in",
+                "settings": {
+                    "clients": [{
+                        "id": TEST_UUID,
+                        "email": "multi-bridge@example.test",
+                        "reverse": {"tag": "reverse-out"}
+                    }],
+                    "decryption": "none"
                 },
-                {
-                    "listen": "127.0.0.1",
-                    "port": public_port,
-                    "protocol": "dokodemo-door",
-                    "tag": "public-echo",
-                    "settings": {
-                        "address": echo_addr.ip().to_string(),
-                        "port": echo_addr.port(),
-                        "network": "tcp",
-                        "followRedirect": false
-                    },
-                    "streamSettings": {"network": "tcp"}
-                }
-            ],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
-            "routing": {
-                "rules": [{
-                    "type": "field",
-                    "inboundTag": ["public-echo"],
+                "streamSettings": {"network": "tcp", "security": "none"}
+            },
+            {
+                "listen": "127.0.0.1",
+                "port": public_port,
+                "protocol": "dokodemo-door",
+                "tag": "public-echo",
+                "settings": {
+                    "address": echo_addr.ip().to_string(),
+                    "port": echo_addr.port(),
                     "network": "tcp",
-                    "outboundTag": "reverse-out"
-                }]
+                    "followRedirect": false
+                },
+                "streamSettings": {"network": "tcp"}
             }
-        }),
-    );
-    let bridge_config = xray_bridge_config(reverse_port);
+        ],
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "routing": {
+            "rules": [{
+                "type": "field",
+                "inboundTag": ["public-echo"],
+                "network": "tcp",
+                "outboundTag": "reverse-out"
+            }]
+        }
+    });
+    let api = SocketAddr::from((Ipv4Addr::LOCALHOST, free_localhost_port()));
+    let mut bridge_config = xray_bridge_config(reverse_port);
     write_json(&bridge_a_config, bridge_config.clone());
+    if remove_user {
+        portal["api"] = json!({"tag":"api","listen":api.to_string(),"services":["HandlerService"]});
+        portal["inbounds"][0]["settings"]["clients"].as_array_mut().unwrap().push(
+            json!({"id":WRONG_TEST_UUID,"email":"survivor@example.test","reverse":{"tag":"reverse-out"}}));
+        bridge_config["outbounds"][0]["settings"]["id"] = json!(WRONG_TEST_UUID);
+    }
+    write_json(&chimera_config, portal);
     write_json(&bridge_b_config, bridge_config);
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config);
+    let mut chimera = if change == BridgeChange::RemoveFromXray {
+        start_xray(&workspace, work_dir, &chimera_config)
+    } else {
+        start_chimera(&workspace, work_dir, &chimera_config)
+    };
+    let remove = |email: &str| {
+        let status = std::process::Command::new(&xray_binary)
+            .args([
+                "api",
+                "rmu",
+                &format!("--server={api}"),
+                "-tag=reverse-vless-in",
+                email,
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "failed to remove Reverse account");
+    };
     let reverse_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, reverse_port));
     let public_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, public_port));
     wait_for_tcp(reverse_addr);
@@ -5393,13 +5455,23 @@ fn run_multiple_xray_bridge_failover() {
     chimera.assert_running();
 
     let mut bridge_a = start_xray(&workspace, &bridge_a_dir, &bridge_a_config);
-    let mut bridge_b = start_xray(&workspace, &bridge_b_dir, &bridge_b_config);
     bridge_a.assert_running();
-    bridge_b.assert_running();
     wait_for_xray_reverse_control_session(
         &bridge_a_dir.join("xray.stdout.log"),
         "first Bridge",
     );
+    // Establish a long-lived session while A is the only possible worker.
+    let old = remove_user.then(|| {
+        let mut tcp = TcpStream::connect_timeout(&public_addr, IO_TIMEOUT).unwrap();
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        tcp.write_all(b"before").unwrap();
+        let mut buf = [0; 6];
+        tcp.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"before");
+        tcp
+    });
+    let mut bridge_b = start_xray(&workspace, &bridge_b_dir, &bridge_b_config);
+    bridge_b.assert_running();
     wait_for_xray_reverse_control_session(
         &bridge_b_dir.join("xray.stdout.log"),
         "second Bridge",
@@ -5415,7 +5487,25 @@ fn run_multiple_xray_bridge_failover() {
 
     // Killing either physical Bridge must remove only its worker. The other
     // Bridge must continue serving new TCP sessions on the same Portal tag.
-    drop(bridge_a);
+    if let Some(mut old) = old {
+        remove("multi-bridge@example.test");
+        let mut buf = [0; 6];
+        assert!(
+            match old.read(&mut buf) {
+                Ok(0) => true,
+                Err(error) => matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                ),
+                _ => false,
+            },
+            "the retired account still holds a TCP session"
+        );
+        bridge_a.assert_running();
+    } else {
+        drop(bridge_a);
+    }
     bridge_b.assert_running();
 
     for payload in [
@@ -5428,7 +5518,12 @@ fn run_multiple_xray_bridge_failover() {
     chimera.assert_running();
     bridge_b.assert_running();
 
-    drop(bridge_b);
+    if remove_user {
+        remove("survivor@example.test");
+        bridge_b.assert_running();
+    } else {
+        drop(bridge_b);
+    }
     wait_for_reverse_route_unavailable(public_addr);
     let bytes_before_second_offline_probe = echoed_bytes.load(Ordering::SeqCst);
     assert_reverse_echo_unavailable(public_addr);
@@ -5440,6 +5535,9 @@ fn run_multiple_xray_bridge_failover() {
     wait_for_tcp(reverse_addr);
     chimera.assert_running();
 
+    if remove_user {
+        return;
+    }
     let mut recovered_bridge =
         start_xray(&workspace, &bridge_b_dir, &bridge_b_config);
     wait_for_xray_reverse_control_session(
@@ -5511,6 +5609,89 @@ fn wait_for_xray_reverse_control_session(log_path: &Path, bridge_name: &str) {
 }
 
 fn run_reverse_interop(security: ReverseSecurity) {
+    run_reverse_with_flow(security, "", false);
+}
+
+#[cfg(any(
+    feature = "protocols",
+    feature = "vless-reverse-tls",
+    all(feature = "vless-reverse", feature = "minimal-vless-tls")
+))]
+#[test]
+fn xray_bridge_vision_to_chimera_portal_over_tls() {
+    run_reverse_with_flow(ReverseSecurity::Tls, "xtls-rprx-vision", false);
+}
+
+#[test]
+#[ignore = "runs the same TLS Vision fixture with two Xray processes"]
+fn xray_bridge_vision_to_reference_portal_over_tls() {
+    run_reverse_with_flow(ReverseSecurity::Tls, "xtls-rprx-vision", true);
+}
+
+#[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+#[test]
+fn xray_bridge_vision_to_chimera_portal_over_reality() {
+    run_reverse_with_flow(ReverseSecurity::Reality, "xtls-rprx-vision", false);
+}
+
+#[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+#[test]
+#[ignore = "runs the same REALITY Vision fixture with two Xray processes"]
+fn xray_bridge_vision_to_reference_portal_over_reality() {
+    run_reverse_with_flow(ReverseSecurity::Reality, "xtls-rprx-vision", true);
+}
+
+fn run_reverse_with_flow(security: ReverseSecurity, flow: &str, reference: bool) {
+    run_reverse_portal(security, flow, reference, false);
+}
+
+#[cfg(any(
+    feature = "protocols",
+    all(feature = "vless-reverse", feature = "vless-encryption")
+))]
+#[test]
+#[ignore = "requires an Xray bridge with VLESS Encryption"]
+fn xray_bridge_vision_to_chimera_portal_over_vless_encryption() {
+    run_reverse_portal(ReverseSecurity::Raw, "xtls-rprx-vision", false, true);
+}
+
+#[test]
+#[ignore = "uses the same VLESS Encryption + Vision fixture with two Xray processes"]
+fn xray_bridge_vision_to_reference_portal_over_vless_encryption() {
+    run_reverse_portal(ReverseSecurity::Raw, "xtls-rprx-vision", true, true);
+}
+
+#[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+struct RealityTarget {
+    // These process tests are synchronous. Drop all listener and TLS tasks
+    // together after the clients and servers have exited.
+    _runtime: tokio::runtime::Runtime,
+    addr: SocketAddr,
+}
+
+#[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+impl RealityTarget {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("start loopback REALITY destination");
+        let (addr, _) =
+            runtime.block_on(tls_test_support::start_reality_destination());
+        Self {
+            _runtime: runtime,
+            addr,
+        }
+    }
+}
+
+fn run_reverse_portal(
+    security: ReverseSecurity,
+    flow: &str,
+    reference: bool,
+    encrypted: bool,
+) {
     let workspace = workspace_root();
     let xray = xray_binary(&workspace);
     if !xray.is_file() {
@@ -5522,18 +5703,28 @@ fn run_reverse_interop(security: ReverseSecurity) {
     }
 
     let _serial = serial_xray_guard();
-    let work_dir = create_test_dir(&format!("vless-reverse-{}", security.name()));
-    let (echo_addr, echoed_bytes) = start_observed_echo_server();
-    let reverse_port = if security.is_xhttp_h3() {
-        free_localhost_udp_port()
+    let dir =
+        vless_fixture::Fixture::new(&format!("vless-reverse-{}", security.name()));
+    let work_dir = &dir.0;
+    let (decryption, encryption) = if encrypted {
+        let (server, client) = vless_fixture::key_pair("x25519");
+        (
+            format!("mlkem768x25519plus.native.600s.{server}"),
+            format!("mlkem768x25519plus.native.0rtt.{client}"),
+        )
     } else {
-        free_localhost_port()
+        ("none".to_owned(), "none".to_owned())
     };
-    let public_port = free_localhost_port();
+    let (echo_addr, echoed_bytes) = start_observed_echo_server();
+    let mut reservations = Vec::new();
+    let reverse_port = reserve_loopback_pair(&mut reservations);
+    let public_port = reserve_loopback_pair(&mut reservations);
     let chimera_config = work_dir.join("chimera.json");
     let xray_config = work_dir.join("xray.json");
     let xray_bad_auth_config = work_dir.join("xray-bad-auth.json");
 
+    #[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
+    let reality_target;
     let (chimera_stream, xray_stream) = match security {
         ReverseSecurity::Raw => (
             json!({
@@ -5546,7 +5737,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
             }),
         ),
         ReverseSecurity::Tls => {
-            let (cert_path, key_path) = generate_test_certificate(&work_dir);
+            let (cert_path, key_path) = generate_test_certificate(work_dir);
             let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
             (
                 json!({
@@ -5571,29 +5762,32 @@ fn run_reverse_interop(security: ReverseSecurity) {
             )
         }
         #[cfg(any(feature = "full", feature = "vless-reverse-reality"))]
-        ReverseSecurity::Reality => (
-            json!({
-                "network": "tcp",
-                "security": "reality",
-                "realitySettings": {
-                    "dest": "www.apple.com:443",
-                    "serverNames": ["www.apple.com"],
-                    "privateKey": "dnprBfWdJgo5yaGClSaZ12TZW-SiD988YmjDKOhXLKI",
-                    "shortIds": ["4ac97aaf8b9b0356"],
-                    "minClientVer": "26.2.6"
-                }
-            }),
-            json!({
-                "network": "tcp",
-                "security": "reality",
-                "realitySettings": {
-                    "serverName": "www.apple.com",
-                    "fingerprint": "chrome",
-                    "publicKey": "lpaMu0U01fKbRO9mgkSiOArWZz4V0TRW7pR543Pm9Xg",
-                    "shortId": "4ac97aaf8b9b0356"
-                }
-            }),
-        ),
+        ReverseSecurity::Reality => {
+            reality_target = RealityTarget::new();
+            (
+                json!({
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "dest": reality_target.addr,
+                        "serverNames": ["www.apple.com"],
+                        "privateKey": "dnprBfWdJgo5yaGClSaZ12TZW-SiD988YmjDKOhXLKI",
+                        "shortIds": ["4ac97aaf8b9b0356"],
+                        "minClientVer": "26.2.6"
+                    }
+                }),
+                json!({
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": "www.apple.com",
+                        "fingerprint": "chrome",
+                        "publicKey": "lpaMu0U01fKbRO9mgkSiOArWZz4V0TRW7pR543Pm9Xg",
+                        "shortId": "4ac97aaf8b9b0356"
+                    }
+                }),
+            )
+        }
         #[cfg(any(feature = "full", feature = "ws"))]
         ReverseSecurity::Websocket => (
             json!({
@@ -5613,7 +5807,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
         | ReverseSecurity::XhttpTlsH3PacketUp
         | ReverseSecurity::XhttpTlsH3StreamUp
         | ReverseSecurity::XhttpTlsH3Auto => {
-            let (cert_path, key_path) = generate_test_certificate(&work_dir);
+            let (cert_path, key_path) = generate_test_certificate(work_dir);
             let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
             let mode = security.xhttp_mode();
             let alpn = if security.is_xhttp_h3() { "h3" } else { "h2" };
@@ -5672,7 +5866,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
             )
         }
         ReverseSecurity::XhttpTlsObfs => {
-            let (cert_path, key_path) = generate_test_certificate(&work_dir);
+            let (cert_path, key_path) = generate_test_certificate(work_dir);
             let pinned_peer_cert_sha256 = first_cert_sha256_hex(&cert_path);
             (
                 json!({
@@ -5740,11 +5934,11 @@ fn run_reverse_interop(security: ReverseSecurity) {
                     "tag": "reverse-vless-in",
                     "settings": {
                         "clients": [{
-                            "id": TEST_UUID,
+                            "id": TEST_UUID, "flow":flow,
                             "email": "reverse-bridge@example.test",
                             "reverse": {"tag": "reverse-out"}
                         }],
-                        "decryption": "none"
+                        "decryption": decryption
                     },
                     "streamSettings": chimera_stream
                 },
@@ -5786,8 +5980,8 @@ fn run_reverse_interop(security: ReverseSecurity) {
                 "settings": {
                     "address": "127.0.0.1",
                     "port": reverse_port,
-                    "id": TEST_UUID,
-                    "encryption": "none",
+                    "id": TEST_UUID, "flow":flow,
+                    "encryption": encryption,
                     "reverse": {"tag": "bridge-in"}
                 },
                 "streamSettings": xray_stream
@@ -5834,7 +6028,14 @@ fn run_reverse_interop(security: ReverseSecurity) {
         write_json(&xray_bad_auth_config, bad_auth);
     }
 
-    let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config);
+    drop(reservations);
+    let mut chimera = if reference {
+        let portal_dir = work_dir.join("reference");
+        fs::create_dir_all(&portal_dir).unwrap();
+        start_xray(&workspace, &portal_dir, &chimera_config)
+    } else {
+        start_chimera(&workspace, work_dir, &chimera_config)
+    };
     if !security.is_xhttp_h3() {
         wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, reverse_port)));
     }
@@ -5844,7 +6045,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
     let public_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, public_port));
     if security.has_negative_auth_case() {
         let before = echoed_bytes.load(Ordering::SeqCst);
-        let mut bad_xray = start_xray(&workspace, &work_dir, &xray_bad_auth_config);
+        let mut bad_xray = start_xray(&workspace, work_dir, &xray_bad_auth_config);
         std::thread::sleep(Duration::from_millis(2300));
         bad_xray.assert_running();
         assert_reverse_echo_unavailable(public_addr);
@@ -5857,7 +6058,7 @@ fn run_reverse_interop(security: ReverseSecurity) {
         drop(bad_xray);
     }
 
-    let mut xray = start_xray(&workspace, &work_dir, &xray_config);
+    let mut xray = start_xray(&workspace, work_dir, &xray_config);
     xray.assert_running();
     assert_reverse_echo_with_retry(
         public_addr,
@@ -5895,6 +6096,23 @@ fn tls_client_hello_payload(server_name: &str) -> Vec<u8> {
         .expect("serialize TLS ClientHello");
     assert!(!payload.is_empty(), "TLS ClientHello must not be empty");
     payload
+}
+
+fn reserve_loopback_pair(reservations: &mut Vec<(TcpListener, UdpSocket)>) -> u16 {
+    for _ in 0..128 {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve Reverse fixture TCP port");
+        let addr = tcp.local_addr().expect("Reverse fixture address");
+        match UdpSocket::bind(addr) {
+            Ok(udp) => {
+                reservations.push((tcp, udp));
+                return addr.port();
+            }
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("reserve Reverse fixture UDP port: {error}"),
+        }
+    }
+    panic!("no free TCP and UDP port pair for the Reverse fixture")
 }
 
 fn free_localhost_udp_port() -> u16 {

@@ -18,9 +18,7 @@ pub(crate) use listener::start_udp_server;
 pub(crate) fn bind_location_to_socket_addr(
     bind_location: &BindLocation,
 ) -> std::io::Result<SocketAddr> {
-    match bind_location {
-        BindLocation::Address(location) => location.to_socket_addr(),
-    }
+    bind_location.single()?.to_socket_addr()
 }
 
 pub(crate) fn create_udp_listener(
@@ -48,7 +46,7 @@ pub(crate) fn create_udp_listener(
         if let Some(mark) = policy.mark {
             crate::util::socket::configure_socket_mark(fd, mark)?;
         }
-        if policy.transparent {
+        if policy.tproxy.enabled() {
             crate::util::socket::configure_ip_transparent(fd)?;
         }
         crate::util::socket::configure_custom_sockopt(
@@ -61,7 +59,7 @@ pub(crate) fn create_udp_listener(
     #[cfg(not(target_os = "linux"))]
     if policy.is_some_and(|policy| {
         policy.mark.is_some()
-            || policy.transparent
+            || policy.tproxy.enabled()
             || !policy.custom_sockopt.is_empty()
     }) {
         return Err(std::io::Error::new(

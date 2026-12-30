@@ -76,7 +76,13 @@ pub(crate) fn create_tcp_transport_handler(
                 inner,
             } = tls_config;
             #[cfg(feature = "vless")]
-            if let ServerProxyConfig::Vless { users, fallbacks } = inner.as_ref() {
+            if let ServerProxyConfig::Vless {
+                users,
+                fallbacks,
+                decryption,
+            } = inner.as_ref()
+                && !decryption.is_encrypted()
+            {
                 return Ok(Box::new(TlsServerHandler::new_vision_vless(
                     certificates,
                     alpn_protocols,
@@ -107,8 +113,12 @@ pub(crate) fn create_tcp_transport_handler(
         #[cfg(feature = "reality")]
         ServerProxyConfig::Reality(reality_config) => {
             #[cfg(feature = "vless")]
-            if let ServerProxyConfig::Vless { users, fallbacks } =
-                reality_config.inner.as_ref()
+            if let ServerProxyConfig::Vless {
+                users,
+                fallbacks,
+                decryption,
+            } = reality_config.inner.as_ref()
+                && !decryption.is_encrypted()
             {
                 return Ok(Box::new(RealityVisionVlessServerHandler::new(
                     reality_config.clone(),

@@ -336,6 +336,7 @@ fn peer_error_ends_only_its_session_and_consumes_payload() {
     let mut sessions = HashMap::from([(
         41,
         XudpSessionState {
+            network: TargetNetwork::Udp,
             target,
             global_id: None,
         },
@@ -924,12 +925,10 @@ async fn reads_new_and_keep_frames_for_same_session() {
                     })) => Poll::Ready(Ok((
                         payload, session_id, target, global_id, is_new,
                     ))),
-                    Poll::Ready(Ok(SessionMessage::End { .. })) => {
-                        Poll::Ready(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "unexpected XUDP End while reading data",
-                        )))
-                    }
+                    Poll::Ready(Ok(_)) => Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unexpected XUDP End while reading data",
+                    ))),
                     Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                     Poll::Pending => Poll::Pending,
                 }
@@ -1519,9 +1518,9 @@ async fn writes_keep_udp_response_frame() {
     assert_eq!(&raw[..], b"pong");
 }
 
-struct TestStream(tokio::io::DuplexStream);
+struct TestStream<T = tokio::io::DuplexStream>(T);
 
-impl tokio::io::AsyncRead for TestStream {
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TestStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1531,7 +1530,7 @@ impl tokio::io::AsyncRead for TestStream {
     }
 }
 
-impl AsyncWrite for TestStream {
+impl<T: AsyncWrite + Unpin> AsyncWrite for TestStream<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1555,7 +1554,7 @@ impl AsyncWrite for TestStream {
     }
 }
 
-impl AsyncPing for TestStream {
+impl<T> AsyncPing for TestStream<T> {
     fn supports_ping(&self) -> bool {
         false
     }
@@ -1568,7 +1567,28 @@ impl AsyncPing for TestStream {
     }
 }
 
-impl AsyncStream for TestStream {}
+impl<T: tokio::io::AsyncRead + AsyncWrite + Unpin + Send> AsyncStream
+    for TestStream<T>
+{
+}
+
+#[tokio::test]
+async fn unknown_keep_flushes_its_end_without_waiting_for_more_frames() {
+    let (mut client, server) = duplex(256);
+    let mut stream = XudpMessageStream::new(Box::new(TestStream(
+        tokio::io::BufWriter::new(server),
+    )));
+    client
+        .write_all(&encode_data_frame(SessionStatus::Keep, 9, None, b"late"))
+        .await
+        .unwrap();
+    let end = poll_fn(|cx| Pin::new(&mut stream).poll_read_session_message(cx))
+        .await
+        .unwrap();
+    assert_eq!(end, SessionMessage::End { session_id: 9 });
+    let (meta, _) = read_response_frame(&mut client).await;
+    assert_eq!((meta.session_id, meta.status), (9, SessionStatus::End));
+}
 
 #[cfg(feature = "api")]
 #[tokio::test]
@@ -1718,4 +1738,179 @@ async fn fixed_vless_targets_preserve_replies_across_keep_switches() {
     })
     .await
     .expect("two delayed VLESS replies must share the XUDP carrier");
+}
+
+#[cfg(feature = "vless")]
+mod multiplex {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn open(id: u16, addr: SocketAddr) -> BytesMut {
+        let mut frame = BytesMut::new();
+        FrameMetadata {
+            session_id: id,
+            status: SessionStatus::New,
+            option: FrameOption::default(),
+            target: Some(NetLocation::from_ip_addr(addr.ip(), addr.port())),
+            network: Some(TargetNetwork::Tcp),
+            global_id: None,
+        }
+        .encode(&mut frame)
+        .unwrap();
+        frame
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_vless_carrier_expires_in_the_absence_of_children() {
+        let (_client, server) = duplex(128);
+        let stream =
+            XudpMessageStream::new(Box::new(TestStream(server))).allow_tcp(true);
+        let relay = tokio::spawn(run_session_based_udp(
+            Box::new(stream),
+            RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 43026)),
+            None,
+            Some(crate::traffic::TrafficContext::new("vless")),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!relay.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        timeout(Duration::from_secs(1), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_and_udp_share_one_carrier_and_child_end_is_local() {
+        timeout(Duration::from_secs(10), async {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let udp_addr = udp.local_addr().unwrap();
+            let (mut client, server) = duplex(2048);
+            let stream =
+                XudpMessageStream::new(Box::new(TestStream(server))).allow_tcp(true);
+            let relay = tokio::spawn(run_session_based_udp(
+                Box::new(stream),
+                RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 43025)),
+                None,
+                None,
+            ));
+            let mut request = open(1, tcp.local_addr().unwrap());
+            request.extend_from_slice(&open(2, tcp.local_addr().unwrap()));
+            client.write_all(&request).await.unwrap();
+            let (mut a, _) = tcp.accept().await.unwrap();
+            let (mut b, _) = tcp.accept().await.unwrap();
+            // Send data only after both metadata-only NEW frames are routed.
+            for id in [1, 2] {
+                client
+                    .write_all(&encode_data_frame(
+                        SessionStatus::Keep,
+                        id,
+                        None,
+                        &[id as u8],
+                    ))
+                    .await
+                    .unwrap();
+            }
+            let first = a.read_u8().await.unwrap();
+            let second = b.read_u8().await.unwrap();
+            assert_eq!(first + second, 3);
+            assert_ne!(first, second);
+            a.write_all(b"first").await.unwrap();
+            let (meta, data) = read_response_frame(&mut client).await;
+            assert_eq!(
+                (meta.session_id, meta.status, meta.network),
+                (first as u16, SessionStatus::Keep, None)
+            );
+            assert_eq!(data, b"first");
+            client
+                .write_all(&encode_control_frame(SessionStatus::End, first.into()))
+                .await
+                .unwrap();
+            assert_eq!(a.read(&mut [0]).await.unwrap(), 0);
+            // Reuse the old TCP ID for an XUDP worker without confusing the
+            // TCP stream whose original logical ID is still active.
+            client
+                .write_all(&encode_data_frame(
+                    SessionStatus::New,
+                    first.into(),
+                    Some(NetLocation::from_ip_addr(udp_addr.ip(), udp_addr.port())),
+                    b"udp",
+                ))
+                .await
+                .unwrap();
+            let mut packet = [0; 3];
+            let (_, peer) = udp.recv_from(&mut packet).await.unwrap();
+            udp.send_to(&packet, peer).await.unwrap();
+            let (meta, data) = read_response_frame(&mut client).await;
+            assert_eq!(
+                (meta.session_id, meta.network),
+                (first.into(), Some(TargetNetwork::Udp))
+            );
+            assert_eq!(data, b"udp");
+            b.write_all(b"second").await.unwrap();
+            let (meta, data) = read_response_frame(&mut client).await;
+            assert_eq!(meta.session_id, u16::from(second));
+            assert_eq!(data, b"second");
+            b.shutdown().await.unwrap();
+            let (end, _) = read_response_frame(&mut client).await;
+            assert_eq!(
+                (end.session_id, end.status),
+                (second.into(), SessionStatus::End)
+            );
+            assert!(!end.option.has_error());
+            drop(client);
+            relay.await.unwrap().unwrap();
+        })
+        .await
+        .expect("Mux flow teardown or echo timed out");
+    }
+
+    #[tokio::test]
+    async fn new_id_cancels_prior_backend_and_unknown_keep_returns_end() {
+        timeout(Duration::from_secs(10), async {
+            let listener =
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let (mut client, server) = duplex(128);
+            let stream =
+                XudpMessageStream::new(Box::new(TestStream(server))).allow_tcp(true);
+            let relay = tokio::spawn(run_session_based_udp(
+                Box::new(stream),
+                RuntimeState::new(Vec::new(), Vec::new()).data_plane(),
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 43026)),
+                None,
+                None,
+            ));
+            let frame = open(3, listener.local_addr().unwrap());
+            client.write_all(&frame).await.unwrap();
+            let (mut old, _) = listener.accept().await.unwrap();
+            client.write_all(&frame).await.unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            assert_eq!(old.read(&mut [0]).await.unwrap(), 0);
+            client
+                .write_all(&encode_data_frame(
+                    SessionStatus::Keep,
+                    9,
+                    None,
+                    b"unknown",
+                ))
+                .await
+                .unwrap();
+            let (end, _) = read_response_frame(&mut client).await;
+            assert_eq!((end.session_id, end.status), (9, SessionStatus::End));
+            fresh.write_all(b"fresh").await.unwrap();
+            let (meta, data) = read_response_frame(&mut client).await;
+            assert_eq!(meta.session_id, 3);
+            assert_eq!(data, b"fresh");
+            drop(client);
+            relay.await.unwrap().unwrap();
+            assert_eq!(fresh.read(&mut [0]).await.unwrap(), 0);
+        })
+        .await
+        .expect("Mux ID replacement timed out");
+    }
 }

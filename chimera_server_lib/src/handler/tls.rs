@@ -618,6 +618,7 @@ mod tests {
             0xaa, 0x62, 0x1f, 0xb7,
         ];
         let plain_user = VlessUser {
+            testseed: Vec::new(),
             user_id: plain_user_id.into(),
             user_label: "plain-user".into(),
             user_level: 0,
@@ -647,6 +648,7 @@ mod tests {
                     0,
                 )),
                 protocol: ServerProxyConfig::Vless {
+                    decryption: Default::default(),
                     users: vec![plain_user],
                     fallbacks: Vec::new(),
                 },
@@ -665,6 +667,7 @@ mod tests {
                 },
                 |users, _| {
                     users.push(VlessUser {
+                        testseed: Vec::new(),
                         user_id: vision_user_id.into(),
                         user_label: "vision-user".into(),
                         user_level: 7,

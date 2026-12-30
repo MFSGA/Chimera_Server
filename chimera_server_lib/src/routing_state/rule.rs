@@ -39,7 +39,7 @@ pub(super) struct CompiledRule {
     pub(super) target_ips: IpMatcher,
     target_ports: Vec<PortRangeConfig>,
     users: UserMatcher,
-    vless_routes: Vec<PortRangeConfig>,
+    vless_routes: Option<Vec<PortRangeConfig>>,
     #[cfg(feature = "monitoring")]
     pub(super) webhook: Option<Arc<RoutingWebhook>>,
 }
@@ -286,7 +286,7 @@ impl TryFrom<RuleConfig> for CompiledRule {
             target_ips,
             target_ports: rule.port.0,
             users: UserMatcher::from_xray_values(rule.user),
-            vless_routes: rule.vless_route.0,
+            vless_routes: rule.vless_route.map(|list| list.0),
             #[cfg(feature = "monitoring")]
             webhook: rule
                 .webhook
@@ -310,7 +310,10 @@ impl CompiledRule {
             && matches_ports(&self.target_ports, input.target_port)
             && matches_ports(&self.source_ports, input.source_port)
             && matches_ports(&self.local_ports, input.local_port)
-            && matches_ports(&self.vless_routes, input.vless_route)
+            && self
+                .vless_routes
+                .as_ref()
+                .is_none_or(|ranges| contains_port(ranges, input.vless_route))
             && self.users.matches(&input.user)
             && self.attrs.matches(&input.attributes)
     }
@@ -360,7 +363,7 @@ fn rule_has_effective_fields(rule: &RuleConfig) -> bool {
         || !rule.source_ip.is_empty()
         || !rule.source_port.0.is_empty()
         || !rule.user.is_empty()
-        || !rule.vless_route.0.is_empty()
+        || rule.vless_route.is_some()
         || !rule.protocol.is_empty()
         || !rule.attrs.is_empty()
         || !rule.local_ip.is_empty()
@@ -396,9 +399,12 @@ fn matches_networks(networks: &[String], input: i32) -> bool {
 }
 
 fn matches_ports(ranges: &[PortRangeConfig], port: u32) -> bool {
+    ranges.is_empty() || contains_port(ranges, port)
+}
+
+fn contains_port(ranges: &[PortRangeConfig], port: u32) -> bool {
     let port = port as u16;
-    ranges.is_empty()
-        || ranges
-            .iter()
-            .any(|range| port >= range.from && port <= range.to)
+    ranges
+        .iter()
+        .any(|range| port >= range.from && port <= range.to)
 }

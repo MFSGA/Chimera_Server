@@ -70,6 +70,13 @@ pub trait AsyncWriteSourcedMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionMessage {
+    /// A TCP child of a negotiated Mux carrier. Only NEW supplies a target.
+    #[cfg(feature = "vless")]
+    Tcp {
+        session_id: u16,
+        target: Option<NetLocation>,
+        payload: bytes::Bytes,
+    },
     Data {
         session_id: u16,
         target: NetLocation,
@@ -90,6 +97,16 @@ pub trait AsyncReadSessionMessage {
 }
 
 pub trait AsyncWriteSessionMessage {
+    #[cfg(feature = "vless")]
+    fn poll_write_tcp_message(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _session_id: u16,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Err(std::io::ErrorKind::Unsupported.into()))
+    }
+
     fn poll_write_session_message(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,

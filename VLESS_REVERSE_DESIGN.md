@@ -563,8 +563,8 @@ Chimera Bridge、UDP/XUDP 与更完整的 Reverse 兼容面。每批完成并提
 
 - VLESS `AddUser` 已支持带 `reverse.tag` 的动态用户，并复用 live user store 热更新：不会重启 listener，也不会在 AddUser 时提前发布 Reverse route。新增用户可立即认证 command `0x04`。
 - 首次已认证 RVS 按固定 Xray `GetReverse` 语义懒创建 Portal tag，并原子发布 `vless-reverse` 虚拟 outbound；若同 tag 已被普通 outbound 占用则明确失败。routing publication 的动态更新与现有 AddOutbound/RemoveOutbound 共用同一 update mutex。
-- `RemoveUser(email)` 按固定 Xray 顺序撤掉该用户 reverse tag 的 routing/registry mapping，再从 live validator 删除用户；mapping 删除不会主动关闭已持有引用的物理 worker lease。VLESS UserManager email 唯一性与 RemoveUser 已改为 Xray 的大小写不敏感语义，空 email 不参与唯一性。
-- 动态语义除 gRPC/handler/registry 本地回归外，已增加真实 HandlerService 网络 fixture 与固定 Xray-core `v26.9.9` 对照：`AlterInbound(AddUser reverse)` -> 原生 VLESS command `0x04` -> lazy Reverse outbound 出现 -> `RemoveUser` -> route/user 撤销，两端均通过。共享 reverse tag 的多用户边界已覆盖：删除任一用户会撤掉共享 tag，幸存用户下一次 RVS 可重新懒建；动态 tag 与普通 outbound 冲突时首次 RVS 明确失败且不会替换该 outbound。固定 Xray `RemoveReverse` 对冲突 tag 无条件 `RemoveHandler` 的破坏性语义也已用 Chimera 本地回归锁定：此时 RemoveUser 会删除同 tag 的普通 outbound。
+- 2026-12-30 更新到 Xray 26.12.22。静态与动态用户都在第一次认证 RVS 后持有出口。同一账号的重连只占一份。删除用户立即撤销该账号的物理流，最后一个持有者退出才移除出口。管理员删除出口时，旧账号无法再撤掉新建的同名出口。邮箱查重和 RemoveUser 仍忽略大小写，空邮箱不参与查重。
+- 历史对照使用 `v26.9.9`，曾按标签无条件移除出口。该逻辑已被当前账号持有机制替代。真实 Xray 双桥接及 HandlerService 用例验证了撤销一个账号后，其余账号的路由和连接均保留。
 - 可观测性已增加安全的结构化 Reverse lifecycle 日志：Bridge monitor 仅在 worker/session 状态变化时报告 tag、worker/active-session counts，dial 区分 initial/reconnect/scale 并携带 consecutive failure/recovery count；Portal attach/open 报告 tag、worker id、ACTIVE worker 与 Mux session count。logical connection/bytes 继续走既有 traffic/StatsService。VLESS HandlerService `GetInboundUsers` 现按 Xray 保留 `User.level`，包括动态 Reverse 用户。日志不记录 UUID、email、认证 payload、private key 或完整配置。
 
 ### J. 真实互操作与文档收口（进行中）

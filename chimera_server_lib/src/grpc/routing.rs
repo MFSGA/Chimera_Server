@@ -637,7 +637,19 @@ fn convert_rule_payload(rule: RoutingRulePayload) -> Result<RuleConfig, Status> 
         ),
         source_port: convert_port_list(rule.source_port_list),
         user: rule.user_email,
-        vless_route: convert_port_list(rule.vless_route_list),
+        // Xray's NewPortMatcher preserves presence and narrows each
+        // protobuf uint32 to net.Port, even for a range with no matches.
+        vless_route: rule.vless_route_list.map(|list| {
+            PortListConfig(
+                list.range
+                    .into_iter()
+                    .map(|r| PortRangeConfig {
+                        from: r.from as u16,
+                        to: r.to as u16,
+                    })
+                    .collect(),
+            )
+        }),
         protocol: rule.protocol,
         attrs: rule.attributes,
         local_ip: convert_ip_rule_payloads(rule.local_ip)?,
@@ -977,6 +989,58 @@ mod tests {
 
     use super::proto::xray::app::router::command::routing_service_server::RoutingService;
     use super::*;
+
+    #[test]
+    fn routing_vless_route_empty_proto_never_becomes_a_wildcard() {
+        let target = OutboundSummary {
+            tag: "direct".into(),
+            protocol: "freedom".into(),
+            proxy_settings_type: None,
+            proxy_settings_value: None,
+            sender_settings_type: None,
+            sender_settings_value: None,
+        };
+        for (ranges, word, matches) in [
+            (None, 0, true),
+            (Some(vec![]), 0, false),
+            (Some(vec![(0, 0)]), 0, true),
+            (Some(vec![(43982, 43981)]), 43981, false),
+            (Some(vec![(65536, 65537)]), 1, true),
+            (Some(vec![(65536, 65537)]), 65535, false),
+        ] {
+            let payload = RoutingRulePayload {
+                target_tag: Some(routing_rule_payload::TargetTag::Tag(
+                    "direct".into(),
+                )),
+                inbound_tag: vec!["entry".into()],
+                vless_route_list: ranges.map(|r| PortListPayload {
+                    range: r
+                        .into_iter()
+                        .map(|(from, to)| PortRangePayload { from, to })
+                        .collect(),
+                }),
+                ..Default::default()
+            };
+            let decoded =
+                RoutingRulePayload::decode(payload.encode_to_vec().as_slice())
+                    .unwrap();
+            let state = RoutingState::from_parts(
+                vec![convert_rule_payload(decoded).unwrap()],
+                vec![],
+            )
+            .unwrap();
+            let result = state.route(
+                &RoutingInput {
+                    vless_route: word,
+                    inbound_tag: "entry".into(),
+                    ..Default::default()
+                },
+                std::slice::from_ref(&target),
+                &HashMap::new(),
+            );
+            assert_eq!(result.is_some(), matches, "{payload:?}");
+        }
+    }
 
     struct StaticResolver;
 

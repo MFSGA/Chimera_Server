@@ -17,12 +17,15 @@ current code has an explicit config path and runtime handler path for it.
 
 | Inbound | Status | Current boundary |
 | --- | --- | --- |
-| `vless` over TCP | Supported | Requires `settings.decryption: "none"`; `settings.clients` may be an explicit empty array, in which case the listener starts with no authenticated users until users are added through the management API. |
-| `vless` + WebSocket | Supported | Uses `streamSettings.wsSettings`; `xtls-rprx-vision` cannot use WebSocket. |
+| `vless` over TCP | Supported | Use explicit `settings.decryption` (`none` or VLESS Encryption). `settings.clients` may be an explicit empty array, in which case the listener starts with no authenticated users until users are added through the management API. |
+| VLESS Reverse Portal | Partial | An authenticated account can share a lazily registered tag. HandlerService removal cancels its workers. Tested with Xray 26.12.22 for RAW TCP and Vision over TLS, REALITY and VLESS Encryption. [Portal details](chimera_server_lib/src/config/README.md#vless-reverse-on-the-server). |
+| VLESS fallback | Partial | TCP, TLS and REALITY selection, Unix targets on Unix, abstract sockets on Linux and Android, PROXY v1/v2, dynamic HandlerService. [Behavior and exceptions](chimera_server_lib/src/config/README.md#vless-fallbacks). |
+| `vlessRoute` | Supported with stricter collision checks | Routing uses bytes 6 and 7 of the transmitted UUID. The stored account still owns policy, statistics and revocation. File and HandlerService account lists reject overlapping keys. |
+| `vless` + WebSocket | Supported | Uses `streamSettings.wsSettings`; Vision on WebSocket requires VLESS Encryption. |
 | `vless` + XHTTP | Experimental | Use `protocol: "vless"` with `streamSettings.network: "xhttp"` and `xhttpSettings`. |
 | `vless` + TLS | Supported | Requires `streamSettings.security: "tls"` and `tlsSettings` certificates. |
 | `vless` + REALITY | Partial | Inbound-only REALITY. `publicKey`, `fingerprint`, `spiderX`, and non-zero `xver` are rejected. |
-| `vless` Vision | Partial | Only `flow: "xtls-rprx-vision"` is accepted. Direct TLS/REALITY VLESS now uses a stable mixed-capable handler, so plain and Vision users may share one inbound; transports that do not support Vision (for example WebSocket, gRPC, HTTPUpgrade and XHTTP) still reject/avoid Vision semantics. |
+| `vless` Vision | Partial | Only `flow: "xtls-rprx-vision"` is accepted. Direct TLS/REALITY VLESS now uses a stable mixed-capable handler, so plain and Vision users may share one inbound. On wrapped transports Vision requires the VLESS Encryption record layer. |
 | `vmess` over TCP | Partial | Requires the `settings.clients` field; an empty array starts with no authenticated users. Cipher handling is currently normalized internally. |
 | `vmess` + WebSocket | Partial | Uses `streamSettings.wsSettings`; compatibility coverage should be expanded before calling it stable. |
 | `trojan` over TCP | Partial | Requires a `settings` object; an explicit empty `clients` array starts with no authenticated users, while every listed client must have a non-empty password. Fallbacks require explicit `host:port` destinations. |
@@ -42,7 +45,8 @@ current code has an explicit config path and runtime handler path for it.
 | XHTTP transport | Experimental | Currently attached through VLESS; top-level `protocol=xhttp` is rejected. |
 | QUIC transport | Experimental | Used by Hysteria2 and TUIC server paths. |
 | UDP transport | Partial | `streamSettings.network: "udp"` is implemented for `dokodemo-door`; Shadowsocks also supports UDP-only or combined `tcp,udp` listeners. Other inbound protocol/transport combinations are rejected explicitly. Linux-only `dokodemo-door` `followRedirect` behavior remains platform-specific. |
-| TLS security | Supported | Requires at least one certificate. Inline certificate/key and file paths are parsed. |
+| TLS security | Partial | Encipherment certificates, SNI selection, TLS 1.2/1.3 bounds and ALPN. Certificates load once. [Receiver limits](chimera_server_lib/src/config/README.md#vless-receiver-settings). |
+| Incoming PROXY | Partial | v1/v2 before TLS on TCP listeners. Tested with Xray CLI and client via a local relay for RAW, WebSocket, HTTPUpgrade, gRPC and XHTTP. Require a trusted peer. |
 | REALITY security | Partial | Inbound server path exists, but unsupported xray-core client-side fields are rejected. |
 | Unknown security value | Not supported | Recognized but unimplemented `streamSettings.security` values are rejected explicitly; they are never silently downgraded to plaintext. |
 

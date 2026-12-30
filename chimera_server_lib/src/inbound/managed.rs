@@ -71,15 +71,19 @@ impl InboundInstance {
             index.attach(&self.config.tag, self.generation, protocol, users)
         };
         #[cfg(feature = "vless")]
-        if let Some(store) = &self.vless_users {
+        if let Some(store) = self.vless_users() {
             let users = store.snapshot();
             let mut credentials = HashSet::new();
             let mut ids = HashSet::new();
             for u in users {
                 if u.reverse.is_some()
                     || u.user_id == u.user_label
-                    || !credentials
-                        .insert(crate::outbound::parse_xray_uuid(&u.user_id).ok()?)
+                    || !credentials.insert(
+                        crate::config::server_config::vless_inbound::lookup_key(
+                            &u.user_id,
+                        )
+                        .ok()?,
+                    )
                     || !ids.insert(panel_id(&u.user_label)?)
                 {
                     return None;

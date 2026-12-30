@@ -578,3 +578,36 @@ fn routing_update_compilation_does_not_hold_data_plane_write_lock() {
         "data-plane routing reads must remain available while a control-plane update is prepared"
     );
 }
+
+#[test]
+fn removed_default_is_sticky_until_new_outbound_and_tracks_its_own_index() {
+    let outbound = |tag: &str| OutboundSummary {
+        tag: tag.into(),
+        protocol: "freedom".into(),
+        proxy_settings_type: None,
+        proxy_settings_value: None,
+        sender_settings_type: None,
+        sender_settings_value: None,
+    };
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let default = || runtime.select_outbound_checked(&RoutingInput::default());
+    assert!(default().unwrap().is_none());
+    runtime.add_outbound(outbound("first")).unwrap();
+    runtime.add_outbound(outbound("explicit")).unwrap();
+    assert_eq!(default().unwrap().unwrap().tag, "first");
+    runtime.remove_outbound("first").unwrap();
+    runtime.replace_routing(RoutingState::default());
+    assert!(
+        default().is_err(),
+        "a routing refresh cannot promote a backup"
+    );
+    runtime.add_outbound(outbound("next")).unwrap();
+    assert_eq!(default().unwrap().unwrap().tag, "next");
+    runtime.remove_outbound("explicit").unwrap();
+    assert_eq!(default().unwrap().unwrap().tag, "next");
+    runtime.remove_outbound("next").unwrap();
+    assert!(
+        default().is_err(),
+        "an empty list after removal is not a new config"
+    );
+}

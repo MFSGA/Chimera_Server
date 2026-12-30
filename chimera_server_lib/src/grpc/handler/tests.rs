@@ -121,6 +121,7 @@ fn build_add_inbound_request(
                     }),
                     listen: Some(localhost_ip_payload()),
                     stream_settings: None,
+                    ..Default::default()
                 }
                 .encode_to_vec(),
             }),
@@ -154,6 +155,7 @@ fn build_receiver_settings(
             }),
             listen: Some(localhost_ip_payload()),
             stream_settings,
+            ..Default::default()
         }
         .encode_to_vec(),
     }
@@ -174,6 +176,43 @@ fn build_add_outbound_request(
             comment: String::new(),
         }),
     }
+}
+
+#[test]
+fn handler_accepts_only_default_typed_freedom_senders() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    let parse = |kind: &str, value: Vec<u8>| {
+        service.parse_add_outbound(proto::xray::core::OutboundHandlerConfig {
+            sender_settings: Some(proto::xray::common::serial::TypedMessage {
+                r#type: kind.to_string(),
+                value,
+            }),
+            proxy_settings: Some(proto::xray::common::serial::TypedMessage {
+                r#type: TYPE_PROXY_FREEDOM_CONFIG.to_string(),
+                value: Vec::new(),
+            }),
+            ..Default::default()
+        })
+    };
+    for kind in [TYPE_APP_SENDER_CONFIG, TYPE_APP_SENDER_CONFIG_V2RAY] {
+        let handler = parse(kind, Vec::new()).expect("empty typed sender");
+        let listed = service.encode_outbound_config(&handler);
+        let sender = listed.sender_settings.unwrap();
+        assert_eq!(sender.r#type, TYPE_APP_SENDER_CONFIG);
+        assert!(sender.value.is_empty());
+        for unsupported in [vec![0x30, 1], vec![0x78, 1], vec![0xff]] {
+            assert_eq!(
+                parse(kind, unsupported).unwrap_err().code(),
+                Code::Unimplemented
+            );
+        }
+    }
+    assert_eq!(
+        parse(TYPE_APP_RECEIVER_CONFIG, Vec::new())
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
 }
 
 #[test]
@@ -487,6 +526,7 @@ fn handler_accepts_reality_trojan_outbound() {
                 security_type: TYPE_TRANSPORT_REALITY_CONFIG.to_string(),
                 security_settings: vec![reality_settings],
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -569,6 +609,7 @@ fn handler_accepts_grpc_reality_trojan_outbound() {
                 security_type: TYPE_TRANSPORT_REALITY_CONFIG.to_string(),
                 security_settings: vec![reality_settings],
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -633,6 +674,7 @@ fn handler_accepts_raw_tls_and_websocket_trojan_outbounds() {
             server_name: "trojan.example.test".into(),
             next_protocol: vec!["http/1.1".into()],
             disable_system_root: false,
+            ..Default::default()
         }
         .encode_to_vec(),
     };
@@ -645,6 +687,7 @@ fn handler_accepts_raw_tls_and_websocket_trojan_outbounds() {
                 security_type: TYPE_TRANSPORT_TLS_CONFIG.to_string(),
                 security_settings: vec![tls_settings],
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -690,6 +733,7 @@ fn handler_accepts_raw_tls_and_websocket_trojan_outbounds() {
                 security_type: String::new(),
                 security_settings: Vec::new(),
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -728,6 +772,7 @@ fn handler_accepts_raw_tls_and_websocket_trojan_outbounds() {
                 security_type: String::new(),
                 security_settings: Vec::new(),
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -751,6 +796,7 @@ fn handler_accepts_raw_tls_and_websocket_trojan_outbounds() {
                 security_type: String::new(),
                 security_settings: Vec::new(),
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -817,6 +863,7 @@ fn handler_accepts_httpupgrade_trojan_outbound_with_early_data() {
                 security_type: String::new(),
                 security_settings: Vec::new(),
                 quic_params: None,
+                ..Default::default()
             }),
         }
         .encode_to_vec(),
@@ -878,6 +925,7 @@ fn handler_accepts_grpc_trojan_outbound_modes_and_tuning() {
                     security_type: String::new(),
                     security_settings: Vec::new(),
                     quic_params: None,
+                    ..Default::default()
                 }),
             }
             .encode_to_vec(),
@@ -1091,6 +1139,7 @@ async fn handler_alter_vless_users_does_not_restart_listener() {
             port,
         )),
         protocol: ServerProxyConfig::Vless {
+            decryption: Default::default(),
             users: Vec::new(),
             fallbacks: Vec::new(),
         },
@@ -1202,7 +1251,7 @@ fn handler_vless_initial_and_dynamic_users_share_validation() {
         (b"\x0a\x01x\x20\x01", "xorMode"),
         (b"\x0a\x01x\x28\x01", "seconds"),
         (b"\x0a\x01x\x32\x06SECRET", "padding"),
-        (b"\x0a\x01x\x4a\x04\x01\x02\x03\x04", "testseed"),
+        (b"\x0a\x01x\x4a\x04\x01\x00\x03\x04", "testseed"),
         (b"\x0a\x01x\x3a\x00", "reverse"),
         (b"\x0a\x01x\x3a\x05\x0a\x01r\x12\x00", "reverse"),
     ] {
@@ -1221,6 +1270,33 @@ fn handler_vless_initial_and_dynamic_users_share_validation() {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].user_id, "short");
     }
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn handler_vless_route_collision_leaves_the_initial_and_dynamic_stores_unambiguous()
+{
+    let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+    let mut original = vision_test_user("3ac9b383-75a1-431c-8184-106c80eb2273", "");
+    original.email = "first".into();
+    let mut alias = vision_test_user("3ac9b383-75a1-abcd-8184-106c80eb2273", "");
+    alias.email = "second".into();
+    let err = service
+        .parse_vless_inbound_config(VlessInboundConfigPayload {
+            clients: vec![original.clone(), alias.clone()],
+            decryption: "none".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().contains("vlessRoute"));
+    let mut users = Vec::new();
+    service.add_vless_user(&mut users, &original).unwrap();
+    let err = service.add_vless_user(&mut users, &alias).unwrap_err();
+    assert_eq!(err.code(), Code::AlreadyExists);
+    assert!(!err.message().contains("3ac9b383"));
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].user_label, "first");
 }
 
 #[cfg(feature = "vless")]
@@ -1462,6 +1538,7 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
                 free_localhost_port(),
             )),
             protocol: ServerProxyConfig::Vless {
+                decryption: Default::default(),
                 users: Vec::new(),
                 fallbacks: Vec::new(),
             },
@@ -1484,9 +1561,24 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
     runtime.register_inbound_tasks(&inbound_tag, vec![placeholder_task]);
     let service = HandlerServiceImpl::new(runtime.clone());
 
+    let current_owner = || {
+        runtime
+            .data_plane()
+            .vless_users_snapshot(&inbound_tag)
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap()
+            .lifetime
+            .clone()
+    };
     let conflict = runtime
         .data_plane()
-        .ensure_reverse_portal("direct")
+        .acquire_reverse_portal(
+            "direct",
+            &crate::session::user::UserLifetime::managed_reverse("direct"),
+        )
+        .await
         .expect_err("dynamic Reverse tag must not replace a normal outbound");
     assert_eq!(conflict.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(
@@ -1531,7 +1623,8 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
         .expect("conflicting Reverse user is accepted before first RVS");
     runtime
         .data_plane()
-        .ensure_reverse_portal("direct")
+        .acquire_reverse_portal("direct", &current_owner())
+        .await
         .expect_err("conflicting Reverse user still cannot publish over freedom");
     let remove_conflicting =
         proto::xray::app::proxyman::command::RemoveUserOperation {
@@ -1548,25 +1641,14 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
             },
         ))
         .await
-        .expect("RemoveUser follows Xray RemoveReverse ordering");
+        .expect("remove the conflicting account without disturbing freedom");
     assert!(
         runtime
             .outbounds()
             .iter()
-            .all(|outbound| outbound.tag != "direct"),
-        "Xray RemoveReverse removes the conflicting outbound tag unconditionally"
+            .any(|outbound| outbound.tag == "direct"
+                && outbound.protocol == "freedom")
     );
-
-    runtime
-        .add_outbound(OutboundSummary {
-            tag: "direct".to_string(),
-            protocol: "freedom".to_string(),
-            proxy_settings_type: None,
-            proxy_settings_value: None,
-            sender_settings_type: None,
-            sender_settings_value: None,
-        })
-        .expect("restore direct outbound after destructive Xray parity check");
 
     let add_operation = proto::xray::app::proxyman::command::AddUserOperation {
         user: Some(proto::xray::common::protocol::User {
@@ -1624,7 +1706,8 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
 
     runtime
         .data_plane()
-        .ensure_reverse_portal(&reverse_tag)
+        .acquire_reverse_portal(&reverse_tag, &current_owner())
+        .await
         .expect("first authorized Reverse command should publish its route");
     assert!(runtime.outbounds().iter().any(|outbound| {
         outbound.tag == reverse_tag && outbound.protocol == "vless-reverse"
@@ -1685,7 +1768,7 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
             .outbounds()
             .iter()
             .any(|outbound| outbound.tag == reverse_tag),
-        "Xray RemoveUser removes the Reverse outbound mapping"
+        "only the removed account held this portal"
     );
     let current = runtime.inbound_by_tag(&inbound_tag).unwrap();
     let ServerProxyConfig::Vless { users, .. } = current.protocol else {
@@ -1696,7 +1779,8 @@ async fn handler_dynamic_vless_reverse_lazily_publishes_and_removes_route() {
 
     runtime
         .data_plane()
-        .ensure_reverse_portal(&reverse_tag)
+        .acquire_reverse_portal(&reverse_tag, &current_owner())
+        .await
         .expect("surviving shared-tag user should lazily recreate the route");
     assert!(runtime.outbounds().iter().any(|outbound| {
         outbound.tag == reverse_tag && outbound.protocol == "vless-reverse"
@@ -1812,6 +1896,7 @@ async fn handler_alter_inbound_reaches_xhttp_inner_users() {
                     xray_disable_path_mtu_discovery: None,
                 },
                 inner: Box::new(ServerProxyConfig::Vless {
+                    decryption:Default::default(),
                     users: Vec::new(),
                     fallbacks: Vec::new(),
                 }),
@@ -1992,7 +2077,9 @@ async fn handler_lists_outbounds() {
     assert_eq!(response.outbounds.len(), 1);
     let outbound = &response.outbounds[0];
     assert_eq!(outbound.tag, fixture.outbound_tag);
-    assert!(outbound.sender_settings.is_none());
+    let sender = outbound.sender_settings.as_ref().expect("default sender");
+    assert_eq!(sender.r#type, TYPE_APP_SENDER_CONFIG);
+    assert!(sender.value.is_empty());
     let proxy_settings = outbound
         .proxy_settings
         .as_ref()
@@ -2272,6 +2359,7 @@ fn handler_parse_add_inbound_supports_vless_websocket_tls() {
                             key: Vec::new(),
                             certificate_path: "/tmp/test-cert.pem".to_string(),
                             key_path: "/tmp/test-key.pem".to_string(),
+                            ..Default::default()
                         }],
                         server_name: String::new(),
                         next_protocol: vec![
@@ -2279,10 +2367,12 @@ fn handler_parse_add_inbound_supports_vless_websocket_tls() {
                             "http/1.1".to_string(),
                         ],
                         disable_system_root: false,
+                        ..Default::default()
                     }
                     .encode_to_vec(),
                 }],
                 quic_params: None,
+                ..Default::default()
             }),
         )),
         proxy_settings: Some(proto::xray::common::serial::TypedMessage {
@@ -2402,7 +2492,9 @@ fn handler_parse_add_inbound_supports_xhttp_and_round_trips_settings() {
                     keep_alive_period: 5,
                     disable_path_mtu_discovery: true,
                     max_incoming_streams: 16,
+                    ..Default::default()
                 }),
+                ..Default::default()
             }),
         )),
         proxy_settings: Some(HandlerServiceImpl::typed_message(
@@ -2434,7 +2526,7 @@ fn handler_parse_add_inbound_supports_xhttp_and_round_trips_settings() {
         matches!(inner.as_ref(), ServerProxyConfig::Vless { users, .. } if users.len() == 1)
     );
 
-    let encoded = service.encode_inbound_config(&parsed);
+    let encoded = service.encode_inbound_config(&parsed).unwrap();
     let receiver = ReceiverConfigPayload::decode(
         encoded
             .receiver_settings
@@ -2498,6 +2590,7 @@ async fn handler_add_inbound_starts_xhttp_listener() {
                     security_type: String::new(),
                     security_settings: Vec::new(),
                     quic_params: None,
+                    ..Default::default()
                 }),
             )),
             proxy_settings: Some(HandlerServiceImpl::typed_message(
@@ -2633,13 +2726,16 @@ fn handler_parse_add_inbound_supports_xhttp_tls_h3() {
                                 key: b"inline-private-key".to_vec(),
                                 certificate_path: String::new(),
                                 key_path: String::new(),
+                                ..Default::default()
                             }],
                             server_name: String::new(),
                             next_protocol: vec!["h3".to_string()],
                             disable_system_root: false,
+                            ..Default::default()
                         },
                     )],
                     quic_params: None,
+                    ..Default::default()
                 }),
             )),
             proxy_settings: Some(HandlerServiceImpl::typed_message(
@@ -2707,10 +2803,12 @@ async fn handler_add_inbound_starts_xhttp_h3_listener() {
                                     .into_bytes(),
                                 certificate_path: String::new(),
                                 key_path: String::new(),
+                                ..Default::default()
                             }],
                             server_name: String::new(),
                             next_protocol: vec!["h3".to_string()],
                             disable_system_root: false,
+                            ..Default::default()
                         },
                     )],
                     quic_params: Some(QuicParamsPayload {
@@ -2724,7 +2822,9 @@ async fn handler_add_inbound_starts_xhttp_h3_listener() {
                         keep_alive_period: 5,
                         disable_path_mtu_discovery: false,
                         max_incoming_streams: 16,
+                        ..Default::default()
                     }),
+                    ..Default::default()
                 }),
             )),
             proxy_settings: Some(HandlerServiceImpl::typed_message(
@@ -2805,6 +2905,7 @@ fn handler_parse_add_inbound_supports_xhttp_reality() {
                         },
                     )],
                     quic_params: None,
+                    ..Default::default()
                 }),
             )),
             proxy_settings: Some(HandlerServiceImpl::typed_message(
@@ -2909,6 +3010,7 @@ fn handler_parse_add_inbound_supports_trojan_reality() {
                     .encode_to_vec(),
                 }],
                 quic_params: None,
+                ..Default::default()
             }),
         )),
         proxy_settings: Some(proto::xray::common::serial::TypedMessage {
@@ -3156,6 +3258,7 @@ fn handler_vless_reverse_account_round_trips_without_downgrade() {
     );
 
     let protocol = ServerProxyConfig::Vless {
+        decryption: Default::default(),
         users: vec![parsed],
         fallbacks: Vec::new(),
     };
@@ -3187,8 +3290,10 @@ async fn handler_alter_inbound_adds_and_removes_vless_users() {
         tag: inbound_tag.clone(),
         bind_location,
         protocol: ServerProxyConfig::Vless {
+            decryption: Default::default(),
             users: vec![
                 VlessUser {
+                    testseed: Vec::new(),
                     user_id: "5df5643d-4e28-4399-bb9e-22014a2d3246".to_string(),
                     user_label: "first-user@example.com".to_string(),
                     user_level: 0,
@@ -3196,6 +3301,7 @@ async fn handler_alter_inbound_adds_and_removes_vless_users() {
                     reverse: None,
                 },
                 VlessUser {
+                    testseed: Vec::new(),
                     user_id: "4571894c-7ece-4b27-a734-746330d1a984".to_string(),
                     user_label: "second-user@example.com".to_string(),
                     user_level: 0,
@@ -3399,6 +3505,7 @@ async fn handler_node_style_flow_on_empty_vless_inbound() {
             inbound_port,
         )),
         protocol: ServerProxyConfig::Vless {
+            decryption: Default::default(),
             users: vec![],
             fallbacks: Vec::new(),
         },
@@ -4677,6 +4784,7 @@ async fn removal_receipt_tracks_old_grant_even_after_identical_readd() {
             0,
         )),
         protocol: ServerProxyConfig::Vless {
+            decryption: Default::default(),
             users: vec![],
             fallbacks: vec![],
         },
@@ -4745,4 +4853,607 @@ async fn removal_receipt_tracks_old_grant_even_after_identical_readd() {
             .await
             .is_err()
     );
+}
+
+#[cfg(feature = "vless-encryption")]
+#[test]
+fn handler_vless_encryption_compiles_wire_parameters_and_returns_testseed_only() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    let key = "A".repeat(43);
+    let account = VlessAccountWirePayload {
+        id: "short".into(),
+        flow: "xtls-rprx-vision".into(),
+        testseed: vec![512, 100, 600, 40],
+        ..Default::default()
+    };
+    let config = VlessInboundConfigPayload {
+        clients: vec![proto::xray::common::protocol::User {
+            level: 3,
+            email: "a@example.test".into(),
+            account: Some(proto::xray::common::serial::TypedMessage {
+                r#type: TYPE_PROXY_VLESS_ACCOUNT.into(),
+                value: account.encode_to_vec(),
+            }),
+        }],
+        decryption: key.clone(),
+        xor_mode: 2,
+        seconds_from: 15,
+        seconds_to: 90,
+        padding: "100-200-300".into(),
+        ..Default::default()
+    };
+    let protocol = service.parse_vless_inbound_config(config.clone()).unwrap();
+    assert!(
+        matches!(&protocol,ServerProxyConfig::Vless{decryption,..} if decryption.is_encrypted())
+    );
+    let users = service.get_user_manager_users(&protocol).unwrap();
+    let queried = VlessAccountWirePayload::decode(
+        users[0].account.as_ref().unwrap().value.as_slice(),
+    )
+    .unwrap();
+    assert_eq!(queried, account);
+    let (_, listed) = service.encode_inbound_protocol_layers(&protocol);
+    let summary =
+        VlessInboundConfigPayload::decode(listed.unwrap().value.as_slice()).unwrap();
+    assert_eq!(summary.decryption, "[redacted]");
+    assert_eq!(summary.clients[0].level, 3);
+    let replay = service.parse_vless_inbound_config(summary).unwrap_err();
+    assert_eq!(replay.code(), Code::InvalidArgument);
+    assert!(!replay.message().contains(&key));
+    for invalid in [
+        VlessInboundConfigPayload {
+            xor_mode: 3,
+            ..config.clone()
+        },
+        VlessInboundConfigPayload {
+            seconds_to: -1,
+            ..config.clone()
+        },
+        VlessInboundConfigPayload {
+            padding: "100-1-2".into(),
+            ..config.clone()
+        },
+        VlessInboundConfigPayload {
+            decryption: "none".into(),
+            ..config
+        },
+    ] {
+        let error = service.parse_vless_inbound_config(invalid).unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(!error.message().contains(&key));
+    }
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_vless_removal_receipt_tracks_a_live_dispatcher_session() {
+    use proto::chimera::app::sessions::Operation;
+    use proto::xray::app::proxyman::command::{
+        AlterInboundRequest, RemoveUserOperation,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let tag = "managed-vless-live";
+    let id = "9199ca5b-1850-4ae6-a4fa-fd6384073692";
+    let target = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = free_localhost_port();
+    let inbound = ServerConfig {
+        tag: tag.into(),
+        bind_location: BindLocation::Address(NetLocation::new(
+            Address::Ipv4(Ipv4Addr::LOCALHOST),
+            port,
+        )),
+        protocol: ServerProxyConfig::Vless {
+            decryption: Default::default(),
+            users: vec![VlessUser {
+                user_id: id.into(),
+                user_label: "12".into(),
+                user_level: 0,
+                flow: String::new(),
+                testseed: vec![],
+                reverse: None,
+            }],
+            fallbacks: vec![],
+        },
+        transport: Transport::Tcp,
+        quic_settings: None,
+        sniffing: None,
+        tcp_socket_policy: None,
+    };
+    let runtime = RuntimeState::new(
+        vec![inbound],
+        vec![crate::outbound::freedom_outbound_allow_loopback("direct")],
+    );
+    let manager = runtime.inbound_manager();
+    manager.enable_panel(&[tag.into()]).unwrap();
+    manager
+        .start_configured_inbounds(runtime.data_plane(), None)
+        .await
+        .unwrap();
+    let service = HandlerServiceImpl::new(runtime);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let mut bytes = vec![0];
+        bytes.extend(crate::outbound::parse_xray_uuid(id).unwrap());
+        let mut backend = if cfg!(all(
+            feature = "freedom-default-policy",
+            not(feature = "freedom-firewall")
+        )) {
+            // The reduced policy build deliberately blocks loopback and
+            // cannot install an exception. An authenticated idle carrier
+            // exercises the same dispatcher without dialing a private IP.
+            bytes.extend([0, 3]);
+            client.write_all(&bytes).await.unwrap();
+            let panel = manager.panel.get().unwrap();
+            while panel.index.select(&[12]).is_empty() {
+                tokio::task::yield_now().await;
+            }
+            None
+        } else {
+            bytes.extend([0, 1]);
+            bytes.extend(target.local_addr().unwrap().port().to_be_bytes());
+            bytes.extend([1, 127, 0, 0, 1, 37]);
+            client.write_all(&bytes).await.unwrap();
+            let (mut backend, _) = target.accept().await.unwrap();
+            assert_eq!(backend.read_u8().await.unwrap(), 37);
+            Some(backend)
+        };
+        let response = service
+            .alter_inbound(Request::new(AlterInboundRequest {
+                tag: tag.into(),
+                operation: Some(HandlerServiceImpl::typed_message(
+                    TYPE_REMOVE_USER_OPERATION,
+                    RemoveUserOperation { email: "12".into() },
+                )),
+            }))
+            .await
+            .unwrap();
+        let bytes = response
+            .metadata()
+            .get_bin("chimera-session-bin")
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let receipt = Operation::decode(bytes).unwrap();
+        assert!(receipt.revocation);
+        assert_eq!(receipt.counts[0].matched, 1);
+        if let Some(backend) = &mut backend {
+            let mut byte = [0];
+            assert_eq!(backend.read(&mut byte).await.unwrap(), 0);
+        } else {
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+        }
+        let op = manager
+            .panel
+            .get()
+            .unwrap()
+            .history
+            .get(&receipt.instance, &receipt.operation_id)
+            .unwrap();
+        assert_eq!(op.report(Duration::from_secs(1)).await.counts[0].closed, 1);
+        drop(client);
+    })
+    .await
+    .expect("managed session must close and report the old grant");
+    manager.stop_all_tasks().await;
+}
+
+#[cfg(feature = "vless")]
+#[test]
+fn handler_vless_fallback_roundtrip_keeps_hostnames_and_proxy_headers() {
+    let service = HandlerServiceImpl::new(RuntimeState::new(Vec::new(), Vec::new()));
+    let config = VlessInboundConfigPayload {
+        decryption: "none".into(),
+        fallbacks: ["localhost:8080", "[::1]:443", "127.0.0.1:80"]
+            .into_iter()
+            .map(|host| VlessFallbackPayload {
+                kind: "tcp".into(),
+                dest: host.into(),
+                name: "host".into(),
+                path: "/svc".into(),
+                alpn: "h2".into(),
+                xver: 2,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let protocol = service.parse_vless_inbound_config(config.clone()).unwrap();
+    let (_, message) = service.encode_inbound_protocol_layers(&protocol);
+    let reply = VlessInboundConfigPayload::decode(message.unwrap().value.as_slice())
+        .unwrap();
+    assert_eq!(reply, config);
+    service
+        .parse_vless_inbound_config(reply)
+        .expect("listed rules remain executable");
+}
+
+#[cfg(feature = "vless")]
+mod received_vless {
+    use super::*;
+    use crate::config::server_config::sniffing_wire::{
+        SniffingPayload, encode_domain_rule, encode_ip_rule,
+    };
+
+    fn inbound(
+        stream: StreamConfigPayload,
+    ) -> proto::xray::core::InboundHandlerConfig {
+        proto::xray::core::InboundHandlerConfig {
+            tag: "receiver".into(),
+            receiver_settings: Some(build_receiver_settings(8080, Some(stream))),
+            proxy_settings: Some(HandlerServiceImpl::typed_message(
+                TYPE_PROXY_VLESS_INBOUND_CONFIG,
+                VlessInboundConfigPayload {
+                    decryption: "none".into(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn receiver(
+        config: &proto::xray::core::InboundHandlerConfig,
+    ) -> ReceiverConfigPayload {
+        ReceiverConfigPayload::decode(
+            config.receiver_settings.as_ref().unwrap().value.as_slice(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn port_sets_round_trip_all_ranges_and_reject_invalid_tails() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        let compile = |ranges: &[(u32, u32)]| {
+            let mut request = inbound(StreamConfigPayload {
+                protocol_name: "raw".to_owned(),
+                ..Default::default()
+            });
+            let mut value = receiver(&request);
+            value.listen = Some(IpOrDomainPayload {
+                address: Some(ip_or_domain_payload::Address::Domain(
+                    "localhost".into(),
+                )),
+            });
+            value.port_list = Some(PortListPayload {
+                range: ranges
+                    .iter()
+                    .map(|&(from, to)| PortRangePayload { from, to })
+                    .collect(),
+            });
+            request.receiver_settings = Some(HandlerServiceImpl::typed_message(
+                TYPE_APP_RECEIVER_CONFIG,
+                value,
+            ));
+            service.parse_add_inbound(request)
+        };
+        let expected = [(42000, 42002), (80, 80), (443, 443)];
+        let config = compile(&expected).unwrap();
+        let response = service.encode_inbound_config(&config).unwrap();
+        let listed = receiver(&response);
+        assert!(
+            matches!(listed.listen.unwrap().address, Some(ip_or_domain_payload::Address::Domain(name)) if name=="localhost")
+        );
+        let ports = listed.port_list.unwrap();
+        assert_eq!(
+            ports
+                .range
+                .into_iter()
+                .map(|r| (r.from, r.to))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            service
+                .parse_add_inbound(response)
+                .unwrap()
+                .bind_location
+                .port_ranges()
+                .count(),
+            3
+        );
+        assert!(compile(&[]).is_err());
+        for tail in [
+            (2, 0),
+            (0, 1),
+            (1, 2),
+            (1, 1),
+            (2, 1),
+            (3, 65536),
+            (65536, 65536),
+        ] {
+            assert!(compile(&[(1, 1), tail]).is_err(), "{tail:?}");
+        }
+    }
+
+    #[test]
+    fn both_transparent_modes_round_trip_as_distinct_values() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        for mode in [1, 2] {
+            let stream = StreamConfigPayload {
+                protocol_name: "raw".to_owned(),
+                socket_settings: Some(SocketConfigPayload {
+                    tproxy: mode,
+                    accept_proxy_protocol: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let compiled = service.parse_add_inbound(inbound(stream)).unwrap();
+            assert!(
+                compiled
+                    .tcp_socket_policy
+                    .as_ref()
+                    .unwrap()
+                    .tproxy
+                    .enabled()
+            );
+            let listing = service.encode_inbound_config(&compiled).unwrap();
+            let socket = receiver(&listing)
+                .stream_settings
+                .unwrap()
+                .socket_settings
+                .unwrap();
+            assert_eq!(socket.tproxy, mode);
+            assert!(socket.accept_proxy_protocol);
+        }
+    }
+    #[test]
+    fn selection_never_drops_security_or_listener_requirements() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        let security = proto::xray::common::serial::TypedMessage {
+            r#type: "xray.transport.internet.tls.Config".into(),
+            value: vec![],
+        };
+        for stream in [
+            StreamConfigPayload {
+                security_type: "tls".into(),
+                ..Default::default()
+            },
+            StreamConfigPayload {
+                security_settings: vec![security.clone()],
+                ..Default::default()
+            },
+            StreamConfigPayload {
+                security_type: "reality".into(),
+                security_settings: vec![security.clone()],
+                ..Default::default()
+            },
+            StreamConfigPayload {
+                tcp_masks: vec![security],
+                ..Default::default()
+            },
+            StreamConfigPayload {
+                protocol_name: "raw".into(),
+                transport_settings: vec![TransportConfigPayload {
+                    protocol_name: "raw".into(),
+                    settings: None,
+                }],
+                ..Default::default()
+            },
+            StreamConfigPayload {
+                socket_settings: Some(SocketConfigPayload {
+                    tproxy: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                service
+                    .parse_add_inbound(inbound(stream))
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
+        for original in [true, false] {
+            let mut request = inbound(StreamConfigPayload::default());
+            let mut wire = receiver(&request);
+            wire.receive_original_destination = original;
+            wire.sniffing = (!original).then(|| SniffingPayload {
+                enabled: true,
+                metadata_only: true,
+                ..Default::default()
+            });
+            request.receiver_settings = Some(HandlerServiceImpl::typed_message(
+                TYPE_APP_RECEIVER_CONFIG,
+                wire,
+            ));
+            assert_eq!(
+                service.parse_add_inbound(request).unwrap_err().code(),
+                Code::InvalidArgument
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_sniffing_whitespace_does_not_break_list_inbounds() {
+        let config = |tag: &str, port: u16, patterns: serde_json::Value| {
+            let item:crate::config::def::InboudItem=serde_json::from_value(serde_json::json!({
+                "protocol":"vless", "tag":tag,"listen":"127.0.0.1","port":port,
+                "settings":{"decryption":"none","clients":[]}, "sniffing":patterns
+            })).unwrap();
+            ServerConfig::try_from(item).unwrap()
+        };
+        let runtime = RuntimeState::new(
+            vec![
+                config(
+                    "first",
+                    8081,
+                    serde_json::json!({
+                        "enabled":true,"destOverride":["http"],"domainsExcluded":["  full:foo.example  "],
+                        "ipsExcluded":["  192.0.2.0/24   "]
+                    }),
+                ),
+                config("second", 8082, serde_json::Value::Null),
+            ],
+            vec![],
+        );
+        let service = HandlerServiceImpl::new(runtime);
+        let listing = service
+            .list_inbounds(Request::new(Default::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listing.inbounds.len(), 2);
+        let first = listing.inbounds.iter().find(|x| x.tag == "first").unwrap();
+        let rules = receiver(first).sniffing.unwrap();
+        assert_eq!(
+            rules.exclusion_patterns().unwrap(),
+            (vec!["full:foo.example".into()], vec!["192.0.2.0/24".into()])
+        );
+        service.parse_add_inbound(first.clone()).unwrap();
+    }
+    #[test]
+    fn raw_socket_and_sniff_exclusions_survive_listing() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        let socket = SocketConfigPayload {
+            tfo: -1,
+            tcp_keep_alive_idle: 55,
+            tcp_keep_alive_interval: 3,
+            tcp_user_timeout: 15000,
+            tcp_max_seg: 1400,
+            tcp_window_clamp: 8192,
+            ..Default::default()
+        };
+        let mut request = inbound(StreamConfigPayload {
+            protocol_name: "raw".into(),
+            socket_settings: Some(socket.clone()),
+            ..Default::default()
+        });
+        let sniff = SniffingPayload {
+            enabled: true,
+            route_only: true,
+            destination_override: vec!["http".into(), "tls".into()],
+            domains_excluded: vec![
+                encode_domain_rule("full:skip.example.test".to_owned()).unwrap(),
+            ],
+            ips_excluded: vec![encode_ip_rule("192.0.2.0/24".to_owned()).unwrap()],
+            ..Default::default()
+        };
+        let mut wire = receiver(&request);
+        wire.sniffing = Some(sniff.clone());
+        request.receiver_settings = Some(HandlerServiceImpl::typed_message(
+            TYPE_APP_RECEIVER_CONFIG,
+            wire,
+        ));
+        let compiled = service.parse_add_inbound(request).unwrap();
+        let rules = compiled.sniffing.as_ref().unwrap();
+        assert!(rules.excludes_domain("skip.example.test"));
+        assert!(!rules.excludes_domain("pass.example.test"));
+        assert!(rules.excludes_ip("192.0.2.1".parse().unwrap()));
+        let listed = service.encode_inbound_config(&compiled).unwrap();
+        let wire = receiver(&listed);
+        assert_eq!(wire.sniffing, Some(sniff));
+        assert_eq!(wire.stream_settings.unwrap().socket_settings, Some(socket));
+        service.parse_add_inbound(listed).unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_type_and_constraints_are_listed_without_exporting_private_material() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        let tls = TlsConfigPayload {
+            certificate: vec![
+                TlsCertificatePayload {
+                    certificate: b"combined-pem".to_vec(),
+                    key: b"secret".to_vec(),
+                    key_path: "secret.pem".into(),
+                    ..Default::default()
+                };
+                2
+            ],
+            enable_session_resumption: true,
+            reject_unknown_sni: true,
+            min_version: "1.3".into(),
+            max_version: "1.3".into(),
+            ..Default::default()
+        };
+        let compiled = service
+            .parse_add_inbound(inbound(StreamConfigPayload {
+                protocol_name: "raw".into(),
+                security_type: TYPE_TRANSPORT_TLS_CONFIG.into(),
+                security_settings: vec![HandlerServiceImpl::typed_message(
+                    TYPE_TRANSPORT_TLS_CONFIG,
+                    tls,
+                )],
+                ..Default::default()
+            }))
+            .unwrap();
+        let listed = service.encode_inbound_config(&compiled).unwrap();
+        let stream = receiver(&listed).stream_settings.unwrap();
+        assert_eq!(stream.security_type, TYPE_TRANSPORT_TLS_CONFIG);
+        assert_eq!(stream.protocol_name, "raw");
+        let tls =
+            TlsConfigPayload::decode(stream.security_settings[0].value.as_slice())
+                .unwrap();
+        assert!(tls.enable_session_resumption && tls.reject_unknown_sni);
+        assert_eq!(tls.min_version, "1.3");
+        assert_eq!(tls.max_version, "1.3");
+        assert_eq!(tls.certificate.len(), 2);
+        assert!(tls.certificate.iter().all(|c| c.key.is_empty()
+            && c.key_path.is_empty()
+            && c.certificate.is_empty()));
+        assert!(service.parse_add_inbound(listed).is_err());
+    }
+
+    #[cfg(feature = "reality")]
+    #[test]
+    fn reality_uses_declared_type_and_rejects_unsupported_parameters() {
+        let service = HandlerServiceImpl::new(RuntimeState::new(vec![], vec![]));
+        let make = |reality| {
+            inbound(StreamConfigPayload {
+                security_type: TYPE_TRANSPORT_REALITY_CONFIG.into(),
+                security_settings: vec![HandlerServiceImpl::typed_message(
+                    TYPE_TRANSPORT_REALITY_CONFIG,
+                    reality,
+                )],
+                ..Default::default()
+            })
+        };
+        let settings = RealityConfigPayload {
+            dest: "127.0.0.1:443".into(),
+            r#type: "tcp".into(),
+            private_key: vec![77; 32],
+            server_names: vec!["example.test".into()],
+            short_ids: vec![vec![0; 8]],
+            ..Default::default()
+        };
+        for invalid in [
+            RealityConfigPayload {
+                xver: 1,
+                ..settings.clone()
+            },
+            RealityConfigPayload {
+                mldsa65_seed: vec![33; 32],
+                ..settings.clone()
+            },
+            RealityConfigPayload {
+                limit_fallback_download: Some(FallbackLimitPayload {
+                    bytes_per_sec: 3,
+                    ..Default::default()
+                }),
+                ..settings.clone()
+            },
+            RealityConfigPayload {
+                short_ids: vec![vec![1; 7]],
+                ..settings.clone()
+            },
+        ] {
+            assert!(service.parse_add_inbound(make(invalid)).is_err());
+        }
+        let compiled = service.parse_add_inbound(make(settings)).unwrap();
+        let listed = service.encode_inbound_config(&compiled).unwrap();
+        let stream = receiver(&listed).stream_settings.unwrap();
+        assert_eq!(stream.security_type, TYPE_TRANSPORT_REALITY_CONFIG);
+        let info = RealityConfigPayload::decode(
+            stream.security_settings[0].value.as_slice(),
+        )
+        .unwrap();
+        assert!(info.private_key.is_empty());
+        assert!(service.parse_add_inbound(listed).is_err());
+    }
 }

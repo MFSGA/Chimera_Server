@@ -564,6 +564,9 @@ impl RoutingState {
         balancer_tag: &str,
         outbounds: &[OutboundSummary],
     ) -> Vec<String> {
+        if balancer_tag.is_empty() {
+            return Vec::new();
+        }
         let Some(balancer) = self.balancers.get(balancer_tag) else {
             return outbounds
                 .iter()

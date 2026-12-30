@@ -3,6 +3,9 @@
 //! Authentication, fallback selection, flow authorization, and session
 //! ownership remain with the caller.
 
+#[cfg(feature = "encryption")]
+pub mod encryption;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(test)]
 use std::sync::LazyLock;
@@ -21,6 +24,15 @@ pub const COMMAND_MUX: u8 = 3;
 pub const COMMAND_RVS: u8 = 4;
 /// Flow name used by XTLS Vision.
 pub const XTLS_VISION_FLOW: &str = "xtls-rprx-vision";
+
+/// Separate the account lookup key from Xray's big-endian route hint.
+/// The original, unmodified ID is still required for Vision framing.
+pub const fn split_id(mut id: [u8; 16]) -> ([u8; 16], u16) {
+    let route = u16::from_be_bytes([id[6], id[7]]);
+    id[6] = 0;
+    id[7] = 0;
+    (id, route)
+}
 
 /// Parsed wire fields; the caller is responsible for authorizing the user.
 pub struct ParsedVlessHeader {

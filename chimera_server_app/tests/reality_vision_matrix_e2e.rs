@@ -112,7 +112,7 @@ async fn reality_vision_domain_address_type_resolves_to_ipv4() {
     );
     assert_socks5_domain_echo(
         harness.socks_addr,
-        "127.0.0.1",
+        "vision-target.example.test",
         target.port(),
         &deterministic_payload(64 * 1024),
     );
@@ -137,13 +137,13 @@ async fn reality_vision_domain_target_resolves_to_ipv6() {
 
     assert_socks5_domain_echo(
         harness.socks_addr,
-        "localhost",
+        "vision-target.example.test",
         target.port(),
         b"REALITY Vision domain target over IPv6",
     );
     assert_socks5_domain_echo(
         harness.socks_addr,
-        "localhost",
+        "vision-target.example.test",
         target.port(),
         &deterministic_payload(64 * 1024),
     );

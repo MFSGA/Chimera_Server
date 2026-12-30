@@ -12,6 +12,9 @@ pub(super) const TYPE_REMOVE_USER_OPERATION_V2RAY: &str =
     "v2ray.core.app.proxyman.command.RemoveUserOperation";
 pub(super) const ERR_PROXY_NOT_USER_MANAGER: &str =
     "app/proxyman/command: proxy is not a UserManager";
+pub(super) const TYPE_APP_SENDER_CONFIG: &str = "xray.app.proxyman.SenderConfig";
+pub(super) const TYPE_APP_SENDER_CONFIG_V2RAY: &str =
+    "v2ray.core.app.proxyman.SenderConfig";
 pub(super) const TYPE_APP_RECEIVER_CONFIG: &str = "xray.app.proxyman.ReceiverConfig";
 pub(super) const TYPE_APP_RECEIVER_CONFIG_V2RAY: &str =
     "v2ray.core.app.proxyman.ReceiverConfig";
@@ -94,18 +97,16 @@ pub(super) const TYPE_TRANSPORT_WEBSOCKET_CONFIG: &str =
 #[cfg(feature = "ws")]
 pub(super) const TYPE_TRANSPORT_WEBSOCKET_CONFIG_V2RAY: &str =
     "v2ray.core.transport.internet.websocket.Config";
-#[cfg(all(test, feature = "httpupgrade"))]
+#[cfg(feature = "httpupgrade")]
 pub(super) const TYPE_TRANSPORT_HTTPUPGRADE_CONFIG: &str =
     "xray.transport.internet.httpupgrade.Config";
-#[cfg(all(test, feature = "httpupgrade"))]
-#[allow(dead_code)] // Kept for the Xray/v2ray wire-format test matrix.
+#[cfg(feature = "httpupgrade")]
 pub(super) const TYPE_TRANSPORT_HTTPUPGRADE_CONFIG_V2RAY: &str =
     "v2ray.core.transport.internet.httpupgrade.Config";
-#[cfg(all(test, feature = "grpc_transport"))]
+#[cfg(feature = "grpc_transport")]
 pub(super) const TYPE_TRANSPORT_GRPC_CONFIG: &str =
     "xray.transport.internet.grpc.encoding.Config";
-#[cfg(all(test, feature = "grpc_transport"))]
-#[allow(dead_code)] // Kept for the Xray/v2ray wire-format test matrix.
+#[cfg(feature = "grpc_transport")]
 pub(super) const TYPE_TRANSPORT_GRPC_CONFIG_V2RAY: &str =
     "v2ray.core.transport.internet.grpc.encoding.Config";
 #[cfg(feature = "tls")]
@@ -189,6 +190,11 @@ pub(super) struct ReceiverConfigPayload {
     pub(super) listen: Option<IpOrDomainPayload>,
     #[prost(message, optional, tag = "3")]
     pub(super) stream_settings: Option<StreamConfigPayload>,
+    #[prost(bool, tag = "4")]
+    pub(super) receive_original_destination: bool,
+    #[prost(message, optional, tag = "6")]
+    pub(super) sniffing:
+        Option<crate::config::server_config::sniffing_wire::SniffingPayload>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -211,8 +217,20 @@ pub(super) struct QuicParamsPayload {
     pub(super) keep_alive_period: i64,
     #[prost(bool, tag = "12")]
     pub(super) disable_path_mtu_discovery: bool,
-    #[prost(int64, tag = "13")]
+    #[prost(int64, tag = "15")]
     pub(super) max_incoming_streams: i64,
+    #[prost(uint64, tag = "3")]
+    pub(super) brutal_up: u64,
+    #[prost(uint64, tag = "4")]
+    pub(super) brutal_down: u64,
+    #[prost(bool, tag = "5")]
+    pub(super) brutal_disable_loss_compensation: bool,
+    #[prost(bool, tag = "13")]
+    pub(super) disable_chrome_parrot: bool,
+    #[prost(bool, tag = "14")]
+    pub(super) disable_gso: bool,
+    #[prost(bool, tag = "16")]
+    pub(super) disable_stateless_reset: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -316,6 +334,12 @@ pub(super) struct StreamConfigPayload {
     pub(super) security_settings: Vec<proto::xray::common::serial::TypedMessage>,
     #[prost(message, optional, tag = "12")]
     pub(super) quic_params: Option<QuicParamsPayload>,
+    #[prost(message, optional, tag = "6")]
+    pub(super) socket_settings: Option<SocketConfigPayload>,
+    #[prost(message, repeated, tag = "10")]
+    pub(super) udp_masks: Vec<proto::xray::common::serial::TypedMessage>,
+    #[prost(message, repeated, tag = "11")]
+    pub(super) tcp_masks: Vec<proto::xray::common::serial::TypedMessage>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -417,10 +441,8 @@ pub(super) struct XhttpConfigPayload {
 pub(super) struct VlessInboundConfigPayload {
     #[prost(message, repeated, tag = "1")]
     pub(super) clients: Vec<proto::xray::common::protocol::User>,
-    // Xray proxy/vless/inbound/config.proto. Keep opaque fallback bytes only
-    // to reject unsupported rules instead of silently discarding them.
-    #[prost(bytes = "vec", repeated, tag = "2")]
-    pub(super) fallbacks: Vec<Vec<u8>>,
+    #[prost(message, repeated, tag = "2")]
+    pub(super) fallbacks: Vec<VlessFallbackPayload>,
     #[prost(string, tag = "3")]
     pub(super) decryption: String,
     #[prost(uint32, tag = "4")]
@@ -431,6 +453,23 @@ pub(super) struct VlessInboundConfigPayload {
     pub(super) seconds_to: i64,
     #[prost(string, tag = "7")]
     pub(super) padding: String,
+}
+
+#[cfg(feature = "vless")]
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct VlessFallbackPayload {
+    #[prost(string, tag = "1")]
+    pub(super) name: String,
+    #[prost(string, tag = "2")]
+    pub(super) alpn: String,
+    #[prost(string, tag = "3")]
+    pub(super) path: String,
+    #[prost(string, tag = "4")]
+    pub(super) kind: String,
+    #[prost(string, tag = "5")]
+    pub(super) dest: String,
+    #[prost(uint64, tag = "6")]
+    pub(super) xver: u64,
 }
 
 #[cfg(feature = "vless")]
@@ -553,7 +592,6 @@ pub(super) struct WebsocketConfigPayload {
 }
 
 #[cfg(feature = "httpupgrade")]
-#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct HttpUpgradeConfigPayload {
     #[prost(string, tag = "1")]
@@ -569,7 +607,6 @@ pub(super) struct HttpUpgradeConfigPayload {
 }
 
 #[cfg(feature = "grpc_transport")]
-#[cfg(test)]
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct GrpcConfigPayload {
     #[prost(string, tag = "1")]
@@ -601,6 +638,28 @@ pub(super) struct TlsConfigPayload {
     pub(super) next_protocol: Vec<String>,
     #[prost(bool, tag = "6")]
     pub(super) disable_system_root: bool,
+    #[prost(bool, tag = "5")]
+    pub(super) enable_session_resumption: bool,
+    #[prost(string, tag = "7")]
+    pub(super) min_version: String,
+    #[prost(string, tag = "8")]
+    pub(super) max_version: String,
+    #[prost(string, tag = "9")]
+    pub(super) cipher_suites: String,
+    #[prost(bool, tag = "12")]
+    pub(super) reject_unknown_sni: bool,
+    #[prost(string, tag = "15")]
+    pub(super) master_key_log: String,
+    #[prost(string, repeated, tag = "16")]
+    pub(super) curve_preferences: Vec<String>,
+    #[prost(string, repeated, tag = "17")]
+    pub(super) verify_peer_cert_by_name: Vec<String>,
+    #[prost(bytes = "vec", tag = "18")]
+    pub(super) ech_server_keys: Vec<u8>,
+    #[prost(bytes = "vec", repeated, tag = "22")]
+    pub(super) pinned_peer_cert_sha256: Vec<Vec<u8>>,
+    #[prost(bool, tag = "23")]
+    pub(super) use_system_ca: bool,
 }
 
 #[cfg(feature = "tls")]
@@ -614,6 +673,14 @@ pub(super) struct TlsCertificatePayload {
     pub(super) certificate_path: String,
     #[prost(string, tag = "6")]
     pub(super) key_path: String,
+    #[prost(int32, tag = "3")]
+    pub(super) usage: i32,
+    #[prost(uint64, tag = "4")]
+    pub(super) ocsp_stapling: u64,
+    #[prost(bool, tag = "7")]
+    pub(super) one_time_loading: bool,
+    #[prost(bool, tag = "8")]
+    pub(super) build_chain: bool,
 }
 
 #[cfg(feature = "reality")]
@@ -657,4 +724,97 @@ pub(super) struct RealityConfigPayload {
     pub(super) spider_y: Vec<i64>,
     #[prost(string, tag = "31")]
     pub(super) master_key_log: String,
+    #[prost(message, optional, tag = "12")]
+    pub(super) limit_fallback_upload: Option<FallbackLimitPayload>,
+    #[prost(message, optional, tag = "13")]
+    pub(super) limit_fallback_download: Option<FallbackLimitPayload>,
+}
+
+#[cfg(feature = "reality")]
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct FallbackLimitPayload {
+    #[prost(uint64, tag = "1")]
+    pub(super) after_bytes: u64,
+    #[prost(uint64, tag = "2")]
+    pub(super) bytes_per_sec: u64,
+    #[prost(uint64, tag = "3")]
+    pub(super) burst_bytes_per_sec: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct RawConfigPayload {
+    #[prost(message, optional, tag = "2")]
+    pub(super) header_settings: Option<proto::xray::common::serial::TypedMessage>,
+    #[prost(bool, tag = "3")]
+    pub(super) accept_proxy_protocol: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct KcpConfigPayload {
+    #[prost(uint32, tag = "1")]
+    pub(super) mtu: u32,
+    #[prost(uint32, tag = "2")]
+    pub(super) tti: u32,
+    #[prost(uint32, tag = "3")]
+    pub(super) uplink_capacity: u32,
+    #[prost(uint32, tag = "4")]
+    pub(super) downlink_capacity: u32,
+    #[prost(uint32, tag = "5")]
+    pub(super) cwnd_multiplier: u32,
+    #[prost(uint32, tag = "6")]
+    pub(super) max_sending_window: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct SocketConfigPayload {
+    #[prost(int32, tag = "1")]
+    pub(super) mark: i32,
+    #[prost(int32, tag = "2")]
+    pub(super) tfo: i32,
+    #[prost(int32, tag = "3")]
+    pub(super) tproxy: i32,
+    #[prost(bool, tag = "4")]
+    pub(super) receive_original_dest_address: bool,
+    #[prost(bool, tag = "7")]
+    pub(super) accept_proxy_protocol: bool,
+    #[prost(int32, tag = "10")]
+    pub(super) tcp_keep_alive_interval: i32,
+    #[prost(int32, tag = "11")]
+    pub(super) tcp_keep_alive_idle: i32,
+    #[prost(string, tag = "12")]
+    pub(super) tcp_congestion: String,
+    #[prost(string, tag = "13")]
+    pub(super) interface: String,
+    #[prost(bool, tag = "14")]
+    pub(super) v6only: bool,
+    #[prost(int32, tag = "15")]
+    pub(super) tcp_window_clamp: i32,
+    #[prost(int32, tag = "16")]
+    pub(super) tcp_user_timeout: i32,
+    #[prost(int32, tag = "17")]
+    pub(super) tcp_max_seg: i32,
+    #[prost(bool, tag = "18")]
+    pub(super) penetrate: bool,
+    #[prost(bool, tag = "19")]
+    pub(super) tcp_mptcp: bool,
+    #[prost(message, repeated, tag = "20")]
+    pub(super) custom_sockopt: Vec<CustomSockoptPayload>,
+    #[prost(string, repeated, tag = "23")]
+    pub(super) trusted_x_forwarded_for: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct CustomSockoptPayload {
+    #[prost(string, tag = "1")]
+    pub(super) system: String,
+    #[prost(string, tag = "2")]
+    pub(super) network: String,
+    #[prost(string, tag = "3")]
+    pub(super) level: String,
+    #[prost(string, tag = "4")]
+    pub(super) opt: String,
+    #[prost(string, tag = "5")]
+    pub(super) value: String,
+    #[prost(string, tag = "6")]
+    pub(super) value_type: String,
 }

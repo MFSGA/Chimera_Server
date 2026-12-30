@@ -271,6 +271,7 @@ impl HttpTcpServerHandler {
                 .into_bytes()
                 .into_boxed_slice();
             return Ok(TcpServerSetupResult::TcpForward {
+                session_identity: Default::default(),
                 remote_location,
                 stream: server_stream,
                 need_initial_flush: true,
@@ -399,6 +400,7 @@ impl HttpTcpServerHandler {
             ))
         };
         Ok(TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location,
             stream,
             need_initial_flush: false,

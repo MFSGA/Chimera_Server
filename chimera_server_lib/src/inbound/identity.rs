@@ -13,7 +13,9 @@ use crate::handler::hysteria2::connection::HysteriaUserStore;
 #[cfg(feature = "shadowsocks")]
 use crate::handler::shadowsocks::ShadowsocksUserStore;
 #[cfg(feature = "vless")]
-use crate::handler::vless_handler::{CompiledVlessUsers, parse_vless_users};
+use crate::handler::vless_handler::CompiledVlessUsers;
+#[cfg(all(feature = "vless", test))]
+use crate::handler::vless_handler::parse_vless_users;
 #[cfg(feature = "wireguard")]
 use crate::wireguard::WireGuardPeerStore;
 #[cfg(feature = "trojan")]
@@ -40,7 +42,7 @@ struct VlessUserState {
 #[cfg(feature = "vless")]
 impl VlessUserStore {
     pub(super) fn new(users: Vec<VlessUser>) -> Self {
-        let compiled = Arc::new(parse_vless_users(&users));
+        let compiled = Arc::new(CompiledVlessUsers::managed(&users, None));
         Self {
             state: Arc::new(RwLock::new(VlessUserState { users, compiled })),
             updates: Arc::new(Mutex::new(())),
@@ -76,33 +78,136 @@ impl VlessUserStore {
         let mut users = self.snapshot();
         let update_in_place = update(&mut users)?;
         if update_in_place {
-            let compiled = Arc::new(parse_vless_users(&users));
+            let previous = self.compiled_snapshot();
+            let compiled =
+                Arc::new(CompiledVlessUsers::managed(&users, Some(&previous)));
             // Compile outside the state lock so handshakes wait only for the
             // short publication step. Serialize writers separately so
             // concurrent updates cannot overwrite one another with snapshots
             // based on the same old generation.
-            let (old_users, old_compiled) = {
+            let old_users = {
                 let mut state =
                     self.state.write().expect("VLESS user store lock poisoned");
                 let old_users = std::mem::replace(&mut state.users, users);
-                let old_compiled = std::mem::replace(&mut state.compiled, compiled);
-                (old_users, old_compiled)
+                state.compiled = Arc::clone(&compiled);
+                old_users
             };
-            // Free potentially large snapshots after releasing the state
-            // lock, keeping data-plane readers independent of drop work.
+            // Notify outside the reader lock, before the update returns.
+            // The writer guard also prevents a same-name re-add racing this step.
+            previous.revoke_replaced_by(&compiled);
             drop(old_users);
-            drop(old_compiled);
         }
         Ok(update_in_place)
     }
 }
 
+/// Bound before the listener starts. An accepted stream must never
+/// authenticate against a replacement that reuses the same inbound tag.
+#[cfg(feature = "vless")]
+#[derive(Debug)]
+pub(crate) struct VlessListener {
+    pub(super) tag: String,
+    users: Option<VlessUserStore>,
+    #[cfg(feature = "ws")]
+    pub(super) targets: Option<RwLock<Arc<super::VlessTarget>>>,
+    pub(crate) lifetime: crate::session::user::UserLifetime,
+}
+
+#[cfg(feature = "vless")]
+impl VlessListener {
+    #[cfg(feature = "ws")]
+    pub(crate) fn targets(&self) -> Option<Arc<super::VlessTarget>> {
+        Some(Arc::clone(
+            &self
+                .targets
+                .as_ref()?
+                .read()
+                .expect("VLESS target lock poisoned"),
+        ))
+    }
+
+    pub(crate) fn snapshot(&self, tag: &str) -> Option<Arc<CompiledVlessUsers>> {
+        if self.lifetime.is_revoked() || tag != self.tag {
+            return Some(Arc::default());
+        }
+        // A multi-target listener requires an explicit WS selection.
+        Some(
+            self.users
+                .as_ref()
+                .map(VlessUserStore::compiled_snapshot)
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// Only the manager owns this guard. Listener and connection tasks hold
+/// observers, so even a pending handshake cannot keep the owner alive.
+#[cfg(feature = "vless")]
+#[derive(Debug)]
+pub(super) struct VlessOwner(Arc<VlessListener>);
+
+#[cfg(feature = "vless")]
+impl Drop for VlessOwner {
+    fn drop(&mut self) {
+        self.0.lifetime.revoke();
+        #[cfg(feature = "ws")]
+        if let Some(tree) = self.0.targets() {
+            tree.revoke_replaced_by(None);
+        }
+        if let Some(users) = &self.0.users {
+            users
+                .compiled_snapshot()
+                .revoke_replaced_by(&CompiledVlessUsers::default());
+        }
+    }
+}
+
 impl InboundInstance {
+    #[cfg(feature = "vless")]
+    pub(super) fn vless_users(&self) -> Option<&VlessUserStore> {
+        self.vless.as_ref()?.0.users.as_ref()
+    }
+
+    #[cfg(all(feature = "ws", feature = "vless"))]
+    pub(super) fn multi_vless(&self) -> Option<&Arc<VlessListener>> {
+        let listener = &self.vless.as_ref()?.0;
+        listener.targets.as_ref()?;
+        Some(listener)
+    }
+
+    pub(super) fn listener_runtime(
+        &self,
+        runtime: crate::runtime::DataPlaneRuntime,
+    ) -> crate::runtime::DataPlaneRuntime {
+        #[cfg(feature = "vless")]
+        if let Some(owner) = &self.vless {
+            return runtime.with_vless_listener(Arc::clone(&owner.0));
+        }
+        runtime
+    }
+
     pub(super) fn new(generation: u64, config: ServerConfig) -> Self {
         Self {
             #[cfg(feature = "vless")]
-            vless_users: single_vless_users(&config.protocol)
-                .map(VlessUserStore::new),
+            vless: crate::config::server_config::vless_inbound::has_vless_target(
+                &config.protocol,
+            )
+            .then(|| {
+                let users =
+                    single_vless_users(&config.protocol).map(VlessUserStore::new);
+                VlessOwner(Arc::new(VlessListener {
+                    tag: config.tag.clone(),
+                    #[cfg(feature = "ws")]
+                    targets: users.is_none().then(|| {
+                        RwLock::new(super::VlessTarget::compile(
+                            &config.protocol,
+                            None,
+                        ))
+                    }),
+                    users,
+                    lifetime: crate::session::user::UserLifetime::managed(),
+                }))
+            }),
             #[cfg(feature = "vmess")]
             vmess_users: single_vmess_users(&config.protocol)
                 .map(VmessUserStore::new)
@@ -152,7 +257,7 @@ impl InboundInstance {
     pub(super) fn config_view(&self) -> ServerConfig {
         let mut config = self.config.clone();
         #[cfg(feature = "vless")]
-        if let Some(store) = &self.vless_users {
+        if let Some(store) = self.vless_users() {
             let users = store.snapshot();
             let _ = replace_single_vless_users(&mut config.protocol, &users);
         }
@@ -545,6 +650,7 @@ mod vless_store_tests {
 
     fn user(user_id: &str, user_label: &str) -> VlessUser {
         VlessUser {
+            testseed: Vec::new(),
             user_id: user_id.into(),
             user_label: user_label.into(),
             user_level: 0,
@@ -612,6 +718,69 @@ mod vless_store_tests {
         assert_eq!(result, Err("reject update"));
         assert!(Arc::ptr_eq(&initial_snapshot, &store.compiled_snapshot()));
         assert_eq!(store.snapshot()[0].user_label, "initial");
+    }
+
+    #[tokio::test]
+    async fn old_handshake_snapshot_cannot_start_after_remove_and_readd() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        let wire_id = crate::outbound::parse_xray_uuid(id).unwrap();
+        let store = VlessUserStore::new(vec![user(id, "a")]);
+        let stale = store.compiled_snapshot();
+        let original = &stale.find(&wire_id).unwrap().lifetime;
+        for result in [Ok(false), Err(())] {
+            assert_eq!(
+                store.update(|users| {
+                    users.clear();
+                    result
+                }),
+                result
+            );
+            assert_eq!(original.until_revoked(async { 1 }).await, Some(1));
+        }
+        store
+            .update(|users| {
+                users.clear();
+                Ok::<_, ()>(true)
+            })
+            .unwrap();
+        store
+            .update(|users| {
+                users.push(user(id, "a"));
+                Ok::<_, ()>(true)
+            })
+            .unwrap();
+
+        let fresh = store.compiled_snapshot();
+        let replacement = &fresh.find(&wire_id).unwrap().lifetime;
+        assert!(!original.same_instance(replacement));
+        // A TLS or slow VLESS handshake may finish with an old snapshot.
+        // It must neither trigger fallback nor poll the dial future once.
+        assert_eq!(
+            original.until_revoked(async { panic!("stale dial") }).await,
+            None::<()>
+        );
+        assert_eq!(replacement.until_revoked(async { 2 }).await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn promotion_of_duplicate_id_does_not_inherit_old_sessions() {
+        let id = "00000000-0000-4000-8000-000000000002";
+        let wire_id = crate::outbound::parse_xray_uuid(id).unwrap();
+        let store = VlessUserStore::new(vec![user(id, "first"), user(id, "second")]);
+        let old = store.compiled_snapshot();
+        let first = old.find(&wire_id).unwrap();
+        assert_eq!(first.user_label, "first");
+        store
+            .update(|users| {
+                users.remove(0);
+                Ok::<_, ()>(true)
+            })
+            .unwrap();
+        let new = store.compiled_snapshot();
+        let second = new.find(&wire_id).unwrap();
+        assert_eq!(second.user_label, "second");
+        assert_eq!(first.lifetime.until_revoked(async {}).await, None);
+        assert_eq!(second.lifetime.until_revoked(async {}).await, Some(()));
     }
 
     #[test]

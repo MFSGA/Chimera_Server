@@ -17,7 +17,8 @@ chimera_tls_wire = { workspace = true }
 chimera_mkcp = { workspace = true, optional = true, features = ["runtime"] }
 chimera_xudp_wire = { workspace = true, optional = true }
 chimera_reverse_mux_wire = { workspace = true, optional = true }
-chimera_proxy_protocol = { workspace = true }
+# The physical listener reads PROXY even in RAW-only builds.
+chimera_proxy_protocol = { workspace = true, features = ["inbound"] }
 chimera_vless_wire = { workspace = true, optional = true }
 chimera_grpc_wire = { workspace = true, optional = true }
 chimera_trojan_udp_wire = { workspace = true, optional = true }
@@ -116,15 +117,16 @@ hysteria = ["dep:reqwest", "uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:
 mkcp = ["dep:chimera_mkcp"]
 http = []
 mixed = ["http"]
-httpupgrade = ["chimera_proxy_protocol/inbound", "chimera_server_config/httpupgrade"]
+httpupgrade = ["chimera_server_config/httpupgrade"]
 grpc_transport = ["dep:chimera_grpc_wire", "chimera_server_config/grpc_transport"]
 trojan = ["dep:chimera_trojan_udp_wire", "chimera_server_config/trojan"]
-ws = ["chimera_proxy_protocol/inbound", "chimera_server_config/ws"]
+ws = ["chimera_server_config/ws"]
 # TLS also supports the existing XHTTP/3 inbound and outbound paths.
 tls = ["x509-parser", "chimera_stream/tls", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn"]
 reality = ["vless", "dep:chimera_reality", "chimera_reality/reality", "chimera_tls_wire/reality", "chimera_server_config/reality"]
 shadowsocks = ["md-5", "blake3", "aes", "chacha20poly1305"]
 vless = ["dep:chimera_xudp_wire", "dep:chimera_vless_wire", "chimera_server_config/vless"]
+vless-encryption = ["vless", "chimera_vless_wire/encryption"]
 vless-reverse = ["vless", "dep:chimera_reverse_mux_wire"]
 vmess = ["md-5", "shake", "sha1", "dep:chimera_xudp_wire", "chimera_server_config/vmess"]
 wireguard = ["dep:boringtun", "dep:tun", "chimera_server_config/wireguard"]
@@ -160,6 +162,7 @@ protocols = [
     "shadowsocks",
     "vless",
     "vless-reverse",
+    "vless-encryption",
     "vmess",
     "wireguard",
     "tuic",

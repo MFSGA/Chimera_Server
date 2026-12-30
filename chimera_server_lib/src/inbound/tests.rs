@@ -641,7 +641,9 @@ async fn cancelled_alter_recovery_does_not_revive_stale_generation() {
 async fn panel_ownership_is_explicit_and_does_not_follow_reused_tags() {
     let mut config = inbound("panel", 0);
     config.protocol = ServerProxyConfig::Vless {
+        decryption: Default::default(),
         users: vec![crate::config::server_config::VlessUser {
+            testseed: Vec::new(),
             user_id: "ead8da20-4cb2-414b-8b58-962eb1d4ad27".into(),
             user_label: "12".into(),
             user_level: 0,
@@ -671,4 +673,196 @@ async fn panel_ownership_is_explicit_and_does_not_follow_reused_tags() {
     tokio::time::timeout(Duration::from_secs(1), lease.interrupted())
         .await
         .unwrap();
+}
+
+#[cfg(feature = "vless")]
+fn vless_inbound(tag: &str, port: u16, label: &str) -> ServerConfig {
+    let mut cfg = inbound(tag, port);
+    cfg.protocol = ServerProxyConfig::Vless {
+        users: vec![super::VlessUser {
+            user_id: "7c1f799d-1a54-43e8-b600-3d447589f35a".into(),
+            user_label: label.into(),
+            user_level: 0,
+            flow: String::new(),
+            testseed: Vec::new(),
+            reverse: None,
+        }],
+        fallbacks: Vec::new(),
+        decryption: Default::default(),
+    };
+    cfg
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn stale_handshake_cannot_observe_same_tag_replacement_or_other_untagged_inbound()
+ {
+    let runtime = RuntimeState::new(
+        vec![
+            vless_inbound("", 10001, "first"),
+            vless_inbound("", 10002, "second"),
+            vless_inbound("edge", 10003, "old"),
+        ],
+        Vec::new(),
+    );
+    let manager = runtime.inbound_manager();
+    let listener = |index: usize| {
+        manager.state.read().unwrap().configs[index]
+            .listener_runtime(runtime.data_plane())
+            .inbound_handshake_runtime()
+    };
+    let first = listener(0).vless_users_snapshot("").unwrap();
+    let second = listener(1).vless_users_snapshot("").unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let stale = listener(2);
+    let before = stale.vless_users_snapshot("edge").unwrap();
+    let old = &before.iter().next().unwrap().lifetime;
+    assert!(!old.is_revoked());
+    manager.remove_config("edge").unwrap();
+    manager
+        .add_config(vless_inbound("edge", 10004, "new"))
+        .unwrap();
+    assert!(old.is_revoked());
+    assert_eq!(
+        stale.vless_users_snapshot("edge").unwrap().iter().count(),
+        0
+    );
+    let next = listener(2).vless_users_snapshot("edge").unwrap();
+    assert!(!next.iter().next().unwrap().lifetime.is_revoked());
+    assert!(!first.iter().next().unwrap().lifetime.is_revoked());
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn remove_and_recreate_closes_a_pending_vless_handshake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let port = free_localhost_port();
+    let runtime = RuntimeState::new(Vec::new(), Vec::new());
+    let manager = runtime.inbound_manager();
+    manager
+        .add_started(
+            runtime.data_plane(),
+            vless_inbound("edge", port, "original"),
+        )
+        .await
+        .unwrap();
+    let mut old = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    old.write_all(&[0, 1]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime.tracked_inbound_connection_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    manager.remove_started("edge").await.unwrap();
+    manager
+        .add_started(
+            runtime.data_plane(),
+            vless_inbound("edge", port, "replacement"),
+        )
+        .await
+        .unwrap();
+    let mut buf = [0];
+    let result = tokio::time::timeout(Duration::from_secs(2), old.read(&mut buf))
+        .await
+        .expect("stale handshake survived replacement");
+    assert!(
+        matches!(result, Ok(0))
+            || result
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+    );
+    assert!(wait_for_tcp_listener(port).await);
+    manager.remove_started("edge").await.unwrap();
+}
+
+#[cfg(all(feature = "vless", feature = "ws"))]
+#[tokio::test]
+async fn ws_targets_publish_atomically_and_only_removed_accounts_are_revoked() {
+    use crate::{
+        config::server_config::ws::WebsocketServerConfig, util::option::OneOrSome,
+    };
+    let mut cfg = inbound("paths", 10006);
+    let target = |label: &str| {
+        let mut protocol = vless_inbound("paths", 10006, label).protocol;
+        if let ServerProxyConfig::Vless { users, .. } = &mut protocol {
+            let mut next = users[0].clone();
+            next.user_id = "second-user".into();
+            next.user_label = "remove".into();
+            users.push(next);
+        }
+        WebsocketServerConfig {
+            matching_path: Some(format!("/{label}")),
+            matching_headers: None,
+            xray_mismatch_404: true,
+            trusted_x_forwarded_for: Vec::new(),
+            accept_proxy_protocol: false,
+            heartbeat_period: 0,
+            protocol,
+        }
+    };
+    cfg.protocol = ServerProxyConfig::Websocket {
+        targets: Box::new(OneOrSome::Some(vec![target("one"), target("two")])),
+    };
+    let runtime = RuntimeState::new(vec![cfg], Vec::new());
+    let manager = runtime.inbound_manager();
+    let bound = manager.state.read().unwrap().configs[0]
+        .listener_runtime(runtime.data_plane());
+    let select = |i| {
+        let mut context = bound.inbound_handshake_runtime();
+        context.select_websocket_target(i);
+        context.vless_users_snapshot("paths").unwrap()
+    };
+    let first = select(0);
+    let second = select(1);
+    let main = |users: &Arc<crate::handler::vless_handler::CompiledVlessUsers>| {
+        users.iter().next().unwrap().lifetime.clone()
+    };
+    let affected = |users: &Arc<
+        crate::handler::vless_handler::CompiledVlessUsers,
+    >| users.iter().nth(1).unwrap().lifetime.clone();
+    assert!(!main(&first).same_instance(&main(&second)));
+    assert_eq!(select(2).iter().count(), 0);
+    let alter = |fail| {
+        manager.alter_users(
+            runtime.data_plane(),
+            "paths",
+            move |original| {
+                let mut updated = original.clone();
+                let ServerProxyConfig::Websocket { targets } = &mut updated.protocol
+                else {
+                    unreachable!()
+                };
+                let OneOrSome::Some(targets) = targets.as_mut() else {
+                    unreachable!()
+                };
+                for child in targets {
+                    let ServerProxyConfig::Vless { users, .. } = &mut child.protocol
+                    else {
+                        unreachable!()
+                    };
+                    users.pop();
+                    if fail {
+                        return Err("rollback");
+                    }
+                }
+                Ok(updated)
+            },
+            |_, _| panic!("multiple targets cannot share a single store"),
+        )
+    };
+    assert!(alter(true).await.is_err());
+    assert!(Arc::ptr_eq(&first, &select(0)));
+    assert!(!affected(&first).is_revoked());
+    alter(false).await.unwrap();
+    assert!(affected(&first).is_revoked());
+    assert!(affected(&second).is_revoked());
+    assert_eq!(select(0).iter().count(), 1);
+    assert_eq!(select(1).iter().count(), 1);
+    assert!(main(&first).same_instance(&main(&select(0))));
+    assert!(!main(&second).is_revoked());
+    manager.remove_started("paths").await.unwrap();
+    assert!(main(&second).is_revoked());
 }

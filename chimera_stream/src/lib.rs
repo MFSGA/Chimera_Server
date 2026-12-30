@@ -71,6 +71,24 @@ impl AsyncStream for TcpStream {
     }
 }
 
+// Unix byte streams have no transport ping or raw TCP relay support.
+#[cfg(unix)]
+impl AsyncPing for tokio::net::UnixStream {
+    fn supports_ping(&self) -> bool {
+        false
+    }
+
+    fn poll_write_ping(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<bool>> {
+        Poll::Ready(Ok(false))
+    }
+}
+
+#[cfg(unix)]
+impl AsyncStream for tokio::net::UnixStream {}
+
 impl AsyncPing for UdpSocket {
     fn supports_ping(&self) -> bool {
         false

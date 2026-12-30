@@ -1,4 +1,17 @@
+#[path = "vless_support/ipv6.rs"]
+mod ipv6;
 mod tls_test_support;
+#[path = "xray_client_proxy_e2e/vless_dynamic.rs"]
+mod vless_dynamic;
+#[path = "xray_client_proxy_e2e/vless_encryption.rs"]
+mod vless_encryption;
+#[path = "vless_support/encryption.rs"]
+mod vless_fixture;
+#[path = "xray_client_proxy_e2e/vless_route.rs"]
+mod vless_route;
+#[cfg(unix)]
+#[path = "xray_client_proxy_e2e/vless_unix_fallback.rs"]
+mod vless_unix_fallback;
 
 use std::{
     env,
@@ -173,6 +186,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("reality-vision");
     let echo_addr = start_tcp_echo_server();
+    let udp_echo = start_udp_echo_server().await;
     let domain_echo_addr = start_tcp_echo_server_v6();
     let tls_echo_addr = start_tls_echo_server().await;
     let reality_dest_addr = start_tls13_dest().await;
@@ -182,6 +196,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
     let chimera_config_path = work_dir.join("chimera-reality-vision.json");
     let xray_config_path = work_dir.join("xray-reality-vision-client.json");
     let mut loopback_rules = vec![
+        json!({"action":"allow","network":"udp","port":udp_echo.port(),"ip":"127.0.0.1/32"}),
         json!({
             "action": "allow",
             "network": "tcp",
@@ -196,19 +211,22 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
         }),
     ];
     if let Some(domain_echo_addr) = domain_echo_addr {
-        for ip in ["127.0.0.1/32", "::1/128"] {
-            loopback_rules.push(json!({
-                "action": "allow",
-                "network": "tcp",
-                "port": domain_echo_addr.port(),
-                "ip": ip
-            }));
-        }
+        loopback_rules.push(json!({
+            "action": "allow",
+            "network": "tcp",
+            "port": domain_echo_addr.port(),
+            "ip": "::1/128"
+        }));
     }
 
+    // Do not rely on the host's localhost entry matching a v6-only listener.
     write_json(
         &chimera_config_path,
         json!({
+            "dns": {"hosts": {
+                "vision-v4.example.test": "127.0.0.1",
+                "vision-v6.example.test": "::1"
+            }},
             "inbounds": [{
                 "listen": "127.0.0.1",
                 "port": chimera_port,
@@ -250,7 +268,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
                 "port": xray_socks_port,
                 "protocol": "socks",
                 "tag": "socks-in",
-                "settings": {"auth": "noauth"}
+                "settings": {"auth": "noauth","udp": true}
             }],
             "outbounds": [{
                 "tag": "to-chimera",
@@ -287,12 +305,23 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
     let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port));
     assert_socks5_echo(socks_addr, echo_addr, b"reality-vision through xray client");
     assert_socks5_echo(socks_addr, echo_addr, &deterministic_payload(64 * 1024));
+    assert_socks5_domain_echo(
+        socks_addr,
+        "vision-v4.example.test",
+        echo_addr.port(),
+        b"reality-vision IPv4 domain target",
+    );
     if let Some(domain_echo_addr) = domain_echo_addr {
+        assert_socks5_echo(
+            socks_addr,
+            domain_echo_addr,
+            b"reality-vision IPv6 literal",
+        );
         assert_socks5_domain_echo(
             socks_addr,
-            "localhost",
+            "vision-v6.example.test",
             domain_echo_addr.port(),
-            b"reality-vision domain target",
+            b"reality-vision IPv6 domain target",
         );
     }
     assert_tls_echo_through_socks(
@@ -301,6 +330,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_reality_vision() {
         b"real tls application data through reality vision",
     )
     .await;
+    assert_socks5_udp_sequence(socks_addr, udp_echo, 16).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -335,6 +365,9 @@ async fn unauthenticated_plain_tcp_reaches_vless_fallback() {
                         "path": "/fallback",
                         "dest": path_fallback_addr.to_string()
                     }, {
+                        "path": "/ab",
+                        "dest": path_fallback_addr.to_string()
+                    }, {
                         "path": "/proxy-v1",
                         "dest": proxy_v1_addr.to_string(),
                         "xver": 1
@@ -357,8 +390,19 @@ async fn unauthenticated_plain_tcp_reaches_vless_fallback() {
     wait_for_tcp(chimera_addr);
     chimera.assert_running();
 
+    // An unauthenticated peer that sends a short, non-VLESS first
+    // flight must receive the fallback response without a half-close.
+    let mut short = TcpStream::connect(chimera_addr).unwrap();
+    short.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    short.write_all(b"ping").unwrap();
+    let mut echo = [0; 12];
+    short.read_exact(&mut echo).expect("short fallback");
+    assert_eq!(&echo, b"default:ping");
+    drop(short);
+
     for (path, marker) in [
         ("/fallback?query=1", b"path:".as_slice()),
+        ("/ab", b"path:".as_slice()),
         ("/proxy-v1", b"proxy-v1:".as_slice()),
         ("/proxy-v2", b"proxy-v2:".as_slice()),
         ("/other", b"default:".as_slice()),
@@ -391,6 +435,8 @@ async fn unauthenticated_tls_payload_reaches_vless_vision_fallback() {
     let name_fallback_addr = start_tcp_marker_echo_server(b"name:");
     let alpn_fallback_addr = start_tcp_marker_echo_server(b"alpn:");
     let path_fallback_addr = start_tcp_marker_echo_server(b"path:");
+    let global_path = start_tcp_marker_echo_server(b"global:");
+    let inherited_path = start_tcp_marker_echo_server(b"inherited:");
     let chimera_port = free_localhost_port();
     let (cert_path, key_path) = generate_test_certificate(&work_dir);
     let chimera_config_path =
@@ -425,6 +471,14 @@ async fn unauthenticated_tls_payload_reaches_vless_vision_fallback() {
                         "alpn": "h2",
                         "path": "/vision-fallback",
                         "dest": path_fallback_addr.to_string()
+                    }, {
+                        "alpn": "h2",
+                        "path": "/global",
+                        "dest": global_path.to_string()
+                    }, {
+                        "name": "localhost",
+                        "path": "/inherited",
+                        "dest": inherited_path.to_string()
                     }]
                 },
                 "streamSettings": {
@@ -460,6 +514,9 @@ async fn unauthenticated_tls_payload_reaches_vless_vision_fallback() {
             b"path:".as_slice(),
         ),
         ("localhost", true, "/other", b"alpn:".as_slice()),
+        ("localhost", true, "/inherited", b"inherited:".as_slice()),
+        ("localhost", true, "/global", b"global:".as_slice()),
+        ("sub.localhost", true, "/global", b"global:".as_slice()),
         ("localhost", false, "/other", b"name:".as_slice()),
         ("other.test", false, "/other", b"default:".as_slice()),
     ] {
@@ -605,6 +662,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
     let workspace = workspace_root();
     let work_dir = create_test_dir("tls-vision");
     let echo_addr = start_tcp_echo_server();
+    let udp_echo = start_udp_echo_server().await;
     let tls_echo_addr = start_tls_echo_server().await;
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
@@ -642,7 +700,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                     }
                 }
             }],
-            "outbounds": [loopback_tcp_freedom_outbound(&[echo_addr.port(), tls_echo_addr.port()])]
+            "outbounds": [loopback_freedom_outbound([("tcp",echo_addr.port()),("tcp",tls_echo_addr.port()),("udp",udp_echo.port())])]
         }),
     );
     write_json(
@@ -654,7 +712,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
                 "port": xray_socks_port,
                 "protocol": "socks",
                 "tag": "socks-in",
-                "settings": {"auth": "noauth"}
+                "settings": {"auth": "noauth","udp": true}
             }],
             "outbounds": [{
                 "tag": "to-chimera",
@@ -696,6 +754,7 @@ async fn xray_client_can_proxy_tcp_through_chimera_tls_vision() {
         b"real tls application data through tls vision direct",
     )
     .await;
+    assert_socks5_udp_sequence(socks_addr, udp_echo, 16).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1845,9 +1904,19 @@ impl VlessTransportCase {
     }
 }
 
-async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
+async fn run_xray_client_vless_transport_case(
+    case: VlessTransportCase,
+    multiplex: bool,
+) {
     let workspace = workspace_root();
-    let work_dir = create_test_dir(&format!("vless-{}", case.name()));
+    let work_dir = create_test_dir(&format!(
+        "vless-{}",
+        if multiplex {
+            "tcp-multiplex"
+        } else {
+            case.name()
+        }
+    ));
     let echo_addr = start_tcp_echo_server();
     let chimera_port = free_localhost_port();
     let xray_socks_port = free_localhost_port();
@@ -1928,29 +1997,30 @@ async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
             }]
         }),
     );
-    write_json(
-        &xray_config_path,
-        json!({
-            "log": {"loglevel": "warning"},
-            "inbounds": [{
-                "listen": "127.0.0.1",
-                "port": xray_socks_port,
-                "protocol": "socks",
-                "settings": {"auth": "noauth"}
-            }],
-            "outbounds": [{
-                "protocol": "vless",
-                "settings": {
-                    "address": "127.0.0.1",
-                    "port": chimera_port,
-                    "id": TEST_UUID,
-                    "encryption": "none"
-                },
-                "streamSettings": xray_stream
-            }]
-        }),
-    );
-
+    let mut client = json!({
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "listen": "127.0.0.1",
+            "port": xray_socks_port,
+            "protocol": "socks",
+            "settings": {"auth": "noauth"}
+        }],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {
+                "address": "127.0.0.1",
+                "port": chimera_port,
+                "id": TEST_UUID,
+                "encryption": "none"
+            },
+            "streamSettings": xray_stream
+        }]
+    });
+    if multiplex {
+        client["outbounds"][0]["settings"]["multiplex"] =
+            json!({"maxInnerConns": 4});
+    }
+    write_json(&xray_config_path, client);
     let mut chimera = start_chimera(&workspace, &work_dir, &chimera_config_path);
     wait_for_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, chimera_port)));
     chimera.assert_running();
@@ -1958,6 +2028,32 @@ async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
     let socks_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, xray_socks_port));
     wait_for_tcp(socks_addr);
     xray.assert_running();
+    if multiplex {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut first = connect_socks5_tcp(socks_addr, echo_addr).await;
+            let mut second = connect_socks5_tcp(socks_addr, echo_addr).await;
+            let a = deterministic_payload(4 * 1024 * 1024);
+            let b = vec![0x6d; 128 * 1024];
+            async fn round_trip(stream: &mut tokio::net::TcpStream, data: &[u8]) {
+                let (mut reader, mut writer) = stream.split();
+                let mut result = vec![0; data.len()];
+                tokio::try_join!(
+                    writer.write_all(data),
+                    reader.read_exact(&mut result)
+                )
+                .expect("multiplex round trip");
+                assert!(
+                    result == data,
+                    "multiplex crossed logical stream boundaries"
+                );
+            }
+            tokio::join!(round_trip(&mut first, &a), round_trip(&mut second, &b));
+            drop(first);
+            round_trip(&mut second, b"survives sibling closure").await;
+        })
+        .await
+        .expect("independent TCP streams must make progress");
+    }
     assert_socks5_echo(
         socks_addr,
         echo_addr,
@@ -1969,7 +2065,13 @@ async fn run_xray_client_vless_transport_case(case: VlessTransportCase) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera as server and ./xray as client for plain VLESS TCP"]
 async fn xray_client_can_proxy_tcp_through_chimera_vless_tcp() {
-    run_xray_client_vless_transport_case(VlessTransportCase::Tcp).await;
+    run_xray_client_vless_transport_case(VlessTransportCase::Tcp, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts a versioned Xray client with VLESS settings.multiplex"]
+async fn xray_client_vless_tcp_multiplex() {
+    run_xray_client_vless_transport_case(VlessTransportCase::Tcp, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4162,13 +4264,14 @@ async fn xray_client_global_xudp_end_to_end_perf_probe() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera as server and ./xray as client for VLESS WebSocket"]
 async fn xray_client_can_proxy_tcp_through_chimera_vless_ws() {
-    run_xray_client_vless_transport_case(VlessTransportCase::WebSocket).await;
+    run_xray_client_vless_transport_case(VlessTransportCase::WebSocket, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts Chimera as server and ./xray as client for VLESS WebSocket over TLS"]
 async fn xray_client_can_proxy_tcp_through_chimera_vless_wss() {
-    run_xray_client_vless_transport_case(VlessTransportCase::WebSocketTls).await;
+    run_xray_client_vless_transport_case(VlessTransportCase::WebSocketTls, false)
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5968,19 +6071,10 @@ fn start_tcp_echo_server() -> SocketAddr {
 }
 
 fn start_tcp_echo_server_v6() -> Option<SocketAddr> {
-    match try_start_tcp_echo_server_on(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) {
-        Ok(addr) => Some(addr),
-        Err(err)
-            if matches!(
-                err.kind(),
-                io::ErrorKind::AddrNotAvailable | io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            eprintln!("skipping IPv6 echo subcase: {err}");
-            None
-        }
-        Err(err) => panic!("bind IPv6 echo server: {err}"),
-    }
+    ipv6::loopback(try_start_tcp_echo_server_on(SocketAddr::from((
+        Ipv6Addr::LOCALHOST,
+        0,
+    ))))
 }
 
 fn start_tcp_echo_server_with_counter() -> (SocketAddr, Arc<AtomicUsize>) {
@@ -6536,28 +6630,7 @@ async fn start_tls_echo_server() -> SocketAddr {
 
 async fn start_tls13_dest_with_counter() -> (SocketAddr, Arc<AtomicUsize>) {
     install_rustls_provider();
-    let acceptor =
-        TlsAcceptor::from(Arc::new(tls_test_support::reality_destination_config()));
-    let listener =
-        TokioTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-            .await
-            .expect("bind tls dest");
-    let addr = listener.local_addr().expect("tls dest addr");
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let accepted_task = accepted.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _peer)) = listener.accept().await else {
-                break;
-            };
-            accepted_task.fetch_add(1, Ordering::SeqCst);
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let _ = acceptor.accept(stream).await;
-            });
-        }
-    });
-    (addr, accepted)
+    tls_test_support::start_reality_destination().await
 }
 
 fn tls_test_client_config() -> RustlsClientConfig {
@@ -6611,6 +6684,31 @@ async fn assert_socks5_udp_echo(
     target_addr: SocketAddr,
     payload: &[u8],
 ) {
+    assert_socks5_udp_packets(socks_addr, target_addr, [payload]).await;
+}
+
+async fn assert_socks5_udp_sequence(
+    socks_addr: SocketAddr,
+    target_addr: SocketAddr,
+    count: u8,
+) {
+    // Stay on one association past the Vision padding transition.
+    let packets = (1..=count)
+        .map(|n| vec![n; usize::from(n) * 73])
+        .collect::<Vec<_>>();
+    assert_socks5_udp_packets(
+        socks_addr,
+        target_addr,
+        packets.iter().map(Vec::as_slice),
+    )
+    .await;
+}
+
+async fn assert_socks5_udp_packets<'a>(
+    socks_addr: SocketAddr,
+    target_addr: SocketAddr,
+    packets: impl IntoIterator<Item = &'a [u8]>,
+) {
     let mut control = tokio::net::TcpStream::connect(socks_addr)
         .await
         .expect("connect xray SOCKS UDP control");
@@ -6651,25 +6749,30 @@ async fn assert_socks5_udp_echo(
     let mut request = vec![0x00, 0x00, 0x00, 0x01];
     request.extend_from_slice(&target_ip.octets());
     request.extend_from_slice(&target_addr.port().to_be_bytes());
-    request.extend_from_slice(payload);
-    udp.send_to(&request, relay_addr)
-        .await
-        .expect("send SOCKS UDP payload");
+    let header_len = request.len();
+    for payload in packets {
+        request.truncate(header_len);
+        request.extend_from_slice(payload);
+        udp.send_to(&request, relay_addr)
+            .await
+            .expect("send SOCKS UDP payload");
 
-    let mut response = vec![0u8; payload.len() + 64];
-    let (len, _) = tokio::time::timeout(IO_TIMEOUT, udp.recv_from(&mut response))
-        .await
-        .expect("SOCKS UDP echo timeout")
-        .expect("receive SOCKS UDP echo");
-    let payload_offset = socks_udp_payload_offset(&response[..len]);
-    assert_eq!(
-        len - payload_offset,
-        payload.len(),
-        "SOCKS UDP echo length mismatch: received {}, expected {}",
-        len - payload_offset,
-        payload.len()
-    );
-    assert_eq!(&response[payload_offset..len], payload);
+        let mut response = vec![0u8; payload.len() + 64];
+        let (len, _) =
+            tokio::time::timeout(IO_TIMEOUT, udp.recv_from(&mut response))
+                .await
+                .expect("SOCKS UDP echo timeout")
+                .expect("receive SOCKS UDP echo");
+        let payload_offset = socks_udp_payload_offset(&response[..len]);
+        assert_eq!(
+            len - payload_offset,
+            payload.len(),
+            "SOCKS UDP echo length mismatch: received {}, expected {}",
+            len - payload_offset,
+            payload.len()
+        );
+        assert_eq!(&response[payload_offset..len], payload);
+    }
 }
 
 #[cfg(target_os = "linux")]

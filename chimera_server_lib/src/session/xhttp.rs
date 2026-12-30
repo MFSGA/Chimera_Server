@@ -158,7 +158,6 @@ pub(crate) struct SessionCleanupGuard {
     pub(crate) session: Arc<XhttpSession>,
 }
 
-#[cfg(feature = "api")]
 impl SessionCleanupGuard {
     pub(crate) fn interrupter(&self) -> impl FnOnce() + Send + 'static + use<> {
         let sessions = self.sessions.clone();

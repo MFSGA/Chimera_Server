@@ -5,9 +5,38 @@ use bytes::Bytes;
 use bytes::{BufMut, BytesMut};
 use rand::RngExt;
 
-const LONG_PADDING_MIN: usize = 900;
-const LONG_PADDING_RANDOM_MAX: usize = 500;
-const SHORT_PADDING_RANDOM_MAX: usize = 256;
+/// Xray proxy.NewVisionWriter uses the first four testseed entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Padding(pub(super) [u32; 4]);
+impl Default for Padding {
+    fn default() -> Self {
+        Self([900, 500, 900, 256])
+    }
+}
+impl Padding {
+    pub(super) fn from_seed(seed: &[u32]) -> Self {
+        match seed {
+            &[threshold, long, base, short, ..] if long != 0 && short != 0 => {
+                Self([threshold, long, base, short])
+            }
+            _ => Self::default(),
+        }
+    }
+
+    fn length(self, content_len: usize, is_tls: bool) -> usize {
+        let [threshold, long, base, short] = self.0;
+        let mut rng = rand::rng();
+        let n = if is_tls && content_len < threshold as usize {
+            (base as usize)
+                .saturating_add(rng.random_range(0..long) as usize)
+                .saturating_sub(content_len)
+        } else {
+            rng.random_range(0..short) as usize
+        };
+        n.min(MAX_PADDING_SIZE.saturating_sub(content_len))
+    }
+}
+
 const MAX_PADDING_SIZE: usize = 8171;
 
 #[cfg(test)]
@@ -33,6 +62,7 @@ pub fn pad_with_command(
     Ok(output.freeze())
 }
 
+#[cfg(test)]
 pub fn append_with_uuid_and_command(
     output: &mut BytesMut,
     data: &[u8],
@@ -40,24 +70,33 @@ pub fn append_with_uuid_and_command(
     command: u8,
     is_tls: bool,
 ) -> io::Result<()> {
-    append(output, data, Some(uuid), command, is_tls)
+    append(
+        output,
+        data,
+        Some(uuid),
+        command,
+        is_tls,
+        Padding::default(),
+    )
 }
 
+#[cfg(test)]
 pub fn append_with_command(
     output: &mut BytesMut,
     data: &[u8],
     command: u8,
     is_tls: bool,
 ) -> io::Result<()> {
-    append(output, data, None, command, is_tls)
+    append(output, data, None, command, is_tls, Padding::default())
 }
 
-fn append(
+pub(super) fn append(
     output: &mut BytesMut,
     data: &[u8],
     uuid: Option<&[u8; 16]>,
     command: u8,
     is_tls: bool,
+    padding: Padding,
 ) -> io::Result<()> {
     let content_len = u16::try_from(data.len()).map_err(|_| {
         io::Error::new(
@@ -69,7 +108,7 @@ fn append(
             ),
         )
     })?;
-    let padding_len = calculate_padding_length(data.len(), is_tls);
+    let padding_len = padding.length(data.len(), is_tls);
     let padding_len_u16 = u16::try_from(padding_len).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -97,20 +136,21 @@ fn append(
     Ok(())
 }
 
-fn calculate_padding_length(content_len: usize, is_tls: bool) -> usize {
-    let mut rng = rand::rng();
-    let max_allowable = MAX_PADDING_SIZE.saturating_sub(content_len);
-
-    if is_tls && content_len < LONG_PADDING_MIN {
-        let random_part = rng.random_range(0..LONG_PADDING_RANDOM_MAX);
-        let padding = LONG_PADDING_MIN
-            .saturating_sub(content_len)
-            .saturating_add(random_part);
-        std::cmp::min(padding, max_allowable)
-    } else {
-        let padding = rng.random_range(0..SHORT_PADDING_RANDOM_MAX);
-        std::cmp::min(padding, max_allowable)
-    }
+#[test]
+fn custom_padding_is_bounded_and_respects_both_ranges() {
+    let custom = Padding::from_seed(&[500, 1, 600, 1, 9000]);
+    assert_eq!(custom.length(499, true), 101);
+    assert_eq!(custom.length(500, true), 0);
+    assert_eq!(custom.length(30, false), 0);
+    assert_eq!(Padding::from_seed(&[3, 4]), Padding::default());
+    assert_eq!(
+        Padding::from_seed(&[10000, 1, 15000, 1]).length(8000, true),
+        171
+    );
+    let mut buf = BytesMut::new();
+    append(&mut buf, &[0u8; 100], None, 1, true, custom).unwrap();
+    assert_eq!(u16::from_be_bytes([buf[3], buf[4]]), 500);
+    assert_eq!(buf.len(), 605);
 }
 
 #[cfg(test)]

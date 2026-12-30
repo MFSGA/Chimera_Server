@@ -36,6 +36,7 @@ pub(crate) struct XudpMessageStream {
     // KEEP frames that were read ahead from the physical stream.
     buffer: BytesMut,
     sessions: HashMap<u16, XudpSessionState>,
+    allow_tcp: bool,
     consecutive_control_frames: usize,
     writer: WriteHalf<Box<dyn AsyncStream>>,
     pending_write: BytesMut,
@@ -76,6 +77,7 @@ impl XudpMessageStream {
             receiver,
             buffer: BytesMut::new(),
             sessions: HashMap::new(),
+            allow_tcp: false,
             consecutive_control_frames: 0,
             writer,
             pending_write: BytesMut::new(),
@@ -84,6 +86,13 @@ impl XudpMessageStream {
             pending_end_reply: None,
             reader_task: Some(reader_task),
         }
+    }
+
+    /// Only a non-Vision VLESS account may negotiate TCP children.
+    #[cfg(feature = "vless")]
+    pub(crate) fn allow_tcp(mut self, allowed: bool) -> Self {
+        self.allow_tcp = allowed;
+        self
     }
 
     fn poll_reader_task_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -129,6 +138,54 @@ impl XudpMessageStream {
         Poll::Ready(Ok(()))
     }
 
+    // Reading an unknown KEEP may have partially written an END when another
+    // child wins select!. Complete it before accepting that child's data.
+    fn drain_read_reply(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.pending_end_reply.is_some() {
+            std::task::ready!(self.poll_pending_end_reply(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_data(
+        &mut self,
+        cx: &mut Context<'_>,
+        session_id: u16,
+        payload: &[u8],
+        source: Option<&SocketAddr>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self;
+        std::task::ready!(this.drain_read_reply(cx))?;
+        if this.pending_write.is_empty() {
+            if payload.len() > u16::MAX as usize {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "XUDP payload exceeds 65535 bytes",
+                )));
+            }
+            if let Some(prefix) = this.write_prefix.take() {
+                this.pending_write.extend_from_slice(&prefix);
+            }
+            let metadata = FrameMetadata {
+                session_id,
+                status: SessionStatus::Keep,
+                option: FrameOption::default().with_data(),
+                target: source
+                    .map(|addr| NetLocation::from_ip_addr(addr.ip(), addr.port())),
+                network: source.map(|_| TargetNetwork::Udp),
+                global_id: None,
+            };
+            metadata.encode(&mut this.pending_write)?;
+            this.pending_write.put_u16(payload.len() as u16);
+            this.pending_write.extend_from_slice(payload);
+            this.pending_write_offset = 0;
+        }
+        this.poll_pending_write(cx)
+    }
+
     fn poll_pending_end_reply(
         &mut self,
         cx: &mut Context<'_>,
@@ -161,6 +218,7 @@ impl XudpMessageStream {
 
         match self.poll_pending_write(cx) {
             Poll::Ready(Ok(())) => {
+                std::task::ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
                 self.pending_end_reply = None;
                 Poll::Ready(Ok(Some(SessionMessage::End { session_id })))
             }
@@ -191,11 +249,24 @@ impl AsyncReadSessionMessage for XudpMessageStream {
             Poll::Pending => return Poll::Pending,
         }
         loop {
-            match decode_frame_with_control_count(
+            match decode_carrier_frame(
                 &mut this.buffer,
                 &mut this.sessions,
                 &mut this.consecutive_control_frames,
+                this.allow_tcp,
             )? {
+                #[cfg(feature = "vless")]
+                Some(DecodedFrame::Tcp {
+                    session_id,
+                    target,
+                    payload,
+                }) => {
+                    return Poll::Ready(Ok(SessionMessage::Tcp {
+                        session_id,
+                        target,
+                        payload,
+                    }));
+                }
                 Some(DecodedFrame::Data {
                     session_id,
                     payload,
@@ -251,31 +322,18 @@ impl AsyncWriteSessionMessage for XudpMessageStream {
         payload: &[u8],
         source: &SocketAddr,
     ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        if this.pending_write.is_empty() {
-            if payload.len() > u16::MAX as usize {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "XUDP payload exceeds 65535 bytes",
-                )));
-            }
-            if let Some(prefix) = this.write_prefix.take() {
-                this.pending_write.extend_from_slice(&prefix);
-            }
-            let metadata = FrameMetadata {
-                session_id,
-                status: SessionStatus::Keep,
-                option: FrameOption::default().with_data(),
-                target: Some(NetLocation::from_ip_addr(source.ip(), source.port())),
-                network: Some(TargetNetwork::Udp),
-                global_id: None,
-            };
-            metadata.encode(&mut this.pending_write)?;
-            this.pending_write.put_u16(payload.len() as u16);
-            this.pending_write.extend_from_slice(payload);
-            this.pending_write_offset = 0;
-        }
-        this.poll_pending_write(cx)
+        self.get_mut()
+            .poll_data(cx, session_id, payload, Some(source))
+    }
+
+    #[cfg(feature = "vless")]
+    fn poll_write_tcp_message(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        session_id: u16,
+        payload: &[u8],
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().poll_data(cx, session_id, payload, None)
     }
 
     fn poll_write_session_end(
@@ -285,6 +343,7 @@ impl AsyncWriteSessionMessage for XudpMessageStream {
         has_error: bool,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        std::task::ready!(this.drain_read_reply(cx))?;
         if this.pending_write.is_empty() {
             this.sessions.remove(&session_id);
             if let Some(prefix) = this.write_prefix.take() {
@@ -379,12 +438,19 @@ where
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct XudpSessionState {
+    network: TargetNetwork,
     target: NetLocation,
     global_id: Option<[u8; 8]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DecodedFrame {
+    #[cfg(feature = "vless")]
+    Tcp {
+        session_id: u16,
+        target: Option<NetLocation>,
+        payload: bytes::Bytes,
+    },
     Data {
         session_id: u16,
         payload: BytesMut,
@@ -407,10 +473,20 @@ fn decode_frame(
     decode_frame_with_control_count(input, sessions, &mut consecutive_control_frames)
 }
 
+#[cfg(test)]
 fn decode_frame_with_control_count(
     input: &mut BytesMut,
     sessions: &mut HashMap<u16, XudpSessionState>,
     consecutive_control_frames: &mut usize,
+) -> std::io::Result<Option<DecodedFrame>> {
+    decode_carrier_frame(input, sessions, consecutive_control_frames, false)
+}
+
+fn decode_carrier_frame(
+    input: &mut BytesMut,
+    sessions: &mut HashMap<u16, XudpSessionState>,
+    consecutive_control_frames: &mut usize,
+    allow_tcp: bool,
 ) -> std::io::Result<Option<DecodedFrame>> {
     loop {
         if input.len() < 2 {
@@ -462,6 +538,81 @@ fn decode_frame_with_control_count(
                 reply: false,
             }));
         }
+        let id = metadata.session_id;
+        if metadata.status == SessionStatus::New
+            && allow_tcp
+            && sessions.len() >= 1024
+            && !sessions.contains_key(&id)
+        {
+            return Ok(Some(DecodedFrame::End {
+                session_id: id,
+                reply: true,
+            }));
+        }
+        #[cfg(feature = "vless")]
+        if allow_tcp {
+            let was_tcp = sessions
+                .get(&id)
+                .is_some_and(|s| s.network == TargetNetwork::Tcp);
+            let open_tcp = metadata.status == SessionStatus::New
+                && metadata.network == Some(TargetNetwork::Tcp);
+            let keep_tcp = metadata.status == SessionStatus::Keep && was_tcp;
+            if open_tcp
+                || (keep_tcp && metadata.option.has_data() && complete.len() > 2)
+            {
+                let target = if open_tcp {
+                    let target = metadata.target.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "missing Mux TCP target",
+                        )
+                    })?;
+                    sessions.insert(
+                        id,
+                        XudpSessionState {
+                            network: TargetNetwork::Tcp,
+                            target: target.clone(),
+                            global_id: None,
+                        },
+                    );
+                    Some(target)
+                } else {
+                    None
+                };
+                let payload = if metadata.option.has_data() {
+                    complete.advance(2);
+                    complete.freeze()
+                } else {
+                    bytes::Bytes::new()
+                };
+                *consecutive_control_frames = 0;
+                return Ok(Some(DecodedFrame::Tcp {
+                    session_id: id,
+                    target,
+                    payload,
+                }));
+            }
+            if metadata.status == SessionStatus::New && was_tcp {
+                sessions.remove(&id);
+                // A metadata-only UDP NEW also retires the previous TCP child.
+                if !metadata.option.has_data() || complete.len() == 2 {
+                    if let Some(target) = metadata.target {
+                        sessions.insert(
+                            id,
+                            XudpSessionState {
+                                network: TargetNetwork::Udp,
+                                target,
+                                global_id: normalize_global_id(metadata.global_id),
+                            },
+                        );
+                    }
+                    return Ok(Some(DecodedFrame::End {
+                        session_id: id,
+                        reply: false,
+                    }));
+                }
+            }
+        }
         if metadata.network == Some(TargetNetwork::Tcp) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
@@ -490,7 +641,11 @@ fn decode_frame_with_control_count(
                 if let Some(target) = metadata.target.clone() {
                     sessions.insert(
                         metadata.session_id,
-                        XudpSessionState { target, global_id },
+                        XudpSessionState {
+                            target,
+                            global_id,
+                            network: TargetNetwork::Udp,
+                        },
                     );
                 }
             }

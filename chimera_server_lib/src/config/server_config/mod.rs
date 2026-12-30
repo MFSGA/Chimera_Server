@@ -1,14 +1,17 @@
 mod builder;
 mod plan;
 pub mod quic;
+pub(crate) mod sniffing_wire;
 mod types;
+#[cfg(feature = "vless")]
+mod vless_fallback;
 #[cfg(feature = "vless")]
 pub(crate) mod vless_inbound;
 
-#[cfg(feature = "api")]
-pub(crate) use builder::collect_xhttp_settings_from_json;
 #[cfg(all(feature = "wireguard", feature = "api"))]
 pub(crate) use builder::decode_wireguard_key;
+#[cfg(feature = "api")]
+pub(crate) use builder::{build_received_inbound, compile_received_sniffing};
 #[cfg(feature = "ws")]
 pub mod ws;
 
@@ -20,21 +23,23 @@ pub use types::HttpUser;
 #[cfg(feature = "tuic")]
 pub use types::TuicServerConfig;
 #[cfg(feature = "vless")]
-pub use types::{VlessFallback, VlessReverseConfig, VlessUser};
+pub use types::{VlessDecryption, VlessReverseConfig, VlessUser};
 #[cfg(feature = "wireguard")]
 pub use types::{
     WireGuardAddress, WireGuardAllowedIp, WireGuardDomainStrategy,
     WireGuardPeerConfig, WireGuardServerConfig,
 };
+#[cfg(feature = "vless")]
+pub use vless_fallback::{VlessFallback, VlessFallbackTarget};
 
 #[cfg(feature = "grpc_transport")]
 pub use types::GrpcServerConfig;
 #[allow(unused_imports)]
 pub use types::{
     CustomSocketOption, InboundSniffingConfig, ServerConfig, ServerProxyConfig,
-    SocksUser, SocksUserStore, TcpBrutalConfig, TcpSocketPolicy, XhttpDataPlacement,
-    XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement, XhttpPlacement,
-    XhttpServerConfig,
+    SocksUser, SocksUserStore, TProxyMode, TcpBrutalConfig, TcpSocketPolicy,
+    XhttpDataPlacement, XhttpMode, XhttpPaddingMethod, XhttpPaddingPlacement,
+    XhttpPlacement, XhttpServerConfig,
 };
 #[cfg(feature = "hysteria")]
 #[allow(unused_imports)]

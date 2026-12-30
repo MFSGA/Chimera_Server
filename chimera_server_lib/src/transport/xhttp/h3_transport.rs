@@ -272,10 +272,10 @@ pub(super) fn configured_xhttp_receive_window(
 
 #[cfg(feature = "tls")]
 pub(super) async fn start_xhttp_h3_server(
-    bind_addr: std::net::SocketAddr,
+    bind_location: &crate::address::BindLocation,
     tls_config: Arc<rustls::ServerConfig>,
     transport_config: quinn::TransportConfig,
-    state: Arc<AppState>,
+    make_state: impl Fn() -> Arc<AppState>,
     socket_policy: Option<TcpSocketPolicy>,
 ) -> std::io::Result<Vec<tokio::task::JoinHandle<()>>> {
     let quic_crypto: quinn::crypto::rustls::QuicServerConfig =
@@ -292,65 +292,80 @@ pub(super) async fn start_xhttp_h3_server(
             "receiveOriginalDestAddress is not applicable to XHTTP HTTP/3",
         ));
     }
-    let bind_interface = socket_policy
-        .as_ref()
-        .and_then(|policy| policy.bind_interface.clone());
-    let socket = crate::util::socket::new_socket2_udp_socket_with_buffer_size(
-        bind_addr.is_ipv6(),
-        bind_interface,
-        None,
-        true,
-        Some(8_625_000),
-    )?;
-    if socket_policy
-        .as_ref()
-        .is_some_and(|policy| policy.ipv6_only)
-    {
-        if !bind_addr.is_ipv6() {
+    // Quinn starts its endpoint driver on construction. Reserve all UDP
+    // ports first so a busy port cannot leave an earlier driver running.
+    let mut sockets = Vec::new();
+    for bind_addr in crate::transport::listen_addresses(bind_location).await? {
+        let bind_interface = socket_policy
+            .as_ref()
+            .and_then(|policy| policy.bind_interface.clone());
+        let socket = crate::util::socket::new_socket2_udp_socket_with_buffer_size(
+            bind_addr.is_ipv6(),
+            bind_interface,
+            None,
+            true,
+            Some(8_625_000),
+        )?;
+        if socket_policy
+            .as_ref()
+            .is_some_and(|policy| policy.ipv6_only)
+        {
+            if !bind_addr.is_ipv6() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sockopt.v6only requires an IPv6 XHTTP HTTP/3 listener",
+                ));
+            }
+            socket.set_only_v6(true)?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(policy) = socket_policy.as_ref() {
+            let fd = socket.as_raw_fd();
+            if let Some(mark) = policy.mark {
+                crate::util::socket::configure_socket_mark(fd, mark)?;
+            }
+            if policy.tproxy.enabled() {
+                crate::util::socket::configure_ip_transparent(fd)?;
+            }
+            crate::util::socket::configure_custom_sockopt(
+                fd,
+                if bind_addr.is_ipv6() { "udp6" } else { "udp4" },
+                &policy.custom_sockopt,
+            )?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if socket_policy.as_ref().is_some_and(|policy| {
+            policy.mark.is_some()
+                || policy.tproxy.enabled()
+                || !policy.custom_sockopt.is_empty()
+        }) {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "sockopt.v6only requires an IPv6 XHTTP HTTP/3 listener",
+                std::io::ErrorKind::Unsupported,
+                "configured XHTTP HTTP/3 listener socket options are unsupported on this platform",
             ));
         }
-        socket.set_only_v6(true)?;
+        socket.bind(&socket2::SockAddr::from(bind_addr))?;
+        sockets.push(socket);
     }
-    #[cfg(target_os = "linux")]
-    if let Some(policy) = socket_policy.as_ref() {
-        let fd = socket.as_raw_fd();
-        if let Some(mark) = policy.mark {
-            crate::util::socket::configure_socket_mark(fd, mark)?;
-        }
-        if policy.transparent {
-            crate::util::socket::configure_ip_transparent(fd)?;
-        }
-        crate::util::socket::configure_custom_sockopt(
-            fd,
-            if bind_addr.is_ipv6() { "udp6" } else { "udp4" },
-            &policy.custom_sockopt,
-        )?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    if socket_policy.as_ref().is_some_and(|policy| {
-        policy.mark.is_some()
-            || policy.transparent
-            || !policy.custom_sockopt.is_empty()
-    }) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "configured XHTTP HTTP/3 listener socket options are unsupported on this platform",
-        ));
-    }
-    socket.bind(&socket2::SockAddr::from(bind_addr))?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(server_config),
-        socket.into(),
-        Arc::new(quinn::TokioRuntime),
-    )?;
-    let listener_addr = endpoint.local_addr()?;
+    let endpoints = sockets
+        .into_iter()
+        .map(|socket| {
+            let endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_config.clone()),
+                socket.into(),
+                Arc::new(quinn::TokioRuntime),
+            )?;
+            Ok((endpoint.local_addr()?, endpoint))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
 
-    let handle = tokio::spawn(async move {
-        let _cancel_on_drop = CancelOnDrop(state.shutdown.clone());
+    let mut tasks = Vec::with_capacity(endpoints.len());
+    for (listener_addr, endpoint) in endpoints {
+        let state = make_state();
+        let shutdown = CancelOnDrop(state.shutdown.clone());
+        tasks.push(tokio::spawn(async move {
+        let _cancel_on_drop = shutdown;
         loop {
             let incoming = match crate::transport::accept_quic_with_health(
                 &endpoint,
@@ -445,9 +460,9 @@ pub(super) async fn start_xhttp_h3_server(
                 }
             });
         }
-    });
-
-    Ok(vec![handle])
+    }));
+    }
+    Ok(tasks)
 }
 
 #[cfg(feature = "tls")]

@@ -1,221 +1,155 @@
-use std::io;
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Reads a PROXY v1/v2 header and returns the reported source endpoint.
-///
-/// `Ok(None)` represents a valid header that does not provide an IP endpoint,
-/// such as `UNKNOWN`, `LOCAL`, or a UNIX address block.
-pub async fn read_proxy_protocol<R>(
-    stream: &mut R,
-) -> io::Result<Option<std::net::SocketAddr>>
-where
-    R: AsyncRead + Unpin,
-{
-    const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
+/// IP endpoints described by one physical PROXY protocol header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProxyEndpoints {
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+}
 
+/// Source-only compatibility API for standalone HTTP transport handlers.
+pub async fn read_proxy_protocol<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> io::Result<Option<SocketAddr>> {
+    Ok(read_proxy_endpoints(stream).await?.map(|p| p.source))
+}
+
+/// Read exactly one v1/v2 header. UNKNOWN, LOCAL and UNIX descriptions do
+/// not replace IP endpoints. The transport owner applies the read deadline.
+/// Limits and valid family/transport pairs follow go-proxyproto v0.16.0.
+pub async fn read_proxy_endpoints<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> io::Result<Option<ProxyEndpoints>> {
+    const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
     let mut prefix = [0u8; 12];
     stream.read_exact(&mut prefix).await?;
     if &prefix == V2_SIGNATURE {
-        let mut fixed = [0u8; 4];
-        stream.read_exact(&mut fixed).await?;
-        let version_command = fixed[0];
-        if version_command >> 4 != 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid PROXY protocol v2 version",
-            ));
-        }
-        let family_protocol = fixed[1];
-        let payload_len = u16::from_be_bytes([fixed[2], fixed[3]]) as usize;
-        let mut payload = vec![0u8; payload_len];
-        stream.read_exact(&mut payload).await?;
-
-        if version_command & 0x0f == 0 {
-            // go-proxyproto v0.9.2 (used by Xray v26.2.6) still validates the
-            // address-block length for LOCAL frames when the family nibble is
-            // IPv4, IPv6, or UNIX. The transport nibble itself is ignored for
-            // this check. UNSPEC/unknown families remain length-agnostic.
-            let minimum_address_len = match family_protocol >> 4 {
-                1 => Some(12),
-                2 => Some(36),
-                3 => Some(216),
-                _ => None,
-            };
-            if minimum_address_len.is_some_and(|minimum| payload_len < minimum) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid PROXY protocol v2 LOCAL address length",
-                ));
-            }
-            return Ok(None);
-        }
-        if version_command & 0x0f != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported PROXY protocol v2 command",
-            ));
-        }
-        let family = family_protocol >> 4;
-        let transport = family_protocol & 0x0f;
-        match family {
-            1 if payload.len() >= 12 => {
-                let source = std::net::Ipv4Addr::new(
-                    payload[0], payload[1], payload[2], payload[3],
-                );
-                let source_port = u16::from_be_bytes([payload[8], payload[9]]);
-                Ok(Some(std::net::SocketAddr::new(source.into(), source_port)))
-            }
-            2 if payload.len() >= 36 => {
-                let mut source = [0u8; 16];
-                source.copy_from_slice(&payload[..16]);
-                let source_port = u16::from_be_bytes([payload[32], payload[33]]);
-                Ok(Some(std::net::SocketAddr::new(
-                    canonicalize_xray_proxy_ip(
-                        std::net::Ipv6Addr::from(source).into(),
-                    ),
-                    source_port,
-                )))
-            }
-            // go-proxyproto v0.9.2 accepts UNIX addresses but Xray's
-            // HTTPUpgrade path only needs the connection to proceed. Chimera's
-            // logical peer type is SocketAddr, so consume the address block and
-            // keep the underlying TCP peer instead of rejecting the handshake.
-            3 if payload.len() >= 216 => Ok(None),
-            // The v0.9.2 parser also accepts the odd half-specified family /
-            // transport combinations where exactly one nibble is UNSPEC. They
-            // carry no IP endpoint, so there is nothing to override locally.
-            0 if transport != 0 => Ok(None),
-            4..=15 if transport == 0 => Ok(None),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported PROXY protocol v2 address family",
-            )),
-        }
-    } else if prefix.starts_with(b"PROXY") {
-        let mut line = prefix.to_vec();
-        while !line.ends_with(b"\r\n") {
-            // go-proxyproto v0.9.2 caps the complete PROXY v1 line at 107
-            // bytes, including CRLF. Reject before reading byte 108 so the
-            // boundary matches Xray v26.2.6 exactly.
-            if line.len() >= 107 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "PROXY protocol v1 header is too long",
-                ));
-            }
-            line.push(stream.read_u8().await?);
-        }
-        let line = std::str::from_utf8(&line).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid PROXY protocol v1 encoding: {error}"),
-            )
-        })?;
-        // go-proxyproto v0.9.2 (used by Xray v26.2.6) splits the v1 line on
-        // literal single spaces. Repeated whitespace therefore produces empty
-        // fields instead of being collapsed like `split_whitespace()` would.
-        let mut fields = line.trim_end_matches("\r\n").split(' ');
-        // go-proxyproto v0.9.2 dispatches v1 after peeking only the first five
-        // bytes ("PROXY") and does not revalidate the complete first token.
-        // Xray v26.2.6 therefore accepts quirks such as "PROXYjunk TCP4 ...".
-        let _signature_token = fields.next();
-        let family = fields.next().unwrap_or_default();
-        if family == "UNKNOWN" {
-            return Ok(None);
-        }
-        if !matches!(family, "TCP4" | "TCP6") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported PROXY protocol v1 family",
-            ));
-        }
-        let source_ip = fields
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "missing PROXY source IP")
-            })?
-            .parse::<std::net::IpAddr>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid PROXY source IP: {error}"),
-                )
-            })?;
-        let destination_ip = fields
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing PROXY destination IP",
-                )
-            })?
-            .parse::<std::net::IpAddr>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid PROXY destination IP: {error}"),
-                )
-            })?;
-        let source_port = fields
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing PROXY source port",
-                )
-            })?
-            .parse::<u16>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid PROXY source port: {error}"),
-                )
-            })?;
-        let _destination_port = fields
-            .next()
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing PROXY destination port",
-                )
-            })?
-            .parse::<u16>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid PROXY destination port: {error}"),
-                )
-            })?;
-        // Xray's go-proxyproto v0.9.2 only requires at least the six standard
-        // TCP4/TCP6 tokens and ignores any trailing tokens before CRLF.
-        if (family == "TCP4" && (!source_ip.is_ipv4() || !destination_ip.is_ipv4()))
-            || (family == "TCP6"
-                && (!source_ip.is_ipv6() || !destination_ip.is_ipv6()))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid PROXY protocol v1 address family",
-            ));
-        }
-        Ok(Some(std::net::SocketAddr::new(
-            canonicalize_xray_proxy_ip(source_ip),
-            source_port,
-        )))
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "missing required PROXY protocol header",
-        ))
+        return read_v2(stream).await;
     }
+    if !prefix.starts_with(b"PROXY ") {
+        return Err(invalid("missing required PROXY protocol header"));
+    }
+    let mut line = prefix.to_vec();
+    while !line.ends_with(b"\n") {
+        if line.len() >= 107 {
+            return Err(invalid("PROXY protocol v1 header is too long"));
+        }
+        line.push(stream.read_u8().await?);
+    }
+    let body = line
+        .strip_suffix(b"\r\n")
+        .ok_or_else(|| invalid("invalid PROXY v1 terminator"))?;
+    if body.contains(&b'\n') || body.contains(&b'\r') {
+        return Err(invalid("invalid PROXY v1 line"));
+    }
+    parse_v1(body)
 }
 
-fn canonicalize_xray_proxy_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(ipv6) => ipv6
-            .to_ipv4_mapped()
-            .map(std::net::IpAddr::V4)
-            .unwrap_or(std::net::IpAddr::V6(ipv6)),
-        ipv4 => ipv4,
+fn parse_v1(line: &[u8]) -> io::Result<Option<ProxyEndpoints>> {
+    // UNKNOWN may carry arbitrary additional data which must be ignored.
+    let mut fields = line.split(|&b| b == b' ');
+    if fields.next() != Some(b"PROXY".as_slice()) {
+        return Err(invalid("missing required PROXY protocol header"));
     }
+    let ipv4 = match fields.next().unwrap_or_default() {
+        b"UNKNOWN" => return Ok(None),
+        b"TCP4" => true,
+        b"TCP6" => false,
+        _ => return Err(invalid("unsupported PROXY protocol v1 family")),
+    };
+    let mut next = || {
+        std::str::from_utf8(fields.next().unwrap_or_default())
+            .map_err(|_| invalid("invalid PROXY v1 field encoding"))
+    };
+    let ip = |s: &str| {
+        s.parse::<IpAddr>()
+            .ok()
+            .filter(|ip| ip.is_ipv4() == ipv4)
+            .ok_or_else(|| invalid("invalid PROXY protocol v1 address family"))
+    };
+    let port = |s: &str| {
+        if (s.len() > 1 && s.starts_with('0'))
+            || !s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid("invalid PROXY protocol v1 port"));
+        }
+        s.parse::<u16>()
+            .map_err(|_| invalid("invalid PROXY protocol v1 port"))
+    };
+    let source = ip(next()?)?;
+    let destination = ip(next()?)?;
+    let source = SocketAddr::new(source.to_canonical(), port(next()?)?);
+    let destination = SocketAddr::new(destination.to_canonical(), port(next()?)?);
+    if fields.next().is_some() {
+        return Err(invalid("invalid PROXY protocol v1 field count"));
+    }
+    Ok(Some(ProxyEndpoints {
+        source,
+        destination,
+    }))
+}
+
+async fn read_v2<R: AsyncRead + Unpin>(
+    stream: &mut R,
+) -> io::Result<Option<ProxyEndpoints>> {
+    let mut fixed = [0; 4];
+    stream.read_exact(&mut fixed).await?;
+    let local = match fixed[0] {
+        0x20 => true,
+        0x21 => false,
+        _ => return Err(invalid("invalid PROXY protocol v2 version or command")),
+    };
+    let len = usize::from(u16::from_be_bytes([fixed[2], fixed[3]]));
+    if len > 4096 {
+        return Err(invalid("PROXY protocol v2 payload exceeds 4096 bytes"));
+    }
+    let minimum = match fixed[1] {
+        0x00 if local => 0,
+        0x11 | 0x12 => 12,
+        0x21 | 0x22 => 36,
+        0x31 | 0x32 => 216,
+        _ => return Err(invalid("unsupported PROXY protocol v2 address family")),
+    };
+    if !local && len < minimum {
+        return Err(invalid("truncated PROXY protocol v2 address block"));
+    }
+    // Bound the allocation before reading the payload, including optional TLVs.
+    // A LOCAL header may have an opaque payload shorter than an address.
+    let mut payload = vec![0; len];
+    stream.read_exact(&mut payload).await?;
+    if local || minimum == 216 {
+        return Ok(None);
+    }
+    let (source, destination, offset) = if minimum == 12 {
+        let ip = |i: usize| {
+            IpAddr::V4(Ipv4Addr::new(
+                payload[i],
+                payload[i + 1],
+                payload[i + 2],
+                payload[i + 3],
+            ))
+        };
+        (ip(0), ip(4), 8)
+    } else {
+        let ip = |i: usize| {
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&payload[i..i + 16]);
+            IpAddr::V6(Ipv6Addr::from(bytes)).to_canonical()
+        };
+        (ip(0), ip(16), 32)
+    };
+    let port = |i: usize| u16::from_be_bytes([payload[i], payload[i + 1]]);
+    Ok(Some(ProxyEndpoints {
+        source: SocketAddr::new(source, port(offset)),
+        destination: SocketAddr::new(destination, port(offset + 2)),
+    }))
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }

@@ -100,7 +100,10 @@ async fn bidirectional_udp_route_round_trips_through_reverse_portal_worker() {
         runtime.resolver(),
         runtime.clone(),
         client_addr,
-        Some(relay_addr),
+        crate::outbound::InboundRoutingMetadata {
+            local_addr: Some(relay_addr),
+            ..Default::default()
+        },
         Some(
             TrafficContext::new("vless")
                 .with_identity("udp-user")

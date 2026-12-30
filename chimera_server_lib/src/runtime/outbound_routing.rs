@@ -18,8 +18,42 @@ use crate::{
 
 use super::OutboundSummary;
 
+/// The outbound list and its default are one atomic publication. Xray
+/// clears a removed default until a new handler is explicitly added.
+/// Preserve Chimera's implicit Freedom only for an initially empty config.
+#[derive(Debug, Clone, Copy)]
+enum DefaultOutbound {
+    Implicit,
+    Active(usize),
+    Removed,
+}
+
+impl DefaultOutbound {
+    fn after_add(self, outbound: &OutboundSummary, index: usize) -> Self {
+        if outbound.protocol == "vless-reverse" {
+            return match self {
+                Self::Implicit => Self::Removed,
+                _ => self,
+            };
+        }
+        match self {
+            Self::Active(_) => self,
+            Self::Implicit | Self::Removed => Self::Active(index),
+        }
+    }
+
+    fn after_remove(self, index: usize) -> Self {
+        match self {
+            Self::Active(active) if active == index => Self::Removed,
+            Self::Active(active) if active > index => Self::Active(active - 1),
+            _ => self,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct RoutingPublication {
+    default: DefaultOutbound,
     pub(super) routing: Arc<RoutingState>,
     pub(super) outbounds: Arc<Vec<OutboundSummary>>,
     pub(super) balancer_targets: crate::routing_state::BalancerTargetMap,
@@ -33,6 +67,7 @@ impl RoutingPublication {
     fn new(
         routing: Arc<RoutingState>,
         outbounds: Arc<Vec<OutboundSummary>>,
+        default: DefaultOutbound,
     ) -> Self {
         let balancer_targets = routing.compile_balancer_targets(&outbounds);
         let compiled_freedom = outbounds
@@ -49,6 +84,7 @@ impl RoutingPublication {
             })
             .collect();
         Self {
+            default,
             routing,
             outbounds,
             balancer_targets,
@@ -76,11 +112,18 @@ impl OutboundRoutingRuntime {
         outbounds: Vec<OutboundSummary>,
     ) -> Self {
         let (events, _) = broadcast::channel(256);
+        let default = outbounds
+            .iter()
+            .enumerate()
+            .fold(DefaultOutbound::Implicit, |state, (index, outbound)| {
+                state.after_add(outbound, index)
+            });
         Self(Arc::new(OutboundRoutingState {
             updates: Mutex::new(()),
             publication: RwLock::new(Arc::new(RoutingPublication::new(
                 Arc::new(routing),
                 Arc::new(outbounds),
+                default,
             ))),
             user_domain_access: UserDomainAccessStore::default(),
             balancer_overrides: RwLock::new(Arc::new(HashMap::new())),
@@ -117,22 +160,15 @@ impl OutboundRoutingRuntime {
             Arc::new(publication);
     }
 
-    /// Replace outbounds while the caller holds `update_guard`.
-    #[cfg(feature = "vless-reverse")]
-    pub(super) fn replace_outbounds_locked(&self, outbounds: Vec<OutboundSummary>) {
-        let current = self.routing_publication();
-        self.publish_routing_publication(RoutingPublication::new(
-            Arc::clone(&current.routing),
-            Arc::new(outbounds),
-        ));
-    }
-
     pub(super) fn outbound_snapshot(&self) -> Arc<Vec<OutboundSummary>> {
         Arc::clone(&self.routing_publication().outbounds)
     }
 
     #[cfg(feature = "vless-reverse")]
     pub(super) fn outbound(&self, tag: &str) -> Option<OutboundSummary> {
+        if tag.is_empty() {
+            return None;
+        }
         self.routing_publication()
             .outbounds
             .iter()
@@ -217,7 +253,13 @@ impl OutboundRoutingRuntime {
             if !use_default {
                 return Ok(None);
             }
-            let selected = outbounds.first().cloned();
+            let selected = match publication.default {
+                DefaultOutbound::Implicit => None,
+                DefaultOutbound::Active(i) => Some(outbounds[i].clone()),
+                DefaultOutbound::Removed => {
+                    return Err("the default outbound was removed".to_owned());
+                }
+            };
             if let Some(outbound) = selected.as_ref() {
                 self.publish_routing_event(RoutingEvent {
                     input: input.clone(),
@@ -233,6 +275,9 @@ impl OutboundRoutingRuntime {
         };
         if let Some(error) = route.resolution_error.clone() {
             return Err(error);
+        }
+        if route.outbound_tag.is_empty() {
+            return Err("routing selected an empty outbound tag".into());
         }
         let selected = outbounds
             .iter()
@@ -299,6 +344,7 @@ impl OutboundRoutingRuntime {
         removed
     }
 
+    #[cfg(not(feature = "vless-reverse"))]
     pub(super) fn remove_outbound(&self, tag: &str) -> Option<OutboundSummary> {
         let _update = self.update_guard();
         self.remove_outbound_locked(tag)
@@ -311,6 +357,11 @@ impl OutboundRoutingRuntime {
         &self,
         tag: &str,
     ) -> Option<OutboundSummary> {
+        // As in proxyman/outbound, unnamed handlers have a position but
+        // cannot be looked up or removed through the tagged index.
+        if tag.is_empty() {
+            return None;
+        }
         let current = self.routing_publication();
         let mut outbounds = current.outbounds.as_ref().clone();
         let index = outbounds.iter().position(|outbound| outbound.tag == tag)?;
@@ -319,6 +370,7 @@ impl OutboundRoutingRuntime {
         self.publish_routing_publication(RoutingPublication::new(
             Arc::clone(&current.routing),
             Arc::new(outbounds),
+            current.default.after_remove(index),
         ));
         Some(removed)
     }
@@ -337,18 +389,21 @@ impl OutboundRoutingRuntime {
         outbound: OutboundSummary,
     ) -> Result<(), String> {
         let current = self.routing_publication();
-        if current
-            .outbounds
-            .iter()
-            .any(|item| item.tag == outbound.tag)
+        if !outbound.tag.is_empty()
+            && current
+                .outbounds
+                .iter()
+                .any(|item| item.tag == outbound.tag)
         {
             return Err(format!("outbound {} already exists", outbound.tag));
         }
         let mut outbounds = current.outbounds.as_ref().clone();
+        let default = current.default.after_add(&outbound, outbounds.len());
         outbounds.push(outbound);
         let next = RoutingPublication::new(
             Arc::clone(&current.routing),
             Arc::new(outbounds),
+            default,
         );
         // Direct Rust API callers bypass the file and HandlerService adapters.
         // Reuse the candidate's validation, before making its tag visible.
@@ -388,6 +443,7 @@ impl OutboundRoutingRuntime {
         self.publish_routing_publication(RoutingPublication::new(
             Arc::new(routing),
             Arc::clone(&current.outbounds),
+            current.default,
         ));
     }
 

@@ -154,7 +154,7 @@ pub(crate) async fn start_mkcp_server(
     config: ServerConfig,
     runtime: DataPlaneRuntime,
     mkcp: MkcpTransportConfig,
-) -> io::Result<Option<JoinHandle<()>>> {
+) -> io::Result<Vec<JoinHandle<()>>> {
     let ServerConfig {
         tag,
         bind_location,
@@ -174,27 +174,35 @@ pub(crate) async fn start_mkcp_server(
         ));
     }
 
-    let listener = PreparedMkcpListener::bind(
-        &bind_location,
-        tcp_socket_policy.as_ref(),
-        mkcp,
-    )?;
-    let local_addr = listener.local_addr()?;
-
-    Ok(Some(tokio::spawn(async move {
-        if let Err(error) = run_mkcp_server(
-            listener,
-            local_addr,
-            server_handler,
-            runtime,
-            sniffing,
-            mkcp,
-        )
-        .await
-        {
-            tracing::error!(%error, "mKCP listener stopped with error");
-        }
-    })))
+    let listeners = crate::transport::listen_addresses(&bind_location)
+        .await?
+        .map(|addr| {
+            let listener =
+                PreparedMkcpListener::bind(addr, tcp_socket_policy.as_ref(), mkcp)?;
+            Ok((listener.local_addr()?, listener))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for (local_addr, listener) in listeners {
+        let server_handler = server_handler.clone();
+        let runtime = runtime.clone();
+        let sniffing = sniffing.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Err(error) = run_mkcp_server(
+                listener,
+                local_addr,
+                server_handler,
+                runtime,
+                sniffing,
+                mkcp,
+            )
+            .await
+            {
+                tracing::error!(%error, "mKCP listener stopped with error");
+            }
+        }));
+    }
+    Ok(tasks)
 }
 
 async fn run_mkcp_server(

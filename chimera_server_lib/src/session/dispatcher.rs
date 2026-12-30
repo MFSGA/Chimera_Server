@@ -26,9 +26,7 @@ use crate::{
         },
         sniff::{SniffedRoutePlan, build_sniffed_route_plan, sniff_stream_protocol},
         tcp_relay::{self, RelayProgressReporter},
-        udp::{
-            run_bidirectional_udp, run_multi_directional_udp, run_session_based_udp,
-        },
+        udp::{run_bidirectional_udp, run_multi_directional_udp, run_mux_carrier},
     },
     traffic::{MeteredConnection, TrafficContext},
     transport::tcp::build_proxy_protocol_header,
@@ -49,14 +47,20 @@ fn normalize_tcp_fallback(
             proxy_protocol_version,
             traffic_context,
         } => {
-            let prefix = build_proxy_protocol_header(
-                proxy_protocol_version,
-                peer_addr,
-                local_addr,
-            )?;
+            let stream: Box<dyn AsyncStream> = if proxy_protocol_version == 0 {
+                stream
+            } else {
+                let prefix = build_proxy_protocol_header(
+                    proxy_protocol_version,
+                    peer_addr,
+                    local_addr,
+                )?;
+                Box::new(PrefixedStream::new(prefix, stream))
+            };
             Ok(TcpServerSetupOutcome::TcpForward {
+                fixed_destination: true,
                 remote_location,
-                stream: Box::new(PrefixedStream::new(prefix, stream)),
+                stream,
                 need_initial_flush: false,
                 connection_success_response: None,
                 traffic_context,
@@ -70,11 +74,15 @@ pub(crate) fn normalize_setup_result(
     setup_result: TcpServerSetupResult,
     peer_addr: SocketAddr,
     local_addr: Option<SocketAddr>,
-) -> std::io::Result<(SocketAddr, TcpServerSetupOutcome)> {
+) -> std::io::Result<(
+    SocketAddr,
+    TcpServerSetupOutcome,
+    super::user::SessionIdentity,
+)> {
     let normalized = setup_result.into_normalized();
     let peer_addr = normalized.peer_addr_override.unwrap_or(peer_addr);
     normalize_tcp_fallback(normalized.outcome, peer_addr, local_addr)
-        .map(|setup_outcome| (peer_addr, setup_outcome))
+        .map(|setup_outcome| (peer_addr, setup_outcome, normalized.session_identity))
 }
 
 pub(crate) fn routing_identity(
@@ -187,19 +195,24 @@ where
         TcpRelayOptions {
             sniffing,
             shutdown_policy: RelayShutdown::Propagate,
-            #[cfg(feature = "api")]
             on_interrupt: None,
         },
     )
     .await
 }
 
+/// Keep the optional panel lease alive until the transport has dropped
+/// both halves of the interrupted logical stream.
+pub(crate) struct InterruptedStream {
+    #[cfg(feature = "api")]
+    _lease: Option<Arc<super::control::Lease>>,
+}
+pub(crate) type InterruptStream = Box<dyn FnOnce(InterruptedStream) + Send>;
+
 pub(crate) struct TcpRelayOptions {
     pub(crate) sniffing: Option<InboundSniffingConfig>,
     pub(crate) shutdown_policy: RelayShutdown,
-    #[cfg(feature = "api")]
-    pub(crate) on_interrupt:
-        Option<Box<dyn FnOnce(Arc<super::control::Lease>) + Send>>,
+    pub(crate) on_interrupt: Option<InterruptStream>,
 }
 
 pub(crate) async fn process_stream_with_options<AS>(
@@ -209,7 +222,7 @@ pub(crate) async fn process_stream_with_options<AS>(
     peer_addr: SocketAddr,
     runtime: DataPlaneRuntime,
     connection_context: TcpServerConnectionContext,
-    options: TcpRelayOptions,
+    mut options: TcpRelayOptions,
 ) -> std::io::Result<()>
 where
     AS: AsyncStream + 'static,
@@ -252,7 +265,7 @@ where
             }
         }
     };
-    let (peer_addr, outcome) =
+    let (peer_addr, outcome, identity) =
         normalize_setup_result(setup_result, peer_addr, local_addr)?;
     #[cfg(feature = "api")]
     let lease = if let Some(ticket) = ticket {
@@ -283,38 +296,55 @@ where
     } else {
         None
     };
-    let TcpRelayOptions {
-        sniffing,
-        shutdown_policy,
-        #[cfg(feature = "api")]
-        on_interrupt,
-    } = options;
+    let on_interrupt = options.on_interrupt.take();
     let relay = forward(
         outcome,
         resolver,
         peer_addr,
         runtime,
         connection_context,
-        sniffing,
-        shutdown_policy,
+        options,
+        &identity,
     );
+    // Pin the large relay once. Moving it into a second future would
+    // reserve a second copy of its state on every accepted connection.
     #[cfg(feature = "api")]
-    if let Some(lease) = lease {
-        // Drop the entire forwarding future (including both streams and
-        // RelayProgressReporter) before the lease signals completion.
-        let lease = Arc::new(lease);
-        let owned = super::udp::OWNER.scope(Arc::clone(&lease), relay);
-        tokio::select! {
-            biased;
-            _ = lease.interrupted() => {}
-            result = owned => return result,
+    let lease = lease.map(Arc::new);
+    let interrupted = {
+        let relay = std::pin::pin!(relay);
+        #[cfg(feature = "api")]
+        if let Some(lease) = lease.as_ref() {
+            // The panel snapshots its targets after account publication.
+            // A second cancellation signal here could release this lease
+            // before that snapshot and silently undercount the receipt.
+            let owned = super::udp::OWNER.scope(Arc::clone(lease), relay);
+            tokio::select! {
+                biased;
+                _ = lease.interrupted() => None,
+                result = owned => Some(result),
+            }
+        } else {
+            identity.lifetime.until_revoked(relay).await
         }
-        if let Some(interrupt) = on_interrupt {
-            interrupt(lease);
-        }
-        return Ok(());
+        #[cfg(not(feature = "api"))]
+        identity.lifetime.until_revoked(relay).await
+    };
+    if let Some(result) = interrupted {
+        return result;
     }
-    relay.await
+    // Forwarding resources and accounting guards have gone away before
+    // the managed lease can acknowledge a transport-level interruption.
+    if let Some(interrupt) = on_interrupt {
+        interrupt(InterruptedStream {
+            #[cfg(feature = "api")]
+            _lease: lease,
+        });
+    }
+    tracing::debug!(
+        event = "user_session_interrupted",
+        "closing interrupted logical session"
+    );
+    Ok(())
 }
 
 async fn forward(
@@ -323,9 +353,14 @@ async fn forward(
     mut peer_addr: SocketAddr,
     runtime: DataPlaneRuntime,
     connection_context: TcpServerConnectionContext,
-    sniffing: Option<InboundSniffingConfig>,
-    shutdown_policy: RelayShutdown,
+    options: TcpRelayOptions,
+    identity: &super::user::SessionIdentity,
 ) -> std::io::Result<()> {
+    let TcpRelayOptions {
+        sniffing,
+        shutdown_policy,
+        ..
+    } = options;
     let traffic_policy = runtime.traffic_policy();
     let local_addr = connection_context.local_addr;
     while matches!(
@@ -444,139 +479,85 @@ async fn forward(
                 Err(_) => return Ok(()),
             }
         };
-        (peer_addr, setup_outcome) =
+        (peer_addr, setup_outcome, _) =
             normalize_setup_result(next_result, peer_addr, local_addr)?;
     }
 
     match setup_outcome {
         TcpServerSetupOutcome::TcpForward {
             remote_location,
-            stream: mut server_stream,
+            fixed_destination,
+            stream,
             need_initial_flush: _need_initial_flush,
             connection_success_response,
             traffic_context,
         } => {
-            let mut traffic_context = traffic_context
-                .map(|context| context.with_client_ip(peer_addr.ip()));
-            if let Some(context) = traffic_context.as_mut() {
-                traffic_policy.apply_traffic_stats_policy(context);
-            }
-            let (sniffed_stream, sniffed_metadata) =
-                sniff_stream_protocol(server_stream, sniffing.as_ref()).await?;
-            server_stream = sniffed_stream;
-            let SniffedRoutePlan {
-                outbound_target: outbound_remote_location,
-                routing_metadata,
-            } = build_sniffed_route_plan(
-                sniffing.as_ref(),
-                sniffed_metadata,
-                &remote_location,
+            TcpForward {
+                vless_route: identity.vless_route,
+                remote_location,
+                stream,
+                connection_success_response,
+                traffic_context,
+                resolver,
+                peer_addr,
                 local_addr,
-            );
-            let setup_client_stream_future = timeout(
-                Duration::from_secs(60),
-                setup_routed_client_stream(
-                    &resolver,
-                    &outbound_remote_location,
-                    &runtime,
-                    &mut traffic_context,
-                    peer_addr,
-                    routing_metadata,
-                ),
-            );
-
-            let connection = match setup_client_stream_future.await {
-                Ok(Ok(Some(result))) => result,
-                Ok(Ok(None)) => {
-                    let _ = server_stream.shutdown().await;
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    let _ = server_stream.shutdown().await;
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "failed to setup client stream to {}: {}",
-                            outbound_remote_location, e
-                        ),
-                    ));
-                }
-                Err(elapsed) => {
-                    let _ = server_stream.shutdown().await;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "client setup to {} timed out: {}",
-                            outbound_remote_location, elapsed
-                        ),
-                    ));
-                }
-            };
-            let user_level = traffic_context
-                .as_ref()
-                .map_or(0, |context| context.user_level);
-            let session =
-                MeteredConnection::new(traffic_context, connection.outbound_tag);
-            let progress = RelayProgressReporter::new(session);
-            let mut client_stream = connection.stream;
-
-            if let Some(data) = connection_success_response {
-                server_stream.write_all(&data).await?;
-            }
-
-            let relay_timeouts = traffic_policy.policy_relay_timeouts(user_level);
-            let copy_result = copy_bidirectional_with_timeouts_and_accounting(
-                &mut server_stream,
-                &mut client_stream,
-                relay_timeouts,
-                &progress,
+                runtime,
+                sniffing: if fixed_destination { None } else { sniffing },
                 shutdown_policy,
-            )
-            .await;
-
-            let (_, _) =
-                futures::join!(server_stream.shutdown(), client_stream.shutdown());
-            let copy_result = match copy_result {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(partial) =
-                        tcp_relay::partial_result_from_error(&error)
-                    {
-                        warn!(
-                            relay_backend = partial.configured_backend(),
-                            relay_path = partial.effective_path(),
-                            relay_fallback = partial
-                                .fallback_reason()
-                                .unwrap_or("none"),
-                            bypassed_upload = partial.bypassed_left_to_right,
-                            bypassed_download = partial.bypassed_right_to_left,
-                            %error,
-                            "tcp forward stopped after relay error: client->remote {} bytes, remote->client {} bytes",
-                            partial.left_to_right,
-                            partial.right_to_left,
-                        );
-                    }
-                    return Err(error);
-                }
-            };
-
-            info!(
-                relay_backend = copy_result.configured_backend(),
-                relay_path = copy_result.effective_path(),
-                relay_fallback = copy_result.fallback_reason().unwrap_or("none"),
-                bypassed_upload = copy_result.bypassed_left_to_right,
-                bypassed_download = copy_result.bypassed_right_to_left,
-                "tcp forward to {} completed: client->remote {} bytes, remote->client {} bytes",
-                outbound_remote_location,
-                copy_result.left_to_right,
-                copy_result.right_to_left,
-            );
-            Ok(())
+            }
+            .run()
+            .await
         }
         TcpServerSetupOutcome::HttpPlainForward { .. } => {
             unreachable!(
                 "HTTP plain-forward results must be handled before generic forwarding"
             )
+        }
+        #[cfg(all(unix, feature = "vless"))]
+        TcpServerSetupOutcome::UnixFallback {
+            address,
+            mut stream,
+            proxy_protocol_version,
+        } => {
+            if proxy_protocol_version != 0 {
+                let header = build_proxy_protocol_header(
+                    proxy_protocol_version,
+                    peer_addr,
+                    local_addr,
+                )?;
+                stream = Box::new(PrefixedStream::new(header, stream));
+            }
+            // Local sockets have no routable IP destination. Only an explicit
+            // operator-configured endpoint is eligible for this path.
+            let target = tokio::net::unix::SocketAddr::from((*address).clone());
+            let mut peer = timeout(
+                Duration::from_secs(60),
+                tokio::net::UnixStream::connect_addr(&target),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "VLESS Unix fallback timed out",
+                )
+            })?
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("VLESS Unix fallback connect failed: {e}"),
+                )
+            })?;
+            let progress =
+                RelayProgressReporter::new(MeteredConnection::new(None, None));
+            copy_bidirectional_with_timeouts_and_accounting(
+                &mut stream,
+                &mut peer,
+                traffic_policy.policy_relay_timeouts(0),
+                &progress,
+                shutdown_policy,
+            )
+            .await?;
+            Ok(())
         }
         TcpServerSetupOutcome::TcpFallback { .. } => {
             unreachable!("fallback result must be normalized before forwarding")
@@ -619,7 +600,11 @@ async fn forward(
                 resolver,
                 runtime,
                 peer_addr,
-                local_addr,
+                InboundRoutingMetadata {
+                    local_addr,
+                    vless_route: identity.vless_route,
+                    ..Default::default()
+                },
                 traffic_context,
             )
             .await
@@ -648,19 +633,21 @@ async fn forward(
             if let Some(context) = traffic_context.as_mut() {
                 traffic_policy.apply_traffic_stats_policy(context);
             }
-            run_session_based_udp(
+            run_mux_carrier(
                 stream,
                 runtime,
                 peer_addr,
                 local_addr,
                 traffic_context,
+                sniffing,
+                identity.clone(),
             )
             .await
         }
         #[cfg(feature = "vless-reverse")]
         TcpServerSetupOutcome::ReversePortal {
             reverse_tag,
-            mut stream,
+            stream,
             connection_success_response,
             mut traffic_context,
         } => {
@@ -668,15 +655,23 @@ async fn forward(
                 context.client_ip = Some(peer_addr.ip());
                 traffic_policy.apply_traffic_stats_policy(context);
             }
-            runtime.ensure_reverse_portal(&reverse_tag)?;
-            let _connection_guard =
-                crate::traffic::register_connection(traffic_context.as_ref());
+            let deadline = traffic_policy.xray_handshake_timeout_for_level(
+                traffic_context.as_ref().map_or(0, |ctx| ctx.user_level),
+            );
+            let (endpoint, mut stream) = runtime
+                .acquire_reverse_link(
+                    &reverse_tag,
+                    &identity.lifetime,
+                    stream,
+                    deadline,
+                )
+                .await?;
             if let Some(data) = connection_success_response {
                 stream.write_all(&data).await?;
                 stream.flush().await?;
             }
             let lease = runtime
-                .attach_reverse_portal(&reverse_tag, stream)
+                .attach_reverse_worker(&reverse_tag, &endpoint, stream, traffic_context)
                 .await
                 .map_err(|error| {
                     std::io::Error::new(
@@ -694,5 +689,155 @@ async fn forward(
             lease.run().await
         }
         TcpServerSetupOutcome::Completed => Ok(()),
+    }
+}
+
+/// A logical TCP flow, regardless of whether it owns a physical connection
+/// or shares a Multiplex carrier. Routing and accounting run once per target.
+pub(super) struct TcpForward {
+    pub vless_route: u32,
+    pub stream: Box<dyn AsyncStream>,
+    pub remote_location: NetLocation,
+    pub connection_success_response: Option<Box<[u8]>>,
+    pub traffic_context: Option<TrafficContext>,
+    pub resolver: Arc<dyn Resolver>,
+    pub peer_addr: SocketAddr,
+    pub local_addr: Option<SocketAddr>,
+    pub runtime: DataPlaneRuntime,
+    pub sniffing: Option<InboundSniffingConfig>,
+    pub shutdown_policy: RelayShutdown,
+}
+
+impl TcpForward {
+    pub(super) async fn run(self) -> std::io::Result<()> {
+        let Self {
+            vless_route,
+            stream: mut server_stream,
+            remote_location,
+            connection_success_response,
+            traffic_context,
+            resolver,
+            peer_addr,
+            local_addr,
+            runtime,
+            sniffing,
+            shutdown_policy,
+        } = self;
+        let traffic_policy = runtime.traffic_policy();
+        let mut traffic_context =
+            traffic_context.map(|context| context.with_client_ip(peer_addr.ip()));
+        if let Some(context) = traffic_context.as_mut() {
+            traffic_policy.apply_traffic_stats_policy(context);
+        }
+        let (sniffed_stream, sniffed_metadata) =
+            sniff_stream_protocol(server_stream, sniffing.as_ref()).await?;
+        server_stream = sniffed_stream;
+        let SniffedRoutePlan {
+            outbound_target: outbound_remote_location,
+            mut routing_metadata,
+        } = build_sniffed_route_plan(
+            sniffing.as_ref(),
+            sniffed_metadata,
+            &remote_location,
+            local_addr,
+        );
+        routing_metadata.vless_route = vless_route;
+        let setup_client_stream_future = timeout(
+            Duration::from_secs(60),
+            setup_routed_client_stream(
+                &resolver,
+                &outbound_remote_location,
+                &runtime,
+                &mut traffic_context,
+                peer_addr,
+                routing_metadata,
+            ),
+        );
+
+        let connection = match setup_client_stream_future.await {
+            Ok(Ok(Some(result))) => result,
+            Ok(Ok(None)) => {
+                let _ = server_stream.shutdown().await;
+                return Ok(());
+            }
+            Ok(Err(e)) => {
+                let _ = server_stream.shutdown().await;
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "failed to setup client stream to {}: {}",
+                        outbound_remote_location, e
+                    ),
+                ));
+            }
+            Err(elapsed) => {
+                let _ = server_stream.shutdown().await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "client setup to {} timed out: {}",
+                        outbound_remote_location, elapsed
+                    ),
+                ));
+            }
+        };
+        let user_level = traffic_context
+            .as_ref()
+            .map_or(0, |context| context.user_level);
+        let session =
+            MeteredConnection::new(traffic_context, connection.outbound_tag);
+        let progress = RelayProgressReporter::new(session);
+        let mut client_stream = connection.stream;
+
+        if let Some(data) = connection_success_response {
+            server_stream.write_all(&data).await?;
+        }
+
+        let relay_timeouts = traffic_policy.policy_relay_timeouts(user_level);
+        let copy_result = copy_bidirectional_with_timeouts_and_accounting(
+            &mut server_stream,
+            &mut client_stream,
+            relay_timeouts,
+            &progress,
+            shutdown_policy,
+        )
+        .await;
+
+        let (_, _) =
+            futures::join!(server_stream.shutdown(), client_stream.shutdown());
+        let copy_result = match copy_result {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(partial) = tcp_relay::partial_result_from_error(&error) {
+                    warn!(
+                        relay_backend = partial.configured_backend(),
+                        relay_path = partial.effective_path(),
+                        relay_fallback = partial
+                            .fallback_reason()
+                            .unwrap_or("none"),
+                        bypassed_upload = partial.bypassed_left_to_right,
+                        bypassed_download = partial.bypassed_right_to_left,
+                        %error,
+                        "tcp forward stopped after relay error: client->remote {} bytes, remote->client {} bytes",
+                        partial.left_to_right,
+                        partial.right_to_left,
+                    );
+                }
+                return Err(error);
+            }
+        };
+
+        info!(
+            relay_backend = copy_result.configured_backend(),
+            relay_path = copy_result.effective_path(),
+            relay_fallback = copy_result.fallback_reason().unwrap_or("none"),
+            bypassed_upload = copy_result.bypassed_left_to_right,
+            bypassed_download = copy_result.bypassed_right_to_left,
+            "tcp forward to {} completed: client->remote {} bytes, remote->client {} bytes",
+            outbound_remote_location,
+            copy_result.left_to_right,
+            copy_result.right_to_left,
+        );
+        Ok(())
     }
 }

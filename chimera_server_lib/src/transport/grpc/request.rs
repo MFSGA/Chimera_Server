@@ -127,16 +127,13 @@ pub(super) async fn handle_request(
     let stream_task = tokio::spawn(async move {
         // The receiver holds the interrupted lease until BOTH futures have
         // been dropped, even if the peer never polls its response body.
-        #[cfg(feature = "api")]
         let (end, _hold) = tokio::sync::oneshot::channel();
-        #[cfg(feature = "api")]
-        let on_interrupt = runtime.session_scope().map(|_| {
+        let on_interrupt = runtime.can_interrupt_stream().then(|| {
             let cancelled = cancelled.clone();
             Box::new(move |lease| {
                 cancelled.store(true, Ordering::Release);
                 let _ = end.send(lease);
-            })
-                as Box<dyn FnOnce(Arc<crate::session::control::Lease>) + Send>
+            }) as crate::session::dispatcher::InterruptStream
         });
         let context = stream_connection_context(&runtime, Some(logical_local_addr));
         let relay = process_stream_with_options(
@@ -149,7 +146,6 @@ pub(super) async fn handle_request(
             TcpRelayOptions {
                 sniffing,
                 shutdown_policy: RelayShutdown::Propagate,
-                #[cfg(feature = "api")]
                 on_interrupt,
             },
         );

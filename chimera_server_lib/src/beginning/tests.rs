@@ -652,7 +652,7 @@ fn setup_result_normalization_uses_innermost_peer_override() {
         }),
     };
 
-    let (peer_addr, normalized) =
+    let (peer_addr, normalized, _) =
         normalize_setup_result(result, original, None).unwrap();
     assert_eq!(peer_addr, inner);
     assert!(matches!(normalized, TcpServerSetupOutcome::Completed));
@@ -668,7 +668,7 @@ fn setup_result_normalization_reapplies_followup_peer_override() {
         peer_addr: first,
         inner: Box::new(TcpServerSetupResult::Completed),
     };
-    let (peer_addr, _) =
+    let (peer_addr, _, _) =
         normalize_setup_result(first_result, original, None).unwrap();
     assert_eq!(peer_addr, first);
 
@@ -676,7 +676,7 @@ fn setup_result_normalization_reapplies_followup_peer_override() {
         peer_addr: followup,
         inner: Box::new(TcpServerSetupResult::Completed),
     };
-    let (peer_addr, normalized) =
+    let (peer_addr, normalized, _) =
         normalize_setup_result(followup_result, peer_addr, None).unwrap();
     assert_eq!(peer_addr, followup);
     assert!(matches!(normalized, TcpServerSetupOutcome::Completed));
@@ -717,4 +717,116 @@ async fn original_destination_matches_tcp_listener() {
             listener_addr.port(),
         ))
     );
+}
+
+#[cfg(all(feature = "vless", feature = "traffic", feature = "ws"))]
+#[tokio::test]
+async fn listener_group_only_registers_websocket_identities_on_success() {
+    let label = "stats-port-group-retry@example.test";
+    let runtime = RuntimeState::new(vec![], vec![]);
+    let level = crate::config::def::PolicyLevelConfig {
+        stats_user_downlink: true,
+        ..Default::default()
+    };
+    runtime.replace_policy(Some(&crate::config::def::PolicyConfig {
+        levels: std::collections::HashMap::from([(7, Some(level))]),
+        ..Default::default()
+    }));
+    let first = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let ports = format!(
+        "{},{}",
+        first.local_addr().unwrap().port(),
+        occupied.local_addr().unwrap().port()
+    );
+    let item:crate::config::def::InboudItem=serde_json::from_value(serde_json::json!({
+        "tag":"group","listen":"127.0.0.1","port":ports,
+        "protocol":"vless","settings":{"decryption":"none","clients":[{"id":"group","email":label,"level":7}]},
+        "streamSettings":{"network":"ws"}
+    })).unwrap();
+    let config = ServerConfig::try_from(item).unwrap();
+    drop(first);
+    assert!(
+        start_bound_servers(config.clone(), runtime.data_plane())
+            .await
+            .is_err()
+    );
+    assert!(!crate::traffic::snapshot().known_identities.contains(label));
+    drop(occupied);
+    let bound = start_bound_servers(config, runtime.data_plane())
+        .await
+        .unwrap();
+    assert_eq!(bound.handles.as_ref().unwrap().len(), 2);
+    assert!(crate::traffic::snapshot().known_identities.contains(label));
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn standalone_tcp_listener_shutdown_closes_every_vless_port_and_connection() {
+    for dual in [true, false] {
+        let first = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let other = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let a = first.local_addr().unwrap();
+        let b = other.local_addr().unwrap();
+        drop((first, other));
+        let targets = if dual { vec![a, b] } else { vec![a] };
+        let ports = targets
+            .iter()
+            .map(|x| x.port().to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let item:crate::config::def::InboudItem=serde_json::from_value(serde_json::json!({
+            "tag":"standalone","listen":"127.0.0.1","port":ports,
+            "protocol":"vless","settings":{"decryption":"none","clients":[{"id":"standalone"}]}
+        })).unwrap();
+        let server = crate::start_tcp_server(ServerConfig::try_from(item).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut clients = Vec::new();
+        for addr in &targets {
+            // Queue an incomplete handshake before the authenticated carrier.
+            let mut partial = tokio::net::TcpStream::connect(addr).await.unwrap();
+            partial.write_u8(0).await.unwrap();
+            clients.push(partial);
+            let mut active = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut request = vec![0];
+            request.extend(crate::outbound::parse_xray_uuid("standalone").unwrap());
+            // Mux KEEP for an unknown ID elicits an immediate END without
+            // requiring an outbound DNS lookup or a loopback exception.
+            request.extend([0, 3, 0, 4, 0, 9, 2, 1, 0, 1, 42]);
+            active.write_all(&request).await.unwrap();
+            let mut frame = [0; 8];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                active.read_exact(&mut frame),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&frame[..7], &[0, 0, 0, 4, 0, 9, 3]);
+            clients.push(active);
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        for mut client in clients {
+            match tokio::time::timeout(Duration::from_secs(2), client.read_u8())
+                .await
+            {
+                Ok(Err(_)) => {}
+                _ => panic!("connection outlived standalone VLESS listener"),
+            }
+        }
+        for addr in &targets {
+            assert!(
+                tokio::net::TcpStream::connect(addr).await.is_err(),
+                "listener still accepting on {addr}"
+            );
+            // Only Unix listeners enable address reuse for TIME_WAIT sockets.
+            #[cfg(unix)]
+            let _rebound = tokio::net::TcpListener::bind(addr)
+                .await
+                .expect("listener socket released on join");
+        }
+    }
 }

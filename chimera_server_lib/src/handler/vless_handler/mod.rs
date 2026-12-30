@@ -11,33 +11,32 @@ use crate::{
     async_stream::AsyncStream,
     config::server_config::{VlessFallback, VlessUser},
     traffic::TrafficContext,
-    util::prefixed_stream::PrefixedStream,
 };
 
+#[cfg(feature = "vless-encryption")]
+mod encryption;
+#[cfg(feature = "vless-encryption")]
+pub(crate) use encryption::EncryptedVlessHandler;
 mod fallback;
 pub(crate) mod protocol;
-#[cfg(any(feature = "tls", feature = "reality"))]
+#[cfg(any(feature = "tls", feature = "reality", feature = "vless-encryption"))]
 mod reality_vision_stream;
 #[cfg(feature = "tls")]
 mod tls_vision;
 mod udp_stream;
 mod vision;
 mod vision_pad;
-#[cfg(any(feature = "tls", feature = "reality"))]
+#[cfg(any(feature = "tls", feature = "reality", feature = "vless-encryption"))]
 mod vision_session;
 mod vision_stream;
-#[cfg(any(feature = "tls", feature = "reality"))]
+#[cfg(any(feature = "tls", feature = "reality", feature = "vless-encryption"))]
 mod vision_tls;
 mod vision_unpad;
 
 use self::{
-    fallback::{
-        extend_prefix_for_path, read_vless_auth_prefix, select_vless_fallback,
-        vless_fallback_result,
-    },
+    fallback::{Entry, matched, read_entry, vless_fallback_result},
     protocol::{
         COMMAND_MUX, COMMAND_RVS, COMMAND_TCP, ParsedVlessHeader, XTLS_VISION_FLOW,
-        read_request_header,
     },
     udp_stream::VlessUdpStream,
 };
@@ -47,7 +46,7 @@ use super::{
     },
     xudp::message_stream::XudpMessageStream,
 };
-use vision_pad::{append_with_command, append_with_uuid_and_command};
+use vision_pad::Padding;
 use vision_unpad::{UnpadCommand, VisionUnpadder};
 
 #[cfg(feature = "tls")]
@@ -68,6 +67,8 @@ pub(crate) struct ParsedVlessUser {
     pub flow: String,
     pub user_level: u32,
     pub reverse_tag: Option<String>,
+    padding: Padding,
+    pub(crate) lifetime: crate::session::user::UserLifetime,
 }
 
 #[derive(Debug, Default)]
@@ -77,10 +78,52 @@ pub(crate) struct CompiledVlessUsers {
 }
 
 impl CompiledVlessUsers {
+    /// Only the first entry for a wire ID can authenticate. Preserve that
+    /// account's lifetime across unrelated edits, never across a replacement.
+    pub(crate) fn managed(users: &[VlessUser], previous: Option<&Self>) -> Self {
+        let mut next = parse_vless_users(users);
+        for (id, index) in &next.by_id {
+            let user = &mut next.users[*index];
+            user.lifetime = previous
+                .and_then(|old| old.find(id))
+                .filter(|old| {
+                    old.user_label == user.user_label
+                        && old.user_id == user.user_id
+                        && old.user_level == user.user_level
+                        && old.flow == user.flow
+                        && old.padding == user.padding
+                        && old.reverse_tag == user.reverse_tag
+                })
+                .map(|old| old.lifetime.clone())
+                .unwrap_or_else(|| {
+                    #[cfg(feature = "vless-reverse")]
+                    if let Some(tag) = &user.reverse_tag {
+                        return crate::session::user::UserLifetime::managed_reverse(
+                            tag,
+                        );
+                    }
+                    crate::session::user::UserLifetime::managed()
+                });
+        }
+        next
+    }
+
+    pub(crate) fn revoke_replaced_by(&self, next: &Self) {
+        for (id, index) in &self.by_id {
+            let lifetime = &self.users[*index].lifetime;
+            if !next
+                .find(id)
+                .is_some_and(|user| lifetime.same_instance(&user.lifetime))
+            {
+                lifetime.revoke();
+            }
+        }
+    }
+
     pub(crate) fn find(&self, user_id: &[u8]) -> Option<&ParsedVlessUser> {
         let user_id: &[u8; 16] = user_id.try_into().ok()?;
         self.by_id
-            .get(user_id)
+            .get(&chimera_vless_wire::split_id(*user_id).0)
             .and_then(|index| self.users.get(*index))
     }
 
@@ -129,15 +172,29 @@ pub(crate) fn parse_vless_users(users: &[VlessUser]) -> CompiledVlessUsers {
             user_label: user.user_label.clone(),
             flow: user.flow.clone(),
             user_level: user.user_level,
+            padding: Padding::from_seed(&user.testseed),
+            lifetime: Default::default(),
             reverse_tag: user.reverse.as_ref().map(|reverse| reverse.tag.clone()),
         })
         .collect::<Vec<_>>();
     let mut by_id = HashMap::with_capacity(parsed_users.len());
+    let mut conflicts = std::collections::HashSet::new();
     for (index, user) in parsed_users.iter().enumerate() {
         if let Ok(user_id) = <[u8; 16]>::try_from(user.user_id_bytes.as_ref()) {
-            // The previous Vec::iter().find() selected the first matching ID.
-            by_id.entry(user_id).or_insert(index);
+            // File and management inputs reject ambiguous keys before
+            // publication. Keep first-match behavior for identical raw
+            // programmatic entries constructed outside the compiler.
+            let key = chimera_vless_wire::split_id(user_id).0;
+            let first = *by_id.entry(key).or_insert(index);
+            if parsed_users[first].user_id_bytes != user.user_id_bytes {
+                conflicts.insert(key);
+            }
         }
+    }
+    // A direct Rust caller may have bypassed the file/API compiler.
+    // Fail closed only for the conflicting route aliases.
+    for key in conflicts {
+        by_id.remove(&key);
     }
     CompiledVlessUsers {
         users: parsed_users,
@@ -161,119 +218,102 @@ impl VlessTcpHandler {
         let handshake_deadline =
             handshake_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
 
-        if !self.fallbacks.is_empty() {
-            let (mut prefix, candidate) = match handshake_deadline {
-                Some(deadline) => tokio::time::timeout_at(
-                    deadline,
-                    read_vless_auth_prefix(&mut server_stream),
-                )
+        let authentication = read_entry(&mut server_stream, users, &self.fallbacks);
+        let header = match handshake_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, authentication)
                 .await
-                .map_err(|_| vless_handshake_timeout_error())?,
-                None => read_vless_auth_prefix(&mut server_stream).await,
-            };
-            let authenticated = candidate
-                .is_some_and(|candidate| users.find(candidate.as_slice()).is_some());
-            if !authenticated {
-                extend_prefix_for_path(
-                    &mut server_stream,
-                    &mut prefix,
-                    &self.fallbacks,
-                )
-                .await;
-                let fallback = select_vless_fallback(
-                    &self.fallbacks,
-                    server_name,
-                    alpn,
-                    &prefix,
-                )
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "no VLESS fallback matched the unauthenticated request",
-                    )
-                })?;
+                .map_err(|_| vless_handshake_timeout_error())??,
+            None => authentication.await?,
+        };
+        let header = match header {
+            Entry::Request(header) => header,
+            Entry::Unauthenticated(prefix) => {
+                let fallback = matched(&self.fallbacks, server_name, alpn, &prefix)?;
                 return Ok(vless_fallback_result(fallback, prefix, server_stream));
             }
-
-            // Authentication is now established. Replay the prefix into the
-            // regular parser; all later malformed fields must fail rather than
-            // being disguised as unauthenticated fallback traffic.
-            server_stream = Box::new(PrefixedStream::new(prefix, server_stream));
-        }
-
-        let header = match handshake_deadline {
-            Some(deadline) => tokio::time::timeout_at(
-                deadline,
-                read_request_header(&mut server_stream),
-            )
-            .await
-            .map_err(|_| vless_handshake_timeout_error())??,
-            None => read_request_header(&mut server_stream).await?,
         };
-        let ParsedVlessHeader {
-            user_id,
-            flow: request_flow,
-            command,
+        let user =
+            find_vless_user(users, &header.user_id, &self.inbound_tag, "standard")?;
+        authorize_reverse_command(user.reverse_tag.is_some(), header.command)?;
+        validate_request_flow(&user.flow, &header.flow, header.command)?;
+        finish_request(server_stream, user, &self.inbound_tag, header)
+    }
+}
+
+/// The protocol owns admission and reply framing. A Vision body adapter writes
+/// the VLESS response itself, before the first padded response frame.
+fn finish_request(
+    server_stream: Box<dyn AsyncStream>,
+    user: &ParsedVlessUser,
+    inbound_tag: &str,
+    header: ParsedVlessHeader,
+) -> std::io::Result<TcpServerSetupResult> {
+    let session_identity = crate::session::user::SessionIdentity {
+        lifetime: user.lifetime.clone(),
+        vless_route: u32::from(chimera_vless_wire::split_id(header.user_id).1),
+    };
+    let ParsedVlessHeader {
+        command,
+        remote_location,
+        flow,
+        ..
+    } = header;
+    let vision = flow == XTLS_VISION_FLOW;
+    let traffic_context = Some(
+        TrafficContext::new("vless")
+            .with_identity(user.user_label.clone())
+            .with_policy_identity(user.user_id.clone())
+            .with_inbound_tag(inbound_tag.to_owned())
+            .with_user_level(user.user_level),
+    );
+
+    match command {
+        COMMAND_TCP => Ok(TcpServerSetupResult::TcpForward {
             remote_location,
-        } = header;
-        let user = find_vless_user(
-            users,
-            user_id.as_slice(),
-            &self.inbound_tag,
-            "standard",
-        )?;
-
-        authorize_reverse_command(user.reverse_tag.is_some(), command)?;
-
-        validate_request_flow(&user.flow, &request_flow, command)?;
-
-        let traffic_context = Some(
-            TrafficContext::new("vless")
-                .with_identity(user.user_label.clone())
-                .with_policy_identity(user.user_id.clone())
-                .with_inbound_tag(self.inbound_tag.clone())
-                .with_user_level(user.user_level),
-        );
-
-        match command {
-            COMMAND_TCP => Ok(TcpServerSetupResult::TcpForward {
-                remote_location,
-                stream: server_stream,
-                need_initial_flush: true,
-                connection_success_response: Some(
-                    SERVER_RESPONSE_HEADER.to_vec().into_boxed_slice(),
-                ),
-                traffic_context,
-            }),
-            protocol::COMMAND_UDP => Ok(TcpServerSetupResult::BidirectionalUdp {
-                remote_location,
-                stream: Box::new(VlessUdpStream::new(server_stream)),
-                traffic_context,
-            }),
-            COMMAND_MUX => Ok(TcpServerSetupResult::SessionBasedUdp {
-                stream: Box::new(XudpMessageStream::with_write_prefix(
+            stream: server_stream,
+            need_initial_flush: !vision,
+            connection_success_response: (!vision)
+                .then(|| SERVER_RESPONSE_HEADER.to_vec().into_boxed_slice()),
+            session_identity,
+            traffic_context,
+        }),
+        protocol::COMMAND_UDP => Ok(TcpServerSetupResult::BidirectionalUdp {
+            remote_location,
+            stream: Box::new(VlessUdpStream::new(server_stream)),
+            session_identity,
+            traffic_context,
+        }),
+        COMMAND_MUX => Ok(TcpServerSetupResult::SessionBasedUdp {
+            stream: Box::new(
+                XudpMessageStream::with_write_prefix(
                     server_stream,
-                    SERVER_RESPONSE_HEADER.to_vec(),
-                )),
-                traffic_context,
-            }),
-            #[cfg(feature = "vless-reverse")]
-            COMMAND_RVS => Ok(TcpServerSetupResult::ReversePortal {
-                reverse_tag: user
-                    .reverse_tag
-                    .clone()
-                    .expect("authorized Reverse command requires a reverse tag"),
-                stream: server_stream,
-                connection_success_response: Some(
-                    SERVER_RESPONSE_HEADER.to_vec().into_boxed_slice(),
-                ),
-                traffic_context,
-            }),
-            unknown_protocol_type => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("Unknown requested protocol: {unknown_protocol_type}"),
-            )),
-        }
+                    if vision {
+                        Vec::new()
+                    } else {
+                        SERVER_RESPONSE_HEADER.to_vec()
+                    },
+                )
+                .allow_tcp(user.flow != XTLS_VISION_FLOW),
+            ),
+            session_identity,
+            traffic_context,
+        }),
+        #[cfg(feature = "vless-reverse")]
+        COMMAND_RVS => Ok(TcpServerSetupResult::ReversePortal {
+            reverse_tag: user
+                .reverse_tag
+                .clone()
+                .expect("authorized Reverse command requires a reverse tag"),
+            stream: server_stream,
+            connection_success_response: (!vision)
+                .then(|| SERVER_RESPONSE_HEADER.to_vec().into_boxed_slice()),
+            session_identity,
+            traffic_context,
+        }),
+        unknown_protocol_type => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unknown requested protocol: {unknown_protocol_type}"),
+        )),
     }
 }
 
@@ -349,13 +389,6 @@ pub(crate) fn authorize_reverse_command(
         )),
         _ => Ok(()),
     }
-}
-
-pub(crate) fn reverse_portal_runtime_unavailable() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "VLESS reverse command is recognized but Portal runtime is not implemented yet",
-    )
 }
 
 fn validate_request_flow(
@@ -472,7 +505,12 @@ pub(crate) fn drain_pending_read(
     true
 }
 
-#[cfg(any(test, feature = "tls", feature = "reality"))]
+#[cfg(any(
+    test,
+    feature = "tls",
+    feature = "reality",
+    feature = "vless-encryption"
+))]
 pub(crate) fn append_plaintext_to_read_buf(
     pending_read: &mut BytesMut,
     buf: &mut ReadBuf<'_>,
@@ -500,26 +538,24 @@ pub(crate) fn bounded_write_chunk(buf: &[u8], max_content_len: usize) -> &[u8] {
     &buf[..buf.len().min(max_content_len)]
 }
 
-pub(crate) fn queue_padded_packet(
+fn queue_padded_packet(
     pending_write: &mut BytesMut,
     first_write: &mut bool,
     user_uuid: &[u8; 16],
     content: &[u8],
     command: u8,
+    long_padding: bool,
+    padding: Padding,
 ) -> std::io::Result<()> {
-    let is_tls = looks_like_tls_record(content);
-    if *first_write {
-        append_with_uuid_and_command(
-            pending_write,
-            content,
-            user_uuid,
-            command,
-            is_tls,
-        )?;
-        *first_write = false;
-    } else {
-        append_with_command(pending_write, content, command, is_tls)?;
-    }
+    vision_pad::append(
+        pending_write,
+        content,
+        (*first_write).then_some(user_uuid),
+        command,
+        long_padding,
+        padding,
+    )?;
+    *first_write = false;
     Ok(())
 }
 
@@ -642,6 +678,7 @@ mod tests {
     fn compiled_user_index_matches_xray_short_id_and_rejects_malformed_uuid() {
         let users = ["chimera-test-user", "+ac9b383-75a1-431c-8184-106c80eb2273"]
             .map(|id| VlessUser {
+                testseed: Vec::new(),
                 user_id: id.into(),
                 user_label: "test".into(),
                 user_level: 0,
@@ -659,10 +696,47 @@ mod tests {
     }
 
     #[test]
+    fn route_selects_the_same_account_without_changing_policy_or_lifetime() {
+        let id = "3ac9b383-75a1-431c-8184-106c80eb2273";
+        let original = crate::outbound::parse_xray_uuid(id).unwrap();
+        let mut wire = original;
+        wire[6..8].copy_from_slice(&0xabcd_u16.to_be_bytes());
+        let users = CompiledVlessUsers::managed(
+            &[VlessUser {
+                user_id: id.into(),
+                user_label: "label".into(),
+                user_level: 5,
+                flow: String::new(),
+                reverse: None,
+                testseed: vec![],
+            }],
+            None,
+        );
+        let account = users.find(&wire).unwrap();
+        assert_eq!(account.user_id, id);
+        assert_eq!(account.user_level, 5);
+        assert_eq!(account.user_label, "label");
+        assert_eq!(account.user_id_bytes.as_ref(), original.as_slice());
+        assert!(
+            account
+                .lifetime
+                .same_instance(&users.find(&original).unwrap().lifetime)
+        );
+        for i in 0..16 {
+            let mut changed = wire;
+            changed[i] ^= 0x80;
+            assert_eq!(users.find(&changed).is_some(), (6..8).contains(&i));
+        }
+        users.revoke_replaced_by(&Default::default());
+        assert!(account.lifetime.is_revoked());
+    }
+
+    #[test]
     fn compiled_user_index_preserves_first_duplicate_id_match() {
         let user_id = "e041e73e-a0a0-49f5-9754-6401aa621fb7";
         let users = [
             VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "first".into(),
                 user_level: 0,
@@ -670,6 +744,7 @@ mod tests {
                 reverse: None,
             },
             VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "second".into(),
                 user_level: 0,
@@ -687,6 +762,10 @@ mod tests {
             Some("first")
         );
         assert!(compiled.find(&[0u8; 15]).is_none());
+        let mut ambiguous = users;
+        ambiguous[1].user_id = "e041e73e-a0a0-abcd-9754-6401aa621fb7".into();
+        let compiled = parse_vless_users(&ambiguous);
+        assert!(compiled.find(&parsed_id).is_none());
     }
 
     // A focused probe for the repeated parse-and-scan work removed from each
@@ -705,6 +784,7 @@ mod tests {
         ] {
             let users = (0..user_count)
                 .map(|index| VlessUser {
+                    testseed: Vec::new(),
                     user_id: format!(
                         "00000000-0000-4000-8000-{value:012x}",
                         value = index + 1
@@ -725,6 +805,8 @@ mod tests {
                 let parsed = snapshot
                     .iter()
                     .map(|user| ParsedVlessUser {
+                        padding: Default::default(),
+                        lifetime: Default::default(),
                         user_id_bytes: parse_hex(&user.user_id),
                         user_id: user.user_id.clone(),
                         user_label: user.user_label.clone(),
@@ -772,6 +854,7 @@ mod tests {
     ) -> VlessTcpHandler {
         VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: user_label.into(),
                 user_level,
@@ -785,6 +868,7 @@ mod tests {
     fn fallback_vless_handler(user_id: &str, fallback_port: u16) -> VlessTcpHandler {
         VlessTcpHandler::new_with_fallbacks(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "fallback-user".into(),
                 user_level: 0,
@@ -798,7 +882,8 @@ mod tests {
                 dest: NetLocation::new(
                     Address::Ipv4(Ipv4Addr::LOCALHOST),
                     fallback_port,
-                ),
+                )
+                .into(),
                 xver: 0,
             }],
             "vless-fallback-test",
@@ -848,6 +933,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "reverse-user".into(),
                 user_level: 0,
@@ -887,6 +973,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "reverse-user".into(),
                 user_level: 0,
@@ -972,7 +1059,9 @@ mod tests {
                     0,
                 )),
                 protocol: ServerProxyConfig::Vless {
+                    decryption: Default::default(),
                     users: vec![VlessUser {
+                        testseed: Vec::new(),
                         user_id: original_user_id.into(),
                         user_label: "original-user".into(),
                         user_level: 0,
@@ -997,6 +1086,7 @@ mod tests {
                 },
                 |users, _| {
                     users.push(VlessUser {
+                        testseed: Vec::new(),
                         user_id: added_user_id.into(),
                         user_label: "added-user".into(),
                         user_level: 7,
@@ -1089,6 +1179,7 @@ mod tests {
                     0,
                 )),
                 protocol: ServerProxyConfig::Vless {
+                    decryption: Default::default(),
                     users: Vec::new(),
                     fallbacks: Vec::new(),
                 },
@@ -1108,6 +1199,7 @@ mod tests {
                 },
                 |users, _| {
                     users.push(VlessUser {
+                        testseed: Vec::new(),
                         user_id: user_id.into(),
                         user_label: "dynamic-reverse-user".into(),
                         user_level: 7,
@@ -1330,6 +1422,7 @@ mod tests {
             .with_writer(writer)
             .finish();
         let configured_user = VlessUser {
+            testseed: Vec::new(),
             user_id: "3ac9b383-75a1-431c-8184-106c80eb2273".into(),
             user_label: "configured-user".into(),
             user_level: 0,
@@ -1387,7 +1480,7 @@ mod tests {
             .setup_server_stream(Box::new(TestStream(server)))
             .await
             .expect("unknown user should select fallback");
-        let TcpServerSetupResult::TcpForward {
+        let TcpServerSetupResult::TcpFallback {
             remote_location,
             mut stream,
             traffic_context,
@@ -1416,7 +1509,7 @@ mod tests {
             .setup_server_stream(Box::new(TestStream(server)))
             .await
             .expect("truncated unauthenticated prefix should fallback");
-        let TcpServerSetupResult::TcpForward { mut stream, .. } = result else {
+        let TcpServerSetupResult::TcpFallback { mut stream, .. } = result else {
             panic!("fallback returned a non-TCP result");
         };
         let mut replayed = Vec::new();
@@ -1472,6 +1565,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "vless-udp-user".into(),
                 user_level: 0,
@@ -1504,6 +1598,7 @@ mod tests {
             remote_location,
             mut stream,
             traffic_context,
+            ..
         } = result
         else {
             panic!("VLESS UDP handshake returned a non-UDP result");
@@ -1565,6 +1660,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "vless-runtime-user".into(),
                 user_level: 0,
@@ -1596,6 +1692,7 @@ mod tests {
             remote_location,
             stream,
             traffic_context,
+            ..
         } = result
         else {
             panic!("VLESS UDP handshake returned a non-UDP result");
@@ -1611,7 +1708,7 @@ mod tests {
             )
             .data_plane(),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 43123)),
-            None,
+            Default::default(),
             traffic_context,
         ));
 
@@ -1631,6 +1728,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "fragmented-xudp-user".into(),
                 user_level: 0,
@@ -1676,6 +1774,7 @@ mod tests {
         let TcpServerSetupResult::SessionBasedUdp {
             mut stream,
             traffic_context,
+            ..
         } = result
         else {
             panic!("fragmented VLESS MUX returned a non-session result");
@@ -1734,6 +1833,7 @@ mod tests {
         let user_id = "3ac9b383-75a1-431c-8184-106c80eb2273";
         let handler = VlessTcpHandler::new(
             &[VlessUser {
+                testseed: Vec::new(),
                 user_id: user_id.into(),
                 user_label: "vless-xudp-user".into(),
                 user_level: 0,
@@ -1776,6 +1876,7 @@ mod tests {
         let TcpServerSetupResult::SessionBasedUdp {
             stream,
             traffic_context,
+            ..
         } = result
         else {
             panic!("VLESS MUX handshake returned a non-session result");
@@ -1912,8 +2013,16 @@ mod tests {
         let uuid = [9u8; 16];
         let mut padded = BytesMut::new();
         let mut first_write = true;
-        queue_padded_packet(&mut padded, &mut first_write, &uuid, b"ping", 0)
-            .unwrap();
+        queue_padded_packet(
+            &mut padded,
+            &mut first_write,
+            &uuid,
+            b"ping",
+            0,
+            false,
+            Default::default(),
+        )
+        .unwrap();
 
         let mut pending = BytesMut::new();
         let mut unpadder = VisionUnpadder::new(uuid);

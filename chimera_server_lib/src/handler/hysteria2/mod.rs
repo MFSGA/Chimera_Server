@@ -78,7 +78,7 @@ fn create_hysteria2_listener_socket(
         if let Some(mark) = policy.mark {
             crate::util::socket::configure_socket_mark(fd, mark)?;
         }
-        if policy.transparent {
+        if policy.tproxy.enabled() {
             crate::util::socket::configure_ip_transparent(fd)?;
         }
         if policy.receive_original_destination {
@@ -101,7 +101,7 @@ fn create_hysteria2_listener_socket(
     #[cfg(not(target_os = "linux"))]
     if policy.is_some_and(|policy| {
         policy.mark.is_some()
-            || policy.transparent
+            || policy.tproxy.enabled()
             || policy.receive_original_destination
             || !policy.custom_sockopt.is_empty()
     }) {

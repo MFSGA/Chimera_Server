@@ -15,9 +15,11 @@ pub(crate) async fn run_bidirectional_udp(
     resolver: Arc<dyn Resolver>,
     runtime: DataPlaneRuntime,
     peer_addr: SocketAddr,
-    local_addr: Option<SocketAddr>,
+    metadata: InboundRoutingMetadata,
     traffic_context: Option<TrafficContext>,
 ) -> std::io::Result<()> {
+    #[cfg(feature = "vless-reverse")]
+    let local_addr = metadata.local_addr;
     let inbound_tag = traffic_context
         .as_ref()
         .and_then(|context| context.inbound_tag.as_deref())
@@ -38,11 +40,10 @@ pub(crate) async fn run_bidirectional_udp(
             3,
             "udp",
             InboundRoutingMetadata {
-                local_addr,
                 inbound_protocol: traffic_context
                     .as_ref()
                     .map(|context| context.protocol.to_string()),
-                ..InboundRoutingMetadata::default()
+                ..metadata
             },
         )
         .with_policy_identities(

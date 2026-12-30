@@ -8,5 +8,31 @@ license.workspace = true
 chimera_address = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 
+aes = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true, features = ["aws-lc-sys"] }
+base64 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+subtle = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[features]
+encryption = [
+    "dep:aes",
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:blake3",
+    "dep:ctr",
+    "dep:ml-kem",
+    "dep:rand",
+    "dep:subtle",
+    "dep:x25519-dalek",
+    "dep:zeroize",
+    "tokio/time",
+]
+
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["io-util", "macros", "rt"] }

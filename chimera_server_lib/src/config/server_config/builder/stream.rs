@@ -224,7 +224,11 @@ pub(super) fn apply_httpupgrade_layer(
     Ok(ServerProxyConfig::HttpUpgrade(HttpUpgradeServerConfig {
         host,
         path,
-        accept_proxy_protocol: settings.accept_proxy_protocol,
+        accept_proxy_protocol: settings.accept_proxy_protocol
+            || stream_settings
+                .sockopt
+                .as_ref()
+                .is_some_and(|s| s.accept_proxy_protocol),
         trusted_x_forwarded_for: xray_trusted_x_forwarded_for(stream_settings),
         inner: Box::new(protocol),
     }))
@@ -279,6 +283,61 @@ pub(super) fn apply_websocket_layer(
         ));
     }
     Ok(protocol)
+}
+
+#[cfg(any(feature = "vless", feature = "api"))]
+pub(super) fn apply_xhttp_transport(
+    protocol: ServerProxyConfig,
+    stream_settings: &crate::config::StreamSettings,
+    security: &str,
+) -> Result<ServerProxyConfig, Error> {
+    let xhttp_settings = stream_settings.xhttp_settings.clone().unwrap_or_default();
+    let mut xhttp_config =
+        super::collectors::collect_xhttp_settings(xhttp_settings)?;
+    xhttp_config.trusted_x_forwarded_for =
+        xray_trusted_x_forwarded_for(stream_settings);
+    if let Some(quic_params) = stream_settings
+        .final_mask
+        .as_ref()
+        .and_then(|final_mask| final_mask.quic_params.as_ref())
+    {
+        if quic_params.congestion.eq_ignore_ascii_case("brutal") {
+            return Err(Error::InvalidConfig(format!(
+                "finalmask.quicParams.congestion={} is not supported for XHTTP",
+                quic_params.congestion
+            )));
+        }
+        let validated =
+            super::validate_xray_finalmask_quic_params(quic_params, false)?;
+        xhttp_config.xray_congestion = Some(validated.congestion);
+        xhttp_config.xray_brutal_up =
+            (validated.brutal_up != 0).then_some(validated.brutal_up);
+        xhttp_config.xray_max_idle_timeout_secs =
+            (validated.max_idle_timeout != 0).then_some(validated.max_idle_timeout);
+        xhttp_config.xray_max_incoming_streams = (validated.max_incoming_streams
+            != 0)
+            .then_some(validated.max_incoming_streams);
+        let (init_stream, max_stream, init_connection, max_connection) =
+            validated.receive_windows;
+        xhttp_config.xray_init_stream_receive_window = Some(init_stream);
+        xhttp_config.xray_max_stream_receive_window = Some(max_stream);
+        xhttp_config.xray_init_connection_receive_window = Some(init_connection);
+        xhttp_config.xray_max_connection_receive_window = Some(max_connection);
+        xhttp_config.xray_disable_path_mtu_discovery =
+            Some(quic_params.disable_path_mtu_discovery);
+    }
+    let protocol = ServerProxyConfig::Xhttp {
+        config: xhttp_config,
+        inner: Box::new(protocol),
+    };
+
+    match security {
+        "none" => Ok(protocol),
+        "tls" | "reality" => apply_security_layers(protocol, stream_settings),
+        unsupported => Err(Error::InvalidConfig(format!(
+            "xhttp inbound currently supports only security=none, tls, or reality, got {unsupported}"
+        ))),
+    }
 }
 
 pub(super) fn apply_standard_stream_layers(
@@ -452,6 +511,38 @@ pub(super) fn collect_tcp_congestion_policy(
     }))
 }
 
+/// Normalize the winning transport and fold RAW's per-transport PROXY
+/// requirement into the listener. A RAW option must not affect other networks.
+pub(super) fn normalize_listener_settings(
+    stream: &mut crate::config::StreamSettings,
+) -> Result<(), Error> {
+    if let Some(method) = stream.method.take() {
+        stream.network = method;
+    }
+    if matches!(
+        stream.network.trim().to_ascii_lowercase().as_str(),
+        "" | "raw" | "tcp"
+    ) && let Some(raw) = stream
+        .raw_settings
+        .as_ref()
+        .or(stream.tcp_settings.as_ref())
+    {
+        if raw
+            .header
+            .as_ref()
+            .is_some_and(|h| !h.kind.eq_ignore_ascii_case("none"))
+        {
+            return Err(Error::InvalidConfig(
+                "unsupported RAW header, only none is implemented".into(),
+            ));
+        }
+        if raw.accept_proxy_protocol {
+            stream.sockopt.get_or_insert_default().accept_proxy_protocol = true;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn collect_tcp_socket_policy(
     stream_settings: Option<&crate::config::StreamSettings>,
 ) -> Result<Option<TcpSocketPolicy>, Error> {
@@ -498,10 +589,13 @@ pub(super) fn collect_tcp_socket_policy(
     policy.bind_interface =
         (!sockopt.interface.is_empty()).then(|| sockopt.interface.clone());
     policy.mark = (sockopt.mark != 0).then_some(sockopt.mark);
-    policy.transparent = matches!(
-        sockopt.tproxy.to_ascii_lowercase().as_str(),
-        "tproxy" | "redirect"
-    );
+    use crate::config::server_config::TProxyMode;
+    policy.tproxy = match sockopt.tproxy.to_ascii_lowercase().as_str() {
+        "tproxy" => TProxyMode::TProxy,
+        "redirect" => TProxyMode::Redirect,
+        _ => TProxyMode::Off,
+    };
+    policy.accept_proxy_protocol = sockopt.accept_proxy_protocol;
     policy.receive_original_destination = sockopt.receive_original_dest_address;
     policy.custom_sockopt = sockopt
         .custom_sockopt
@@ -539,7 +633,8 @@ pub(super) fn collect_tcp_socket_policy(
         || policy.ipv6_only
         || policy.bind_interface.is_some()
         || policy.mark.is_some()
-        || policy.transparent
+        || policy.tproxy.enabled()
+        || policy.accept_proxy_protocol
         || policy.receive_original_destination
         || !policy.custom_sockopt.is_empty();
     if !configured {
@@ -566,7 +661,8 @@ pub(super) fn collect_tcp_socket_policy(
             | "xhttp"
             | "splithttp"
     ) {
-        let has_tcp_only = !policy.congestion.is_empty()
+        let has_tcp_only = policy.accept_proxy_protocol
+            || !policy.congestion.is_empty()
             || policy.brutal.is_some()
             || policy.fast_open.is_some()
             || policy.keep_alive_idle != 0

@@ -486,6 +486,7 @@ impl TcpServerHandler for ShadowsocksTcpServerHandler {
                 .with_user_level(user.user_level)
         });
         Ok(TcpServerSetupResult::TcpForward {
+            session_identity: Default::default(),
             remote_location,
             stream: Box::new(plaintext),
             need_initial_flush: false,

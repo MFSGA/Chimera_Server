@@ -510,6 +510,7 @@ fn global_udp_response_delivery_routes_to_current_attachment() {
     };
     let delivery = match plan_global_udp_response_delivery(
         Some(GlobalUdpAttachment {
+            carrier_control: Default::default(),
             token: 9,
             session_id: 17,
             generation: 23,
@@ -548,6 +549,7 @@ fn global_udp_response_delivery_preserves_payload_while_detached() {
 fn global_udp_payload_plan_distinguishes_detached_stale_and_current() {
     let (response_sender, _response_receiver) = mpsc::channel(1);
     let attachment = GlobalUdpAttachment {
+        carrier_control: Default::default(),
         token: 17,
         session_id: 3,
         generation: 5,
@@ -579,6 +581,7 @@ async fn global_udp_sender_preserves_payload_for_retry_after_failed_completion()
     let global_sender = SessionUdpSender::Global {
         sender,
         attachment_token: 7,
+        retry_first: false,
     };
     let target_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 53));
     let expected = vec![0x5a; 1200];
@@ -615,6 +618,7 @@ async fn global_udp_sender_returns_payload_when_channel_is_closed() {
     let global_sender = SessionUdpSender::Global {
         sender,
         attachment_token: 8,
+        retry_first: false,
     };
     let payload = vec![0xa5; 64];
 
@@ -727,6 +731,7 @@ async fn global_xudp_replacement_waits_for_previous_worker_cleanup() {
                 .insert(
                     global_id,
                     GlobalSessionUdpWorker {
+                        owner: Default::default(),
                         key: GlobalUdpWorkerKey::Direct {
                             target_is_ipv6: true,
                             outbound_tag: None,
@@ -797,6 +802,69 @@ fn session_generation_plan_advances_monotonically() {
         plan_session_generation(42).expect("plan following session generation"),
         (42, 43)
     );
+}
+
+#[cfg(any(feature = "vless", feature = "vmess"))]
+#[tokio::test]
+async fn unbound_global_keep_cannot_displace_an_active_session() {
+    use tokio::io::AsyncReadExt;
+    let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = target.local_addr().unwrap();
+    let id = [211, 212, 213, 214, 215, 216, 217, 221];
+    let mut wire = BytesMut::new();
+    // NEW 1 has metadata but no accepted datagram. Only NEW 2 opens a flow.
+    for (session_id, new, body) in [
+        (1, true, b"".as_slice()),
+        (2, true, b"active"),
+        (1, false, b"stale"),
+        (2, false, b"still-active"),
+    ] {
+        FrameMetadata {
+            session_id,
+            status: if new {
+                SessionStatus::New
+            } else {
+                SessionStatus::Keep
+            },
+            option: FrameOption::default().with_data(),
+            target: Some(NetLocation::from_ip_addr(addr.ip(), addr.port())),
+            network: Some(TargetNetwork::Udp),
+            global_id: new.then_some(id),
+        }
+        .encode(&mut wire)
+        .unwrap();
+        wire.put_u16(body.len() as u16);
+        wire.extend_from_slice(body);
+    }
+    let (mut client, server) = duplex(2048);
+    client.write_all(&wire).await.unwrap();
+    let relay = tokio::spawn(run_session_based_udp(
+        Box::new(XudpMessageStream::new(Box::new(TestStream(server)))),
+        runtime_with_outbounds(vec![outbound("direct", "freedom")]).data_plane(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 43117)),
+        None,
+        None,
+    ));
+    let mut end = [0; 6];
+    timeout(Duration::from_secs(2), client.read_exact(&mut end))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&end[..5], &[0, 4, 0, 1, 3]);
+    let mut buf = [0u8; 32];
+    for wanted in [b"active".as_slice(), b"still-active"] {
+        let n = timeout(Duration::from_secs(2), target.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], wanted);
+    }
+    drop(client);
+    timeout(Duration::from_secs(2), relay)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[cfg(any(feature = "vless", feature = "vmess"))]
@@ -963,6 +1031,7 @@ async fn session_udp_response_requires_current_generation() {
     sessions.insert(
         17,
         SessionUdpWorker {
+            binding: None,
             key: TargetedUdpSessionKey {
                 target_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
                 outbound_tag: None,
@@ -1448,6 +1517,7 @@ async fn terminating_global_xudp_worker_waits_for_task_cleanup() {
         guard.workers.insert(
             global_id,
             GlobalSessionUdpWorker {
+                owner: Default::default(),
                 key: GlobalUdpWorkerKey::Direct {
                     target_is_ipv6: false,
                     outbound_tag: None,
@@ -1513,6 +1583,7 @@ async fn expiring_global_xudp_worker_waits_for_task_cleanup() {
         guard.workers.insert(
             global_id,
             GlobalSessionUdpWorker {
+                owner: Default::default(),
                 key: GlobalUdpWorkerKey::Direct {
                     target_is_ipv6: false,
                     outbound_tag: None,
@@ -1707,6 +1778,7 @@ async fn stale_global_xudp_cleanup_does_not_remove_reattachment() {
     globals.workers.insert(
         global_id,
         GlobalSessionUdpWorker {
+            owner: Default::default(),
             key: GlobalUdpWorkerKey::Direct {
                 target_is_ipv6: false,
                 outbound_tag: None,
@@ -1728,6 +1800,7 @@ async fn stale_global_xudp_cleanup_does_not_remove_reattachment() {
         )
         .expect("reattach GlobalID before stale cleanup");
     *attachment.write().await = Some(GlobalUdpAttachment {
+        carrier_control: Default::default(),
         token: reattached.current.token,
         session_id: 502,
         generation: 2,
@@ -1997,6 +2070,7 @@ async fn removing_session_udp_worker_waits_for_cancelled_task() {
     sessions.insert(
         23,
         SessionUdpWorker {
+            binding: None,
             key: TargetedUdpSessionKey {
                 target_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
                 outbound_tag: None,
@@ -2218,7 +2292,7 @@ async fn bidirectional_udp_routes_through_trojan_outbound() {
         Arc::new(NativeResolver::new()),
         runtime,
         client_addr,
-        None,
+        Default::default(),
         Some(
             TrafficContext::new("vmess")
                 .with_identity("udp-user")
@@ -2502,7 +2576,7 @@ async fn bidirectional_udp_relay_preserves_message_boundaries() {
         ])
         .data_plane(),
         client_addr,
-        None,
+        Default::default(),
         Some(
             TrafficContext::new("vmess")
                 .with_identity("udp-user")
@@ -3303,6 +3377,32 @@ async fn udp_routing_selects_vless_reverse_outbound() {
     let runtime =
         runtime_with_outbounds(vec![outbound("reverse-out", "vless-reverse")]);
 
+    let unqualified = select_udp_outbound_with_runtime(
+        &runtime,
+        "dokodemo-udp",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+        None,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 53)),
+        &NetLocation::from_ip_addr(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
+    )
+    .await;
+    assert!(
+        unqualified.is_err(),
+        "a Reverse endpoint cannot be the default"
+    );
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![RuleConfig {
+                inbound_tag: vec!["dokodemo-udp".into()],
+                network: NetworkListConfig(vec!["udp".into()]),
+                outbound_tag: Some("reverse-out".into()),
+                ..RuleConfig::default()
+            }],
+            ..RoutingConfig::default()
+        }))
+        .unwrap(),
+    );
+
     let action = select_udp_outbound_with_runtime(
         &runtime,
         "dokodemo-udp",
@@ -3425,4 +3525,89 @@ fn udp_bind_location_converts_ip_address() {
     let socket_addr = bind_location_to_socket_addr(&bind_location)
         .expect("ip bind should convert to socket address");
     assert_eq!(socket_addr.port(), 1080);
+}
+
+#[cfg(feature = "vless")]
+#[tokio::test]
+async fn cross_account_global_id_conflict_ends_only_the_rejected_substream() {
+    use tokio::io::AsyncReadExt;
+    let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = target.local_addr().unwrap();
+    let open = || {
+        let (client, server) = duplex(2048);
+        let task = tokio::spawn(crate::session::udp::run_mux_carrier(
+            Box::new(XudpMessageStream::new(Box::new(TestStream(server)))),
+            runtime_with_outbounds(vec![outbound("direct", "freedom")]).data_plane(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 43118)),
+            None,
+            None,
+            None,
+            crate::session::user::SessionIdentity {
+                lifetime: crate::session::user::UserLifetime::managed(),
+                ..Default::default()
+            },
+        ));
+        (client, task)
+    };
+    let (mut a, ta) = open();
+    let (mut b, tb) = open();
+    let packet = |id, gid: Option<[u8; 8]>, value: u8| {
+        let mut wire = BytesMut::new();
+        FrameMetadata {
+            session_id: id,
+            status: if gid.is_some() {
+                SessionStatus::New
+            } else {
+                SessionStatus::Keep
+            },
+            option: FrameOption::default().with_data(),
+            target: Some(NetLocation::from_ip_addr(addr.ip(), addr.port())),
+            network: Some(TargetNetwork::Udp),
+            global_id: gid,
+        }
+        .encode(&mut wire)
+        .unwrap();
+        wire.put_u16(1);
+        wire.put_u8(value);
+        wire
+    };
+    let target = &target;
+    let receive = |expected| async move {
+        let mut data = [0u8; 32];
+        let n = timeout(Duration::from_secs(2), target.recv(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data[..n], &[expected]);
+    };
+    let id = *b"t-xudp03";
+    a.write_all(&packet(1, Some(id), 1)).await.unwrap();
+    receive(1).await;
+    b.write_all(&packet(2, Some(*b"t-xudp04"), 2))
+        .await
+        .unwrap();
+    receive(2).await;
+    b.write_all(&packet(1, Some(id), 3)).await.unwrap();
+    let mut end = [0; 6];
+    timeout(Duration::from_secs(1), b.read_exact(&mut end))
+        .await
+        .expect("missing END for rejected NEW")
+        .unwrap();
+    assert_eq!(&end[..5], &[0, 4, 0, 1, 3]);
+    b.write_all(&packet(1, Some(*b"t-xudp05"), 4))
+        .await
+        .unwrap();
+    receive(4).await;
+    b.write_all(&packet(2, None, 5)).await.unwrap();
+    receive(5).await;
+    a.write_all(&packet(1, None, 6)).await.unwrap();
+    receive(6).await;
+    drop((a, b));
+    for task in [ta, tb] {
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }

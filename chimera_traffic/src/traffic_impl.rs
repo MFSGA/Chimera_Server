@@ -91,7 +91,8 @@ impl TrafficContext {
     }
 
     pub fn with_outbound_tag(mut self, tag: impl Into<String>) -> Self {
-        self.outbound_tag = Some(tag.into());
+        let tag = tag.into();
+        self.outbound_tag = (!tag.is_empty()).then_some(tag);
         self
     }
 
@@ -1241,6 +1242,25 @@ mod tests {
         assert_eq!(plan.identity, Some("alice"));
         assert_eq!(plan.inbound_tag, Some("in"));
         assert_eq!(plan.outbound_tag, Some("out"));
+    }
+
+    #[test]
+    fn untagged_outbound_has_no_named_counter_but_keeps_user_and_inbound_totals() {
+        let context = TrafficContext::new("vless")
+            .with_identity("bob")
+            .with_inbound_tag("in")
+            .with_outbound_tag("previous")
+            .with_outbound_tag("");
+        let mut stats = StatsInner::default();
+        stats.apply(plan_traffic_record(&context, 13, 17));
+        let snapshot = stats.snapshot();
+        assert!(snapshot.per_outbound.is_empty());
+        assert_eq!(snapshot.per_inbound["in"].upload_bytes, 13);
+        assert_eq!(
+            snapshot.per_inbound_user[&("in".to_string(), "bob".to_string())]
+                .download_bytes,
+            17
+        );
     }
 
     #[test]

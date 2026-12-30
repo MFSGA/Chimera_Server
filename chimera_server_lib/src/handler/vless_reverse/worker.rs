@@ -18,7 +18,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::async_stream::AsyncStream;
+use crate::{
+    async_stream::AsyncStream,
+    traffic::{MeteredConnection, TrafficContext},
+};
 
 use super::{
     control::ControlState,
@@ -132,6 +135,7 @@ pub(crate) struct ReversePacketSession {
     first: bool,
     end: EndSlot,
     inbound: mpsc::Receiver<InboundEvent>,
+    cancellation: CancellationToken,
     outbound: FrameQueue,
     sessions: SessionRoutes,
     core: Arc<WorkerCore>,
@@ -194,7 +198,12 @@ impl ReversePacketSession {
     pub(crate) async fn recv(
         &mut self,
     ) -> std::io::Result<Option<(Bytes, Option<Destination>)>> {
-        match self.inbound.recv().await {
+        let event = tokio::select! {
+            biased;
+            _=self.cancellation.cancelled()=>return Ok(None),
+            event=self.inbound.recv()=>event,
+        };
+        match event {
             Some(InboundEvent::Data { payload, target }) => {
                 Ok(Some((payload, target)))
             }
@@ -239,30 +248,45 @@ impl std::fmt::Debug for MuxClientWorker {
 }
 
 impl MuxClientWorker {
+    #[cfg(test)]
     pub(crate) fn new(
         id: u64,
         physical: Box<dyn AsyncStream>,
         limits: SessionLimits,
     ) -> Self {
+        Self::for_account(id, physical, limits, CancellationToken::new(), None)
+    }
+
+    pub(crate) fn for_account(
+        id: u64,
+        physical: Box<dyn AsyncStream>,
+        limits: SessionLimits,
+        cancellation: CancellationToken,
+        traffic: Option<TrafficContext>,
+    ) -> Self {
         let core = Arc::new(WorkerCore::new(id, limits));
         let sessions = Arc::new(Mutex::new(HashMap::new()));
-        let cancellation = CancellationToken::new();
+        // Xray wraps the decoded Reverse link. Count the Mux bytes
+        // (including control), excluding the VLESS and transport headers.
+        let meter = Arc::new(MeteredConnection::new(traffic, None));
         let (outbound, outbound_rx) = FrameQueue::new();
         let (reader, writer) = split(physical);
 
-        let reader_task = tokio::spawn(run_physical_reader(
-            reader,
-            sessions.clone(),
-            outbound.clone(),
+        let reader_task = spawn_physical(
+            run_physical_reader(
+                reader,
+                sessions.clone(),
+                outbound.clone(),
+                Arc::clone(&meter),
+            ),
             core.clone(),
             cancellation.clone(),
-        ));
-        let writer_task = tokio::spawn(run_physical_writer(
-            writer,
-            outbound_rx,
+        );
+        let writer_task = spawn_physical(
+            run_physical_writer(writer, outbound_rx, meter),
             core.clone(),
             cancellation.clone(),
-        ));
+        );
 
         Self {
             core,
@@ -278,7 +302,11 @@ impl MuxClientWorker {
     }
 
     pub(crate) fn phase(&self) -> WorkerPhase {
-        self.core.phase()
+        if self.cancellation.is_cancelled() {
+            WorkerPhase::Closed
+        } else {
+            self.core.phase()
+        }
     }
 
     pub(crate) fn control_session_became_active(&self) -> std::io::Result<()> {
@@ -379,6 +407,7 @@ impl MuxClientWorker {
             first: true,
             end,
             inbound,
+            cancellation: self.cancellation.clone(),
             outbound: self.outbound.clone(),
             sessions: self.sessions.clone(),
             core: self.core.clone(),
@@ -458,6 +487,18 @@ pub(crate) struct MuxClientPicker {
 }
 
 impl MuxClientPicker {
+    pub(crate) fn close_all(&self) {
+        let workers = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .expect("Reverse client picker lock poisoned"),
+        );
+        for worker in workers {
+            worker.close();
+        }
+    }
+
     pub(crate) fn add(&self, worker: Arc<MuxClientWorker>) -> usize {
         let mut workers = self
             .workers
@@ -510,52 +551,53 @@ impl MuxClientPicker {
     }
 }
 
-async fn run_physical_writer<W>(
-    mut writer: W,
-    mut outbound: mpsc::Receiver<QueuedFrame>,
+/// Cover the entire driver. A worker can be retained by a picker after
+/// its control lease exits, including while socket writes, route queues
+/// or a transport shutdown are waiting for a peer.
+fn spawn_physical(
+    io: impl Future<Output = ()> + Send + 'static,
     core: Arc<WorkerCore>,
     cancellation: CancellationToken,
-) where
-    W: AsyncWrite + Unpin,
-{
-    loop {
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => break,
-            frame = outbound.recv() => {
-                let Some((frame,permit)) = frame else {
-                    break;
-                };
-                drop(permit);
-                if writer.write_all(&frame).await.is_err() {
-                    break;
-                }
+            _=cancellation.cancelled()=>{}
+            _=io=>shutdown_worker(&core,&cancellation),
+        }
+    })
+}
+
+async fn run_physical_writer<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut outbound: mpsc::Receiver<QueuedFrame>,
+    meter: Arc<MeteredConnection>,
+) {
+    while let Some((mut frame, permit)) = outbound.recv().await {
+        drop(permit);
+        while !frame.is_empty() {
+            match writer.write_buf(&mut frame).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => meter.record(0, n as u64),
             }
+        }
+        // Vision can accept the whole frame into its own bounded buffer.
+        // A control packet must reach the peer without a following write.
+        if writer.flush().await.is_err() {
+            return;
         }
     }
     let _ = writer.shutdown().await;
-    shutdown_worker(&core, &cancellation);
 }
 
-async fn run_physical_reader<R>(
-    mut reader: R,
+async fn run_physical_reader<R: AsyncRead + Unpin>(
+    reader: R,
     sessions: SessionRoutes,
     outbound: FrameQueue,
-    core: Arc<WorkerCore>,
-    cancellation: CancellationToken,
-) where
-    R: AsyncRead + Unpin,
-{
-    loop {
-        let frame = tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => break,
-            frame = read_frame(&mut reader) => frame,
-        };
-        let Ok(frame) = frame else {
-            break;
-        };
-
+    meter: Arc<MeteredConnection>,
+) {
+    let mut reader = meter.upload(reader);
+    while let Ok(frame) = read_frame(&mut reader).await {
         match frame.metadata.status {
             SessionStatus::Keep => {
                 let route = sessions
@@ -607,8 +649,6 @@ async fn run_physical_reader<R>(
             }
         }
     }
-
-    shutdown_worker(&core, &cancellation);
 }
 
 #[allow(clippy::too_many_arguments)]
