@@ -568,3 +568,91 @@
 
 - `10210cc` 前，Shadowsocks 别名用入站解析器能成功启动，但 gRPC 查询返回的算法编号是 0，预期为 5。节点据此可能将保留用户误判为换密。查询现已复用入站解析器。回归用例为 `cargo test --locked -p chimera_server_lib --lib shadowsocks_query_preserves_accepted_method_aliases`。
 - 旧对照把 Xray 绑定失败保留标签、移除入站后保留旧隧道视为固定行为。用自行编译的 v26.12.22 实测两项失败，核对上游 `2e4c13d8` 和 `760df396` 后，`38dda7c` 按版本严格断言两处变化，独立保留 Chimera 对非受管隧道的断言。设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1`，8 项通过。
+
+### LESSON-20261230-003 已认证的 VLESS 会话必须随账号撤销
+
+- 在 `227b2613` 上，普通 VLESS 用户被删除后新连接失败，旧 TCP、原生 UDP 和 XUDP 仍能回显。移除整个入站也会遗留旧 TCP 流。Xray 26.12.22 在相同操作后停止转发。
+- 只替换认证表不会通知已经持有认证结果的会话。按账号实例撤销，入站单独持有监听代次。已发布的旧快照、可重连的 UDP 后台任务和正在等待绑定的请求都需要覆盖。
+- 验证时设置 `XRAY_BIN`，运行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1 vless_revocation::`。同时运行 `cargo test --locked -p chimera_server_lib --lib -- global_xudp::lifetime_tests inbound::identity::vless_store_tests`。检查另一账号可继续回显、同名重加不会恢复旧流及目标端不再收到数据。
+
+- 复查时用只有 1 字节容量的双工流复现了 Reverse 套接字滞留，另用两账号复现 XUDP 冲突后缺少 END。物理驱动的取消必须覆盖阻塞写、关闭和路由队列。解码器已经登记的 NEW 即使还没有后台任务，也要回送 END 释放编号。可运行 `cargo test --locked -p chimera_server_lib --lib -- dropping_lease_releases cross_account_global_id`，修复前两项均超时。
+
+### LESSON-20261230-004 加密握手的时间边界和会话票据
+
+- 第一个候选能完成串行连接。并发复用票据及 1 秒认证超时搭配 1.3 秒握手填充时，出现断流，Go 服务器在相同用例中正常转发。
+- 票据要在第一个响应字节可见之前发布。加密协商和后续 VLESS 认证各自计时，并限制执行握手的并发数。
+- 在临时目录生成测试凭据，设置 `XRAY_BIN` 并运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 xray_client_vless_encryption`，另运行 `cargo test --locked -p chimera_vless_wire --features encryption`。验收包含并发连接和失败后的状态回收。
+
+### LESSON-20261230-005 路由条件缺省、空列表和零值必须分开
+
+- 默认拒绝出口配合 `inboundTag` 和 `vlessRoute` 放行时，数字 `0` 或逆序区间 `"43982-43981"` 曾让目标收到连接。Go 26.12.22 与 `cfae0322` 的目标均未被访问。
+- 共享端口解析器翻转了区间，gRPC 又把显式空列表折叠成缺省。保留字段存在性，按 Xray 的 16 位路由字处理数字和范围。使用字符串 `"0"` 才能精确指定零。
+- 运行 `cargo test --locked -p chimera_server_lib --lib routing_vless_route_empty_proto`，设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored xray_client_vless_route_explicit_zero_and_billing`，核对目的端接收次数和同一账号两次请求的流量增量。
+
+### LESSON-20261230-006 回落验证需要观测实际接收端
+
+- 旧逻辑等待 17 字节导致短首包超时，TLS 按规则打分会漏掉继承路径，REALITY 使用空域名导致未知用户错误进入默认回落。Xray 26.12.22 和主线的指定目标都能收到请求。
+- 认证前只看有限前缀，按域名、ALPN、路径分层选择。传入认证成功的 REALITY 握手域名。外层认证失败仍由 REALITY 自己处理。
+- 设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 reaches_vless`。校验目标、默认目标和被禁止目的地的连接次数以及实际收到的头部和负载。
+
+- 复核时又复现了启用 HTTP 嗅探后回落偏离固定目标、管理查询把域名解析为 IP、三段请求提前选默认路径。固定目标保留路由安全检查，管理查询保留字面域名，分片共用绝对截止时间。执行 `cargo test --locked -p chimera_server_lib --lib -- handler_vless_fallback_roundtrip fragmented_fallback_path` 和上述实进程检查。
+
+### LESSON-20261230-007 反向隧道的出口归属与计费
+
+- 旧实现按配置或标签发布和撤下出口。真实 Xray 的两个账号可以共享一个出口，删除其中一个只关闭该账号的会话。另一个对照中，6 字节保活帧在 Go 上记为 6 字节，原服务端记为 0。
+- 每个实际使用过该出口的账号持有一份注册。撤销时同时校验出口实例，按实际读写统计解码后的 Mux 字节，排除外层握手。
+- 设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1 shared_reverse_holders` 和 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- --ignored --test-threads=1 remove_one_xray_bridge_account`。验证存量流、剩余账号、新建同名出口和上下行计数。
+
+### LESSON-20261230-008 默认出口和 Reverse 控制帧
+
+- 删除默认黑洞后，旧实现将下一个普通出口提升为默认。实际直连目标收到 VLESS 连接，Go 对照未连接。用独立状态保存默认出口，刷新规则或删除最后一个反向出口不得重置这个状态。
+- 容量为 2 字节的 Vision 连接上，首个 ACTIVE 包因发送任务等下一帧才刷新而超时。每帧刷新并保留外层取消语义。
+- 执行 `cargo test --locked -p chimera_server_lib --lib -- removed_default_is_sticky reverse_vision_flushes_active reverse_link_stops_on_eof`。设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test grpc_xray_compat_e2e -- --include-ignored removed_default` 检查目标接入次数。
+
+### LESSON-20261230-009 动态入站需要验证实际数据路径
+
+- 官方 CLI 的 28 组下发和转发用例，旧接收器仅通过 3 组。即使类型已能识别，只在管理机存在的证书路径仍会造成启动失败。另一个用例中，TLS 在 PROXY 头之前读取导致 WSS 断开。两个 Go 参考版本都能完成这两条路径。
+- 动态证书优先采用随消息发送的内容。PROXY 头由物理连接读取一次。回读时保留透明代理模式及规范化的嗅探排除规则，避免一个带空格的网段让所有入站列表查询失败。
+- 设置 `XRAY_BIN` 后运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 vless_dynamic::xray_api`。运行 `cargo test --locked -p chimera_server_lib --lib received_vless` 复查列表和拒绝分支。
+
+### LESSON-20261230-010 前置代理和回落地址
+
+- 固定版本的 Go 参考实现将代理声明的源地址和目的地址传给回落目标。只取源地址会把物理监听地址写成目的地址。旧解析器还接受超过 4096 字节的 v2 负载。最小 VLESS 构建少了原本由 WebSocket 间接带入的解析能力。
+- 物理连接负责读取一次头部、核验长度并交接两端地址。依赖由调用方直接声明，分别验证最小和默认构建。
+- 设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 vless_dynamic::xray_api_vless_proxy` 对照回落头和长度边界。执行 `cargo check --locked -p chimera_server_app --no-default-features --features minimal-vless-core`。
+
+### LESSON-20261230-011 入站端口组必须完整生效
+
+- 旧管理入口只读端口列表的首项。真实 Xray CLI 下发两个端口时可能得到成功，第二个端口却没有监听。只验证 RPC 状态会漏掉这个问题。
+- 文件与管理入口共用集合检查。所有端口归属同一代入站，先完成全组绑定，再启动任务和注册统计身份。任一端口失败都保留重试能力。
+- 设置 `XRAY_BIN` 后执行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored --test-threads=1 port_group`。逐个检查端口的真实转发，验证失败回滚、重试、删除、重建和旧连接关闭。
+
+### LESSON-20261230-012 公开 TCP 接口也需要完整生命周期
+
+- 单独调用 `start_tcp_server` 时，中止监听后握手中和已认证的连接仍存活。改为任务持有各端口的监听循环，并在退出时清理私有管理器中的对应入站。两种连接关闭后，标准监听器在 Linux 立即重绑仍报 EADDRINUSE。
+- 观察 Linux TCP 状态，端口只余 TIME_WAIT。三轮对照中，旧套接字不设置 SO_REUSEADDR 时标准监听器均无法重绑，设置后均可重绑。仅在 Unix 的 TCP 监听路径启用该选项。
+- 执行 `cargo test --locked -p chimera_server_lib --lib standalone_tcp_listener_shutdown` 和 `cargo test --locked -p chimera_socket --lib`，覆盖单端口及双端口退出、连接终止与 Unix 立即重绑。
+
+### LESSON-20261230-013 IPv6 回环与客户端身份必须可验证
+
+- 独立网络命名空间中可绑定 `::1`，但 `getent ahosts localhost` 仅返回 `127.0.0.1`，服务端日志记录了访问 localhost 被拒绝。REALITY + Vision 的 IPv6 监听器收不到请求。改用服务端静态 DNS 记录，分别验证 IPv4 域名、IPv6 字面地址及域名。
+- Hub Overlay 矩阵中 `allowed-ws-client.json` 和 `denied-xhttp-auto-client.json` 的 SOCKS 端口同为 39683，拒绝探针收到了回显。该次运行无法证明请求经过了被拒绝的客户端。生成配置时同时保留各端口的 TCP 和 UDP 套接字直至启动进程前，避免重复使用临时端口。
+- 在具备 IPv6 回环的环境中指定 `XRAY_BIN`、`CHIMERA_BIN` 和 `REQUIRE_VLESS_IPV6=1`，分别运行 `cargo test --locked -p chimera_server_app --test xray_client_proxy_e2e -- --ignored xray_client_can_proxy_tcp_through_chimera_reality_vision` 与 `REQUIRE_HUB_IPV6_OVERLAY=1 cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- --include-ignored xray_clients_are_isolated_by_hub_overlay_access_rules_before_edge_dispatch`。
+
+### LESSON-20261230-014 区分隧道退出和服务器取消
+
+- 全功能测试中，恢复连接的 TUN UDP 用例在释放 Portal 租约后仍断言必须强制取消一个任务。连续 16 次均已自然退出。释放租约会关闭对应的 worker。
+- 分开构造保留两端的强制取消和仅撤销 Portal 的主动退出，分别验证取消 1 个与 0 个任务，两者都须归零。`cargo test --locked --workspace --all-features --lib -- tun_reverse_udp_without_worker dropping_reverse_portal_drains`。
+
+### LESSON-20261230-015 Reverse REALITY 对照应在离线环境可重复
+
+- 在仅开启回环的命名空间中，Go Bridge 到 Go Portal 的 REALITY Vision 测试连接重置，目标收到零字节。两个 Reverse 方向的旧配置均指定了公网 TLS 目标，依赖外部 DNS 和互联网连通性。
+- 仅替换目标为共享的本地 TLS 监听器，保留双方 REALITY 参数及身份验证。Go 双端和两种交叉方向均已通过。同步用例持有运行时直至客户端与服务端退出。
+- 指定 `XRAY_BIN`，在仅有回环的网络中运行 `cargo test --locked -p chimera_server_app --test vless_reverse_xray_e2e -- --include-ignored --test-threads=1 xray_bridge_vision_to_reference_portal_over_reality xray_bridge_vision_to_chimera_portal_over_reality chimera_bridge_round_trips_xray_portal_over_reality_vless_reverse`。
+
+### LESSON-20261230-016 默认出口由位置决定，匿名出口不能按名称删除
+
+- 使用相同的 VLESS JSON，只有省略 Freedom 的 `tag` 时两个 Go 版本通过检查、Chimera 拒绝。写空字符串时三者都能启动。原管理接口又拒绝追加匿名出口。
+- 文件缺省、null 和空字符串均解析为匿名出口。允许多个匿名项，不允许按空标签查找和删除。保持具名标签的唯一性，以及匿名出口上的入站与用户计费。默认出口按选定位置保留。
+- 直接构造的 gRPC 请求省略了发送配置，未覆盖真实 `xray api ado`。两个版本都携带有类型的空 SenderConfig，修复前普通新增请求被拒。接受该默认值，验证列表先返回匿名项及默认发送设置，拒绝未实现的非空发送参数。
+- 指定 `XRAY_BIN` 并运行 `cargo test --locked -p chimera_server_app --all-features --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1 vless_untagged_default`。真实连接上验证 Reverse 注册和撤销、已有连接及新建连接回显、重复匿名添加和错误删除。
