@@ -371,7 +371,7 @@ crate 提取状态（2026-12-01 至 2026-12-02）：`chimera_address` 独立拥�
 
 本轮 `chimera_reverse_mux_wire` 提取：将 VLESS Reverse 的 Xray Mux metadata codec、异步 frame 编解码和原 wire/frame I/O 用例迁入独立 crate；生产直接依赖限于 `bytes`、`chimera_address` 和只启用 `io-util` 的 Tokio，并由 `vless-reverse` feature 显式引入。核心库保留 `handler::vless_reverse::mux_frame` 与 `mux_io` 路径 facade。`SessionIdTracker` 留在 server，因为它维护单条 Reverse 连接的活动 session ID 状态；它目前没有运行时调用方。Mux worker、数据转发、Portal/Bridge owner、重连、路由与跨连接 session 生命周期也继续归 server。Xray frame 格式、错误类别、增量 metadata 读取、payload 边界、Reverse source/local metadata 和 Chimera half-close 扩展均只迁移实现归属；未扩大兼容声明。验证：`cargo fmt --all -- --check`、`cargo check -p chimera_reverse_mux_wire --all-targets`、带 broken-link deny 的 crate rustdoc、`vless-reverse`、`vless-reverse-tls` 和 `minimal-vless` app feature 编译、`cargo check --workspace --all-features`、全 workspace all-target Clippy、直接依赖树、VLESS Reverse/VLESS-only feature tree 和 `git diff --check` 均通过。减配 app 检查只报告未修改 `metrics.rs` 的 `unused_mut`；本地没有执行测试，`--all-targets` 与 Clippy 仅编译测试代码。GitHub push 曾绕过期望的 `Required checks` 状态；提交 `548bf38d7ac776a368bca84a208a91c47ef2cdbe` 的 [CI run 46728064111](https://github.com/MFSGA/Chimera_Server/actions/runs/46728064111) 随后通过 Linux/Windows workspace tests、Clippy、GNU/musl/MSVC builds、feature compatibility 与 `Required checks`。未做新的 Xray 互通，因为此次没有改变 codec 或 wire 行为。
 
-本轮 `chimera_proxy_protocol` 提取：将 PROXY protocol v1/v2 source parser 和 outbound TCP header encoder 移入独立 crate。server 始终依赖无默认 feature 的 crate，因为 Freedom outbound 可以独立配置写 PROXY header；该 crate 的 `inbound` feature 才编入 Tokio `io-util` parser，并由 server 的 `ws` / `httpupgrade` features 显式转发。核心库保留 `handler::proxy_protocol::read_proxy_protocol` 与 `transport::tcp::build_proxy_protocol_header` facade，继续拥有 `acceptProxyProtocol` 决策、handshake timeout 与 peer address override。PROXY frame、字段校验、错误类别与本地/UNKNOWN 表现均未改变；v1/v2 编码字节测试随 encoder 移入 crate。Parser 行为用例仍在 [HTTPUpgrade handler 测试](chimera_server_lib/src/handler/httpupgrade/tests.rs)，通过 server facade 调入新 crate；新 crate 自身当前仅含 encoder byte-vector tests。
+本轮 `chimera_proxy_protocol` 提取：将 PROXY protocol v1/v2 source parser 和 outbound TCP header encoder 移入独立 crate。server 始终依赖无默认 feature 的 crate，因为 Freedom outbound 可以独立配置写 PROXY header；该 crate 的 `inbound` feature 才编入 Tokio `io-util` parser，此前由 server 的 `ws` / `httpupgrade` features 转发。第 14.44 节将解析移到物理监听层，当前由 server 直接启用 `inbound`，使仅保留 RAW 的构建也能执行该配置。核心库保留 `handler::proxy_protocol::read_proxy_protocol` 与 `transport::tcp::build_proxy_protocol_header` facade，继续拥有 `acceptProxyProtocol` 决策、handshake timeout 与 peer address override。PROXY frame、字段校验、错误类别与本地/UNKNOWN 表现均未改变；v1/v2 编码字节测试随 encoder 移入 crate。Parser 行为用例仍在 [HTTPUpgrade handler 测试](chimera_server_lib/src/handler/httpupgrade/tests.rs)，通过 server facade 调入新 crate；新 crate 自身当前仅含 encoder byte-vector tests。
 
 本地以下命令均通过：
 
@@ -1980,3 +1980,197 @@ The release online-statistics probe used baseline `c7739f9e1cedd5f965cd3e1f7d404
 The optional [managed session service](docs/20261230-000350-managed-sessions.md) belongs to one RuntimeState's inbound manager. Its index is independent of online addresses and counters. A listener generation owns grants. A ticket taken before the authentication read is checked at registration after authentication, before forwarding. Registration, removal and selection share a short synchronous lock. Relays own leases and their children hold the same lifetime. Cancellation only signals a selected owner. The last lease release confirms exit. Manual snapshots never ban a reconnect, while successful credential removal also invalidates old handshakes. Instance-scoped history prevents a replay from selecting a replacement connection.
 
 Linux tests covered grant races, queue saturation, half-close, XUDP target changes and reverse worker ordering. Four XHTTP half-close tests used Xray 26.12.22. In a local two-inbound run, removing one grant ended only the corresponding stream. Both streams of another account at the same address and the first account's other inbound remained usable. Full service replacement is outside this guarantee.
+
+### 14.38 VLESS Vision XUDP and Multiplex (2026-12-30)
+
+Authentication selects a carrier capability once. A Vision account admits
+only UDP destinations inside Mux, even when the client's flow is empty.
+The Vision adapter owns the response header and padding and keeps the
+outer TLS 1.3 or REALITY layer throughout Mux. Only an eligible TCP stream
+may switch to Direct.
+
+The existing frame decoder supplies logical TCP and XUDP requests to one
+carrier writer. Each TCP child owns an ordinary `TcpForward` for routing,
+sniffing, policy, timeout and metering. The carrier owns its tasks, bounds
+the pending input by frame count and byte budget, and filters queued
+responses by the incarnation of the wire ID. Backpressure pauses input
+while the writer can still make progress. Peer END seals the input after
+accepted bytes. Dropping the carrier aborts its children.
+
+Linux loopback verification used the official 26.12.22 Xray binary and
+main cfae0322, plus native tests for mixed TCP and UDP and ID replacement.
+See the [support matrix](examples/xray-compatible/README.md) for limits.
+
+GlobalID adoption is serialized by GlobalID. A KEEP must already hold a
+binding. Switching backend or retrying a reused flow's first datagram
+requires the same token under the gate. Replacement retires the old
+carrier even if the data queue is full. A deferred retirement stores only
+the latest generation per wire ID and cannot close a replacement.
+
+### 14.39 VLESS Encryption responder (2026-12-30)
+
+The config compiler and HandlerService create a redacted, immutable
+decryption plan. The VLESS handler owns a per-listener responder. Its
+bounded ticket store and replay entries expire together. Every resumed
+request still authenticates a current account. No process-wide ticket
+state, dedicated expiry task or per-packet account lookup is needed.
+
+The optional `chimera_vless_wire/encryption` feature implements the
+Xray record and handshake contract using existing cryptographic libraries.
+The transport adapter preserves outer layers and the random-mode header
+mask across Vision Direct. A record exposes no plaintext until complete
+authentication and does not consume the next Direct record. Only this
+inner record layer may be removed. Feature selection and stricter
+configuration bounds are in the [configuration guide](chimera_server_lib/src/config/README.md#vless-encryption-and-vision).
+
+Linux IPv4 loopback tests used Xray 26.12.22 (cb0b20e) and cfae0322 as
+both peers. They covered relays, native/XOR/random modes, full and resumed
+exchanges, nested TLS, XUDP, replay, invalid accounts and invalid keys.
+
+### 14.40 VLESS account and listener lifetimes (2026-12-30)
+
+The inbound manager binds each listener to its own generation before
+starting transport work. Removing a VLESS listener cancels accepted
+connections including pre-authentication work. Stopping acceptance for
+server shutdown still allows a bounded drain. The single-target account
+store carries a sticky, per-account signal across unchanged snapshots.
+Publication invalidates removed credentials before the writer returns.
+An old snapshot cannot acquire a new user's signal by tag or name.
+
+The dispatcher observes that signal over one logical session. When a
+panel lease exists it retains ownership of interruption and the receipt.
+HTTP transports release only the affected stream. Global XUDP attachment
+reservations use token-checked cleanup on cancellation. Detached sockets
+observe the original account signal and a different live owner cannot take
+over the socket. These rules do not depend on traffic counters.
+
+On Linux, the same HandlerService probes against Chimera and Xray 26.12.22
+observed closure at both ends for two old TCP tunnels, continuity for a
+second account, successful re-addition, and closure after inbound removal.
+Tests also cover a pending handshake, same-tag reuse, failed publication,
+a detached XUDP backend and cancellation during attachment. WebSocket
+targets compiled by Rust callers retain separate account sets. A
+VLESS-only multi-target edit publishes all paths in one snapshot. The
+selected path cannot fall through to a sibling's static credentials.
+Reverse worker cancellation covers the entire physical read and write
+drivers, including waits on route capacity and peers that stop reading.
+
+### 14.41 VLESS route and account separation (2026-12-30)
+
+`chimera_vless_wire::split_id` extracts the big-endian route word and a
+separate masked lookup key. The original wire ID remains available to
+Vision. The connection dispatcher carries a session identity independently
+of optional metering. It attaches the hint to routing metadata for TCP,
+native UDP and each Multiplex destination, preserving it across sniffing.
+The selected account still owns policy, counters and cancellation.
+
+Unlike the Go validator's overwrite behavior, file and API validation
+reject credential collisions after masking. Direct programmatic entries
+with distinct conflicting UUIDs fail authentication. In Linux comparisons
+using the official 26.12.22 client, all three route probes failed before
+the change and passed on Chimera, Xray 26.12.22 and main `cfae0322`.
+The probes also verify rejection of an unrelated credential and a blocked
+default route with no successful target dial.
+
+### 14.42 VLESS fallback selection and local streams (2026-12-30)
+
+File and HandlerService inputs compile to the same typed target. Unix addresses
+are validated before publication. The protocol owns bounded prefix inspection,
+authentication and the Xray lookup hierarchy. The verified outer REALITY SNI
+travels with accepted streams. A rejected outer handshake stays with REALITY's
+existing destination handling. Once a VLESS account matches, parsing errors
+cannot enter the unauthenticated path.
+
+The dispatcher writes PROXY headers before the replayed prefix and uses the
+existing timeout and half-close policy. A Unix destination bypasses IP routing
+only because it is an explicit, fixed local socket. It cannot enable raw TCP
+relay. TCP destinations retain the configured outbound checks. The Linux
+[real-process fixtures](examples/xray-compatible/README.md#vless-fallback-verification)
+exercise short input, inheritance, rejected credentials over REALITY, Unix
+targets, dynamic re-add and both directions of a half-close.
+
+### 14.43 VLESS Reverse Portal ownership (2026-12-30)
+
+For Xray 26.12.22 and source `cfae0322`, the server publishes a Reverse
+outbound only after the first authorized command `0x04`. Validating a static
+tag still rejects collisions with regular outbounds earlier than Xray.
+An empty outbound set delays the first publication. The wait monitors EOF,
+replays a single early byte, and uses the account handshake timeout.
+`RoutingPublication` distinguishes an initially empty config, a selected
+default index and an explicitly removed default. Rule publication and
+Reverse withdrawal preserve this state. Only an explicit addition of a
+regular handler can replace a removed default.
+
+A regular handler can be anonymous. Its list position remains stable
+when another handler joins or leaves. File and HandlerService inputs
+can create multiple untagged handlers. No tag lookup, removal, balancer
+selection or named traffic counter can address them by the empty string.
+The anonymous default test keeps VLESS data flowing while activating and
+retiring an unrelated Reverse account, on both servers.
+
+The account lifetime owns one registration and a cancellation parent for
+its workers. The runtime holds the worker registry. A weak reference to
+the generation prevents an old removal from touching a new endpoint with
+the same tag. Publication locks are acquired in account, routing, registry
+order and never span an await. A physical worker owns the two halves of
+one metered link. The meter sees Mux bytes after VLESS and Vision decoding.
+
+Linux loopback checks in `grpc_xray_compat_e2e` and `vless_reverse_xray_e2e`
+cover account removal with two real bridges, tag reuse, stats, and
+Vision over TLS, REALITY and VLESS Encryption. Outbound Bridge expansion
+and changes to Chimera's optional site policy are outside this slice.
+### 14.44 VLESS receiver compilation and listener ordering (2026-12-30)
+
+Xray receiver messages feed the same stream compiler as file settings.
+HandlerService compiles before allocating a listener generation. The blocking
+compiler can load geodata, and the shared sniffing codec retains the original
+normalized exclusion rules for listing. The listener consumes PROXY v1/v2 on
+its physical connection task before any security or HTTP layer. The handler
+copy of each transport flag is cleared to avoid a second read. The native
+transparent socket option is shared, while the selected TProxy or Redirect
+mode survives management round trips.
+
+The physical listener carries both PROXY endpoints to VLESS fallback,
+including the reported destination when emitting a new header. The library
+selects `chimera_proxy_protocol/inbound` even without WS or HTTPUpgrade.
+The parser bounds v2 payloads at 4096 bytes before allocating, and the
+listener bounds fragmented header reads at ten seconds. Local comparisons
+cover valid, missing, oversized and malformed headers, v1 and v2 chaining
+and payload preservation.
+
+The official CLI sends both PEM and client-local paths. The receiver uses PEM
+first, loads once and omits certificate material and paths from inspection.
+The effective model replaces the public compiled `TcpSocketPolicy.transparent`
+boolean with `tproxy: TProxyMode` and `enabled()`. Serialized legacy booleans
+are accepted. The literal stream settings model also exposes `method`,
+`raw_settings` and `tcp_settings`.
+
+The Xray 26.12.22 and main cfae0322 comparisons exercise two TLS names,
+two version bounds, exclusions and a local source-aware relay on IPv4. See
+`xray_client_proxy_e2e/vless_dynamic.rs` for the test conditions.
+
+### 14.45 One VLESS generation can own several listener ports (2026-12-30)
+
+The file schema uses `Option<ListenPort>` in place of `Option<u16>`.
+The receiver codec retains all wire ranges. Both paths validate ranges
+through `BindLocation::from_port_ranges`. Programmatic consumers matching
+`BindLocation` should handle `Ports`, or call `single()` where a group
+would be invalid. Port groups are enabled for VLESS. A group preserves
+request order and rejects duplicate ports even with socket reuse enabled.
+
+TCP-based transports bind all sockets before listen and start tasks only
+after all listeners are prepared. mKCP and XHTTP/3 reserve all UDP ports
+before starting their drivers. Every listener gets a separate accept loop
+and XHTTP session store. The protocol handler and revocable credentials
+belong to the receiver generation. Registration in the statistics registry
+follows successful startup. The original listener health and shutdown
+owner adopts all handles as a unit. The public `start_tcp_server` adapter
+owns the accept loops in a single future and retires the private VLESS
+generation on drop. Unix TCP listeners enable address reuse before bind to
+permit restart while closed connections remain in TIME_WAIT. Windows
+socket reuse behavior is unchanged.
+
+The Xray 26.12.22 and main cfae0322 comparisons cover a busy second port,
+successful retry, traffic on both ports, removal and VLESS RAW re-add with
+live connections. File configuration tests cover an environment-supplied
+range plus one distinct port. Evidence is scoped to loopback IPv4 on Linux.
