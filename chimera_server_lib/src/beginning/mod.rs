@@ -97,6 +97,34 @@ pub async fn start_servers(
         .into_handles())
 }
 
+// AWS-LC's first random draw can spend tens of milliseconds initializing
+// process-wide entropy state. Pay that cost before binding, off the async
+// workers. Discard the byte: handshakes still obtain their own randomness.
+#[cfg(any(feature = "reality", feature = "hysteria"))]
+async fn prepare_handshake_rng(protocol: &ServerProxyConfig) -> std::io::Result<()> {
+    match protocol {
+        #[cfg(feature = "reality")]
+        ServerProxyConfig::Reality(_) => {}
+        #[cfg(feature = "hysteria")]
+        ServerProxyConfig::Hysteria2 { .. } => {}
+        _ => return Ok(()),
+    }
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    READY
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(|| {
+                aws_lc_rs::rand::fill(&mut [0u8; 1]).map_err(|_| {
+                    std::io::Error::other(
+                        "AWS-LC handshake RNG initialization failed",
+                    )
+                })
+            })
+            .await?
+        })
+        .await?;
+    Ok(())
+}
+
 async fn start_server_tasks(
     config: &ServerConfig,
     runtime: DataPlaneRuntime,
@@ -116,6 +144,8 @@ async fn start_server_tasks(
             .await
             .map(|handle| vec![handle]);
     }
+    #[cfg(any(feature = "reality", feature = "hysteria"))]
+    prepare_handshake_rng(&config.protocol).await?;
     match crate::transport::compile_listener_plan(&config.protocol) {
         crate::transport::InboundListenerPlan::Xhttp(plan) => {
             return crate::transport::xhttp::start_xhttp_server(
@@ -369,6 +399,8 @@ pub async fn start_tcp_server(
     config: ServerConfig,
 ) -> std::io::Result<Option<JoinHandle<()>>> {
     use futures::{StreamExt, stream::FuturesUnordered};
+    #[cfg(any(feature = "reality", feature = "hysteria"))]
+    prepare_handshake_rng(&config.protocol).await?;
     let (runtime, owner) = crate::inbound::standalone_listener(config.clone());
     let loops = crate::transport::tcp::prepare_tcp_server(config, runtime).await?;
     let mut group = FuturesUnordered::from_iter(loops);
