@@ -1,0 +1,37 @@
+{
+  "inbounds": [
+    {
+      "tag": "tsubasa-in",
+      "protocol": "tsubasa",
+      "listen": "127.0.0.1",
+      "port": 15300,
+      "settings": {
+        "users": {
+          "local": "replace-this-local-example"
+        },
+        "idle": "120s",
+        "mtu": 1452,
+        "window": "auto",
+        "policy": "auto",
+        "cc": false
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "local-test",
+      "protocol": "freedom",
+      "settings": {
+        "finalRules": [
+          {
+            "action": "allow",
+            "network": ["tcp", "udp"],
+            "ip": ["127.0.0.1/32"],
+            "port": 9000
+          },
+          { "action": "block" }
+        ]
+      }
+    }
+  ]
+}

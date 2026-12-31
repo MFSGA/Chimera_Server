@@ -3674,3 +3674,77 @@ fn listener_group_rejected_for_single_port_protocols() {
         );
     }
 }
+
+fn tsubasa_example() -> serde_json::Value {
+    let document: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../examples/tsubasa.json"
+    )))
+    .unwrap();
+    document["inbounds"][0].clone()
+}
+
+#[test]
+fn tsubasa_example_feature_and_secret_handling() {
+    let item: InboudItem = serde_json::from_value(tsubasa_example()).unwrap();
+    assert_eq!(item.get_transport_type(), Transport::Udp);
+    let result = ServerConfig::try_from(item);
+    #[cfg(not(feature = "tsubasa"))]
+    {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("requires the tsubasa feature"));
+        assert!(!error.contains("replace-this-local-example"));
+    }
+    #[cfg(feature = "tsubasa")]
+    {
+        let server = result.unwrap();
+        assert_eq!(server.transport, Transport::Udp);
+        assert!(matches!(server.protocol, ServerProxyConfig::Tsubasa { .. }));
+        assert!(!format!("{server:?}").contains("replace-this-local-example"));
+        assert_eq!(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../schemas/tsubasa-settings.schema.json"
+            )),
+            tsubasa_wire::profiles::SETTINGS_SCHEMA
+        );
+    }
+}
+
+#[cfg(feature = "tsubasa")]
+#[test]
+fn tsubasa_rejects_unsupported_envelopes_and_invalid_credentials() {
+    use serde_json::json;
+
+    for (field, bad) in [
+        ("streamSettings", json!({"network":"tcp","security":"tls"})),
+        ("sniffing", json!({"enabled":true})),
+        ("allocate", json!({})),
+        ("listen", json!(null)),
+        ("listen", json!("example.test")),
+        ("port", json!(0)),
+        ("port", json!("1234-1235")),
+        ("tag", json!(" ")),
+        ("settings", json!(null)),
+        ("settings", json!({})),
+        ("settings", json!({"password":""})),
+        ("settings", json!({"users":{"":"secret-value"}})),
+        (
+            "settings",
+            json!({"password":"secret-value","users":{"a":"secret-value"}}),
+        ),
+        ("settings", json!({"password":"secret-value","mtu":2049})),
+        ("settings", json!({"password":"secret-value","idle":"0s"})),
+        ("settings", json!({"password":"secret-value","tun":true})),
+        (
+            "settings",
+            json!({"password":"secret-value","mtu":"secret-value"}),
+        ),
+    ] {
+        let mut value = tsubasa_example();
+        value[field] = bad;
+        let item: InboudItem = serde_json::from_value(value).unwrap();
+        let err = ServerConfig::try_from(item).unwrap_err().to_string();
+        assert!(!err.contains("secret-value"), "{field}");
+    }
+}

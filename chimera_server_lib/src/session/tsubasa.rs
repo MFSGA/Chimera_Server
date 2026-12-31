@@ -314,3 +314,6 @@ impl AsyncWrite for Relay {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests;

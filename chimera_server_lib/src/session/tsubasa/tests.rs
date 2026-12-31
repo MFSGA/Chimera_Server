@@ -1,0 +1,186 @@
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use tsubasa_wire::transport::Client;
+
+use super::*;
+use crate::{
+    beginning::start_bound_servers,
+    config::{
+        def::{InboudItem, PolicyConfig, PolicyLevelConfig, SystemPolicyConfig},
+        rule::{RoutingConfig, RuleConfig},
+        server_config::ServerProxyConfig,
+    },
+    outbound::freedom_outbound_allow_loopback,
+    routing_state::RoutingState,
+    runtime::{OutboundSummary, RuntimeState},
+};
+
+const TAG: &str = "tsubasa-relay-test";
+const USER: &str = "tsubasa-verified-user";
+const DIRECT: &str = "tsubasa-local-only";
+
+#[test]
+fn tsubasa_checks_the_untrusted_target_before_resolution() {
+    let host = "example.test:80";
+    assert_eq!(destination(host).unwrap().to_string(), host);
+    for valid in ["127.0.0.1:53", "[::1]:65535"] {
+        assert_eq!(
+            destination(valid).unwrap().to_socket_addr_nonblocking(),
+            Some(valid.parse().unwrap())
+        );
+    }
+    for invalid in [
+        ":53",
+        "example.test",
+        "a:0",
+        "[::1]:0",
+        "host:65536",
+        "a\n:1",
+        "a b:12",
+        "user@host:22",
+        "one/two:53",
+        "a:80:22",
+        "[bad]:22",
+    ] {
+        assert!(destination(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+fn runtime(config: &ServerConfig) -> RuntimeState {
+    let blocked = OutboundSummary {
+        tag: "blocked-tsubasa".into(),
+        protocol: "blackhole".into(),
+        proxy_settings_type: None,
+        proxy_settings_value: None,
+        sender_settings_type: None,
+        sender_settings_value: None,
+    };
+    let runtime = RuntimeState::new(
+        vec![config.clone()],
+        vec![blocked, freedom_outbound_allow_loopback(DIRECT)],
+    );
+    runtime.replace_policy(Some(&PolicyConfig {
+        levels: std::collections::HashMap::from([(
+            0,
+            Some(PolicyLevelConfig {
+                stats_user_uplink: true,
+                stats_user_downlink: true,
+                stats_user_online: true,
+                ..Default::default()
+            }),
+        )]),
+        system: Some(SystemPolicyConfig {
+            stats_inbound_uplink: true,
+            stats_inbound_downlink: true,
+            stats_outbound_uplink: true,
+            stats_outbound_downlink: true,
+        }),
+    }));
+    authorize(&runtime, USER);
+    runtime
+}
+
+fn authorize(runtime: &RuntimeState, name: &str) {
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![RuleConfig {
+                inbound_tag: vec![TAG.to_owned()],
+                user: vec![name.to_owned()],
+                outbound_tag: Some(DIRECT.to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
+    timeout(Duration::from_secs(40), async {
+        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind = occupied.local_addr().unwrap();
+        let item: InboudItem = serde_json::from_value(serde_json::json!({
+            "tag":TAG, "listen":"127.0.0.1", "port":bind.port(), "protocol":"tsubasa",
+            "settings":{"users":{ (USER):"local-test-only" }}
+        })).unwrap();
+        let config = ServerConfig::try_from(item).unwrap();
+        let runtime = runtime(&config);
+        let ServerProxyConfig::Tsubasa { config: settings } = &config.protocol else {
+            panic!("expected Tsubasa");
+        };
+        let mut users = settings.derive_users().await.unwrap();
+        let key = users.pop().unwrap().key;
+        assert!(start_bound_servers(config.clone(), runtime.data_plane()).await.is_err());
+        #[cfg(feature = "traffic")]
+        assert!(!crate::traffic::snapshot().known_identities.contains(USER));
+        drop(occupied);
+        let tasks = start_bound_servers(config, runtime.data_plane()).await.unwrap();
+        runtime.register_inbound_tasks(TAG, tasks.into_handles());
+        #[cfg(feature = "traffic")]
+        assert!(crate::traffic::snapshot().known_identities.contains(USER));
+
+        let mut wrong = key.clone();
+        wrong[0] ^= 1;
+        let denied = tokio::spawn(Client::connect(bind, wrong, Default::default()));
+        let junk = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        junk.send_to(&[0; 31], bind).await.unwrap();
+        junk.send_to(&[0; 257], bind).await.unwrap();
+        let client = Client::connect(bind, key, Default::default()).await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut stream = client.open_tcp(&tcp.local_addr().unwrap().to_string()).unwrap();
+        stream.write_all(b"upload").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let (mut peer, _) = tcp.accept().await.unwrap();
+        let mut data = vec![];
+        peer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"upload");
+        peer.write_all(b"download").await.unwrap();
+        peer.shutdown().await.unwrap();
+        data.clear();
+        stream.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"download");
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut packets = client.open_udp(&udp.local_addr().unwrap().to_string()).unwrap();
+        packets.send(b"query").unwrap();
+        let mut buf = [0; 32];
+        let (len, source) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"query");
+        udp.send_to(b"answer", source).await.unwrap();
+        assert_eq!(packets.recv().await.unwrap(), b"answer");
+        #[cfg(feature = "traffic")]
+        {
+            use crate::traffic::{inbound_traffic, outbound_traffic, user_traffic};
+            // Exactly the application bytes, once per direction.
+            assert_eq!(user_traffic(USER), Some((11, 14)));
+            assert_eq!(inbound_traffic(TAG), Some((11, 14)));
+            assert_eq!(outbound_traffic(DIRECT), Some((11, 14)));
+        }
+
+        // Publish a new route while the same UDP flow and socket remain open.
+        authorize(&runtime, "different-user");
+        packets.send(b"blocked").unwrap();
+        udp.send_to(b"late-response", source).await.unwrap();
+        let delay = Duration::from_millis(150);
+        assert!(timeout(delay, udp.recv_from(&mut buf)).await.is_err());
+        assert!(timeout(delay, packets.recv()).await.is_err());
+        authorize(&runtime, USER);
+        packets.send(b"again").unwrap();
+        let (len, next) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"again");
+        assert_eq!(next, source);
+        assert!(denied.await.unwrap().is_err());
+
+        let _held = client.open_tcp(&tcp.local_addr().unwrap().to_string()).unwrap();
+        let (mut held, _) = tcp.accept().await.unwrap();
+        assert!(runtime.stop_inbound_tasks(TAG).await);
+        let _replacement = UdpSocket::bind(bind).await.expect("listener remained bound");
+        assert!(matches!(held.read(&mut buf).await, Ok(0) | Err(_)));
+        while runtime.tracked_inbound_connection_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("Tsubasa loopback test timed out");
+}

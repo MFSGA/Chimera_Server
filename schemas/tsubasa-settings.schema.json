@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Tsubasa native settings",
+  "description": "One object for the native Streams adapter. Mihomo reference https://github.com/MetaCubeX/mihomo/blob/b461ca187cddd6420d7a36da48a974db03155c73/listener/inbound/tsubasa.go. Unknown fields are errors. Host-specific dialers and routing options belong to the embedding application.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [],
+  "properties": {
+    "password": {
+      "type": "string",
+      "minLength": 1,
+      "writeOnly": true,
+      "description": "Nonempty pre-shared password. Replace the sample on both ends."
+    },
+    "users": {
+      "type": "object",
+      "maxProperties": 64,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "\\S"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "writeOnly": true,
+        "description": "Nonempty pre-shared password. Replace the sample on both ends."
+      },
+      "description": "Named passwords. At most 64 credentials including a shared password. Runtime rejects duplicate passwords."
+    },
+    "idle": {
+      "type": "string",
+      "pattern": "^0*[1-9][0-9]*(ms|s|m|h)$",
+      "default": "120s",
+      "description": "Server inactivity deadline. One positive integer interval of at most seven days."
+    },
+    "mtu": {
+      "type": "integer",
+      "minimum": 508,
+      "maximum": 2048,
+      "default": 1452,
+      "description": "Outer UDP payload bytes. Mihomo accepts up to 65507. Rust caps the native envelope at 2048."
+    },
+    "window": {
+      "type": "string",
+      "pattern": "^(auto|none|0|[0-9]{1,5}-[0-9]{1,5})$",
+      "default": "auto",
+      "description": "IPv4 total lengths including 28 header bytes. Rust also checks order, range and the remaining usable MTU."
+    },
+    "policy": {
+      "const": "auto",
+      "default": "auto",
+      "description": "Only automatic packet sizing is supported. Forced padup and split policies are unavailable."
+    },
+    "cc": {
+      "type": "boolean",
+      "default": false,
+      "description": "True requests inline datagrams. Otherwise negotiate separate DATA packets when possible. Reliable streams always use pacing."
+    },
+    "conn-window": {
+      "description": "Unsupported Mihomo option. Buffers and receive credit use the library defaults.",
+      "not": {}
+    },
+    "stream-window": {
+      "description": "Unsupported Mihomo option. Buffers and receive credit use the library defaults.",
+      "not": {}
+    },
+    "stream-send-buffer": {
+      "description": "Unsupported Mihomo option. Buffers and receive credit use the library defaults.",
+      "not": {}
+    },
+    "max-rate": {
+      "description": "Unsupported Mihomo option. The controller has no application rate cap.",
+      "not": {}
+    },
+    "tail-repair": {
+      "description": "Unsupported Mihomo option. Recovery and reordering use the library defaults.",
+      "not": {}
+    },
+    "reorder": {
+      "description": "Unsupported Mihomo option. Recovery and reordering use the library defaults.",
+      "not": {}
+    },
+    "reorder-hold": {
+      "description": "Unsupported Mihomo option. Recovery and reordering use the library defaults.",
+      "not": {}
+    },
+    "reorder-depth": {
+      "description": "Unsupported Mihomo option. Recovery and reordering use the library defaults.",
+      "not": {}
+    },
+    "fec-gen": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec-min": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec-max": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec-flush": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec-adapt": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec-target": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "fec": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "harq": {
+      "description": "Unsupported Mihomo option. Streams selects its own coding groups and repairs. Raw UDP FEC flags do not apply to this adapter.",
+      "not": {}
+    },
+    "obfs-prefix": {
+      "description": "Unsupported Mihomo option. Only the native hybrid wire format is accepted.",
+      "not": {}
+    },
+    "peers": {
+      "description": "Unsupported Mihomo option. Use users with unique passwords. Per-key refusal and credential rotation lists are unavailable.",
+      "not": {}
+    },
+    "refuse": {
+      "description": "Unsupported Mihomo option. Use users with unique passwords. Per-key refusal and credential rotation lists are unavailable.",
+      "not": {}
+    },
+    "look-site": {
+      "description": "Unsupported Mihomo option. The native listener has no site forwarding.",
+      "not": {}
+    }
+  },
+  "examples": [
+    {
+      "users": {
+        "local": "replace-this-local-example"
+      },
+      "idle": "120s",
+      "mtu": 1452,
+      "window": "auto",
+      "policy": "auto",
+      "cc": false
+    }
+  ],
+  "anyOf": [
+    {
+      "required": [
+        "password"
+      ]
+    },
+    {
+      "required": [
+        "users"
+      ],
+      "properties": {
+        "users": {
+          "minProperties": 1
+        }
+      }
+    }
+  ],
+  "if": {
+    "required": [
+      "password"
+    ]
+  },
+  "then": {
+    "properties": {
+      "users": {
+        "maxProperties": 63
+      }
+    }
+  }
+}
