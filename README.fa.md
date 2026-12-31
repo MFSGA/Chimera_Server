@@ -2,6 +2,8 @@
 
 **Languages:** [简体中文](README.md) | [English](README.en.md) | [Русский](README.ru.md) | **فارسی**
 
+**[ورودی Tsubasa Streams](docs/tsubasa.md)** ارتباط‌های TCP و UDP را در یک نشست جابه‌جا می‌کند. برای اجرای [نمونهٔ محلی](examples/tsubasa.json) قابلیت `tsubasa` را فعال کنید. این افزونهٔ Chimera از کتابخانه‌ای با مجوز غیرتجاری استفاده می‌کند.
+
 ## معرفی پروژه
 
 ### هدف پروژه

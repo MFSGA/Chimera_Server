@@ -2,6 +2,8 @@
 
 **Languages:** [简体中文](README.md) | **English** | [Русский](README.ru.md) | [فارسی](README.fa.md)
 
+**[Tsubasa Streams inbound](docs/tsubasa.md)** carries TCP and UDP over a shared session. Enable `tsubasa` to run the [local example](examples/tsubasa.json). This Chimera extension uses a noncommercial transport dependency.
+
 ## Project Goal
 Chimera_Server is a Rust-based network service core that aims to stay compatible with the open-source
 **xray-core** project. The current milestone focuses on the **inbound configuration surface and inbound

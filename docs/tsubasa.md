@@ -1,0 +1,76 @@
+# Tsubasa Streams inbound
+
+Use this optional Chimera extension to receive TCP and UDP flows on a
+single authenticated UDP listener. The wire protocol follows the
+[upstream Go relay](https://github.com/AFK-in-RL/tsubasa/tree/e06cc89237427763668f77b8517386c28983a465).
+For a local test use a Streams client. The stand-alone `tsubasa-client`
+command relays fixed-target UDP in a separate application mode.
+
+## Start a local listener
+
+Replace the public password in the [example](../examples/tsubasa.json) and
+in the client. Run a TCP or UDP test service on `127.0.0.1:9000`.
+The example listens on `127.0.0.1:15300`. Its Freedom rules allow only that
+one target and block all others.
+
+```sh
+cargo build --release --locked -p chimera_server_app --no-default-features --features tsubasa,traffic
+target/release/chimera_server_app --check -c examples/tsubasa.json
+target/release/chimera_server_app -c examples/tsubasa.json
+```
+
+In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
+listener IP and port, enable `udp` and set the matching password. Use the
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/examples/profiles/client.json)
+as a starting point. The client chooses a target for each flow.
+
+## Configuration
+
+Validate each entry in `inbounds` with the [JSON Schema](../schemas/tsubasa-inbound.schema.json).
+It references the [settings schema](../schemas/tsubasa-settings.schema.json)
+by relative path. Keep the files together. The outer envelope follows
+Chimera conventions. The inner settings track the native subset of
+[Mihomo's listener](https://github.com/MetaCubeX/mihomo/blob/b461ca187cddd6420d7a36da48a974db03155c73/listener/inbound/tsubasa.go).
+
+| Field | Meaning |
+| --- | --- |
+| `protocol`, `tag` | Use `tsubasa` and a nonempty inbound tag. |
+| `listen`, `port` | One explicit IP literal and a single UDP port from 1 to 65535. |
+| `settings.users` | Map each account name to a different nonempty password. Names select routes and level 0 counters. |
+| `settings.password` | Optional shared password for an unnamed account. It has no per-user label. |
+| `settings.idle` | Wire session idle time, 120 seconds by default. Individual flows use Chimera's level 0 timeouts. |
+| `settings.mtu`, `window`, `policy`, `cc` | Native sizing, automatic policy and datagram mode. Match the peer settings. |
+
+Provide 1–64 unique credentials across the two authentication fields.
+Derivation runs sequentially on blocking workers before the socket is
+published. Account changes require restarting this inbound. A listener
+accepts up to 128 wire sessions. It resets excess requests beyond 1,024
+concurrent logical flows. Stopping the listener cancels its pending flows.
+The implementation rejects `streamSettings`, `allocate`, `sniffing` and
+unsupported native settings. TUN and live user management are out of scope.
+
+TCP uses the existing dispatcher with half-close and traffic accounting.
+Each UDP flow resolves one destination and checks current routing and
+Freedom rules on every send and reply. It supports direct Freedom and
+Blackhole decisions. A connected socket filters unsolicited senders.
+The feature includes `freedom-protection`, so private destinations require
+explicit permission. Enable `traffic` and the relevant statistics policy
+to collect counters. A shared password is never a statistics identifier.
+
+## Verification and licensing
+
+This protocol extends Chimera's Xray-shaped envelope. Xray at `701af607`
+does not supply the wire reference. Linux loopback trials covered TCP
+and UDP with Go, Rust, Mihomo and Chimera Client. Run the focused tests
+with `cargo test --locked -p chimera_server_lib --no-default-features --features tsubasa,traffic --lib tsubasa`.
+They cover malformed targets, failed authentication, bind rollback, routing
+changes, application byte counts, half-close and listener shutdown.
+
+The application forwards `tsubasa` to the library. Existing presets omit
+the feature. A build without it rejects the inbound. To roll back, remove
+the inbound and omit `tsubasa`. The optional dependency is included by
+`--all-features`. When distributing a build with it, include the transport's
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/NOTICE).
+
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)

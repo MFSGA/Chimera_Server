@@ -2,6 +2,8 @@
 
 **Languages:** [简体中文](README.md) | [English](README.en.md) | **Русский** | [فارسی](README.fa.md)
 
+**[Входящий протокол Tsubasa Streams](docs/tsubasa.md)** передаёт TCP и UDP в одном сеансе. Для [локального примера](examples/tsubasa.json) включите `tsubasa`. Это расширение Chimera использует транспорт с некоммерческой лицензией.
+
 ## Описание проекта
 
 ### Цель проекта

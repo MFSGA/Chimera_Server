@@ -2,6 +2,8 @@
 
 **Languages:** **简体中文** | [English](README.en.md) | [Русский](README.ru.md) | [فارسی](README.fa.md)
 
+已支持 **[Tsubasa Streams 入站](docs/tsubasa.md)**，可通过同一 UDP 会话承载 TCP 与 UDP。启用 `tsubasa` 后可使用[本地示例](examples/tsubasa.json)。这是 Chimera 扩展，传输库使用非商业许可证。
+
 Chimera Server 是用 Rust 编写的服务端网络核心，目标是兼容 [Xray-core](https://github.com/XTLS/Xray-core)
 的服务端配置与运行行为，让现有客户端在受支持的组合下无需修改即可连接。
 

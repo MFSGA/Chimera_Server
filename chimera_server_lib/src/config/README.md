@@ -78,6 +78,15 @@ QUIC is selected by `hysteria`, `tuic`, or `tls`. The `tls` feature retains
 HTTP/3 for XHTTP inbounds and outbounds. Hysteria2 also enables HTTP/3; TUIC
 does not require it. TCP REALITY by itself does not enable QUIC or HTTP/3.
 
+## Tsubasa Streams inbound
+
+The `tsubasa` Cargo feature adds `protocol: "tsubasa"` and enables Freedom
+protection. It is opt-in, including on a `full` build. Use a single explicit
+IP address and UDP port with `settings.users` or `settings.password`.
+Consult the [configuration and license notes](../../../docs/tsubasa.md),
+[example](../../../examples/tsubasa.json) and [inbound schema](../../../schemas/tsubasa-inbound.schema.json).
+The listener multiplexes TCP and fixed-destination UDP over native Tsubasa.
+
 ## TUIC v5 inbound (feature: tuic)
 
 - `protocol`: `"tuic"` (alias `"tuicV5"`)
