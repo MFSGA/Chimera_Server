@@ -182,10 +182,15 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         #[cfg(feature = "traffic")]
         {
             use crate::traffic::{inbound_traffic, outbound_traffic, user_traffic};
-            // Exactly the application bytes, once per direction.
-            assert_eq!(user_traffic(USER), Some((11, 14)));
-            assert_eq!(inbound_traffic(TAG), Some((11, 14)));
-            assert_eq!(outbound_traffic(DIRECT), Some((11, 14)));
+            // The receiving task can run between socket send and accounting.
+            // Wait for publication, then require exact, single-count totals.
+            let counters = || [user_traffic(USER), inbound_traffic(TAG), outbound_traffic(DIRECT)];
+            timeout(Duration::from_secs(2), async {
+                while counters().iter().any(|n| n.is_none_or(|(up, down)| up < 11 || down < 14)) {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("Tsubasa accounting did not catch up");
+            assert_eq!(counters(), [Some((11, 14)); 3]);
         }
 
         // Publish a new route while the same UDP flow and socket remain open.
