@@ -480,14 +480,14 @@ dependencies = [
 
 [[package]]
 name = "chimera_address"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "chimera_cli"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_geodata"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -507,14 +507,14 @@ dependencies = [
 
 [[package]]
 name = "chimera_grpc_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "chimera_hysteria2_server"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_server_lib",
  "clap",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_mcp"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "axum",
  "futures",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_mkcp"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_stream",
  "serde",
@@ -545,14 +545,14 @@ dependencies = [
 
 [[package]]
 name = "chimera_proxy_protocol"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "chimera_reality"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_resolver"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_address",
  "futures",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_reverse_mux_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "bytes",
  "chimera_address",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_app"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_config"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_mkcp",
  "chimera_reality",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_lib"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "aes",
  "async-trait",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_server_proto"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_socket"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "libc",
  "socket2",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_stream"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "tokio",
  "tokio-rustls",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_tcp_reality_server"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_server_lib",
  "clap",
@@ -758,14 +758,14 @@ dependencies = [
 
 [[package]]
 name = "chimera_tls_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "chimera_traffic"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_stream",
  "slab",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_trojan_udp_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "chimera_address",
  "tokio",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_tun_linux"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "futures",
  "rtnetlink",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_user_domain"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "hex",
  "idna",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_vless_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "chimera_xudp_wire"
-version = "26.12.28"
+version = "26.12.31"
 dependencies = [
  "bytes",
  "chimera_address",
