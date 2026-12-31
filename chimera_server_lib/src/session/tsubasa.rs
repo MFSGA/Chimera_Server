@@ -64,18 +64,27 @@ pub(crate) async fn start(
     let link = settings.validate()?;
     let users = settings.derive_users().await?;
     let socket = new_socket2_udp_socket(bind.is_ipv6(), None, Some(bind), false)?;
-    let mut listener = Listener::from_socket(socket.into(), users, link)?;
+    let (mut incoming_flows, driver) =
+        Listener::prepare(socket.into(), users, link)?;
     let tag: Arc<str> = config.tag.as_str().into();
     Ok(tokio::spawn(async move {
         let permits = Arc::new(Semaphore::new(MAX_FLOWS));
         let cancel = CancellationToken::new();
         let _owner = cancel.clone().drop_guard();
+        // Poll the socket driver inside the registered listener task.
+        // Waiting for this task also waits for both socket handles to drop.
+        tokio::pin!(driver);
         loop {
-            let incoming = match listener.accept().await {
-                Ok(flow) => flow,
-                Err(e) => {
-                    tracing::error!(inbound = %tag, kind = ?e.kind(), "Tsubasa listener stopped");
+            let incoming = tokio::select! {
+                result = &mut driver => {
+                    if let Err(e) = result {
+                        tracing::error!(inbound = %tag, kind = ?e.kind(), "Tsubasa listener stopped");
+                    }
                     return;
+                }
+                flow = incoming_flows.recv() => {
+                    let Some(flow) = flow else { return };
+                    flow
                 }
             };
             let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -170,9 +179,15 @@ async fn forward(
             runtime
                 .traffic_policy()
                 .apply_traffic_stats_policy(&mut context);
-            let result =
-                relay_udp(&mut packets, target, incoming.source, runtime, context)
-                    .await;
+            let result = relay_udp(
+                &mut packets,
+                target,
+                incoming.source,
+                bind,
+                runtime,
+                context,
+            )
+            .await;
             if result.is_err() {
                 packets.reset();
             }
@@ -188,6 +203,7 @@ async fn relay_udp(
     packets: &mut Datagram,
     target: NetLocation,
     source: SocketAddr,
+    bind: SocketAddr,
     runtime: DataPlaneRuntime,
     mut traffic: TrafficContext,
 ) -> io::Result<()> {
@@ -203,7 +219,7 @@ async fn relay_udp(
     )
     .await??;
     let route = || {
-        target.route(
+        target.route_with_local_addr(
             &runtime.outbound_routing(),
             UdpRoutingContext {
                 inbound_tag: traffic.inbound_tag.as_deref().unwrap_or_default(),
@@ -213,6 +229,7 @@ async fn relay_udp(
                 policy_identities: &[],
                 vless_route: 0,
             },
+            Some(bind),
         )
     };
     let _guard = register_connection(Some(&traffic));
@@ -234,8 +251,9 @@ async fn relay_udp(
                     let len = received?;
                     if let UdpRoute::Forward { tag, .. } = route()? {
                         traffic.outbound_tag = tag;
-                        packets.send(&response[..len])?;
-                        record_transfer_ref(Some(&traffic), 0, len as u64);
+                        if packets.send_if_fits(&response[..len])? {
+                            record_transfer_ref(Some(&traffic), 0, len as u64);
+                        }
                     }
                     None
                 }

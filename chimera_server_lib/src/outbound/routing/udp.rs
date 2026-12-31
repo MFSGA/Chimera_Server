@@ -59,12 +59,22 @@ impl ResolvedUdpTarget {
         &self.location
     }
 
-    /// Return a send address only after checking the same DNS answer that
-    /// supplied the routing IP. No second lookup between policy and send.
+    #[cfg(any(test, feature = "tuic", feature = "hysteria"))]
     pub(crate) fn route(
         &self,
         runtime: &OutboundRoutingRuntime,
         context: UdpRoutingContext<'_>,
+    ) -> io::Result<UdpRoute> {
+        self.route_with_local_addr(runtime, context, None)
+    }
+
+    /// Return a send address only after checking the same DNS answer that
+    /// supplied the routing IP. No second lookup between policy and send.
+    pub(crate) fn route_with_local_addr(
+        &self,
+        runtime: &OutboundRoutingRuntime,
+        context: UdpRoutingContext<'_>,
+        local_addr: Option<SocketAddr>,
     ) -> io::Result<UdpRoute> {
         const UDP: i32 = 3;
         let address = self.addresses[0]; // resolve_all_addresses rejects empty answers
@@ -77,7 +87,14 @@ impl ResolvedUdpTarget {
             &self.location,
         );
         input.protocol = context.protocol.to_owned();
-        input.vless_route = context.vless_route;
+        let input = super::apply_routing_metadata(
+            input,
+            super::InboundRoutingMetadata {
+                local_addr,
+                vless_route: context.vless_route,
+                ..Default::default()
+            },
+        );
         let action = select_direct_outbound_with_policy_identities(
             runtime,
             &input,

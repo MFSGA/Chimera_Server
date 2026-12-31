@@ -9,7 +9,7 @@ use crate::{
     beginning::start_bound_servers,
     config::{
         def::{InboudItem, PolicyConfig, PolicyLevelConfig, SystemPolicyConfig},
-        rule::{RoutingConfig, RuleConfig},
+        rule::{PortListConfig, PortRangeConfig, RoutingConfig, RuleConfig},
         server_config::ServerProxyConfig,
     },
     outbound::freedom_outbound_allow_loopback,
@@ -97,7 +97,33 @@ fn authorize(runtime: &RuntimeState, name: &str) {
     );
 }
 
-#[tokio::test]
+fn block_listener(runtime: &RuntimeState, bind: SocketAddr) {
+    let port = bind.port();
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![
+                RuleConfig {
+                    local_ip: vec![bind.ip().to_string()],
+                    local_port: PortListConfig(vec![PortRangeConfig {
+                        from: port,
+                        to: port,
+                    }]),
+                    outbound_tag: Some("blocked-tsubasa".into()),
+                    ..Default::default()
+                },
+                RuleConfig {
+                    inbound_tag: vec![TAG.to_owned()],
+                    outbound_tag: Some(DIRECT.to_owned()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }))
+        .unwrap(),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
     timeout(Duration::from_secs(40), async {
         let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -149,6 +175,8 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         let mut buf = [0; 32];
         let (len, source) = udp.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..len], b"query");
+        // A response that exceeds the path limit is lost individually.
+        udp.send_to(&[0x40; 4096], source).await.unwrap();
         udp.send_to(b"answer", source).await.unwrap();
         assert_eq!(packets.recv().await.unwrap(), b"answer");
         #[cfg(feature = "traffic")]
@@ -167,6 +195,11 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         let delay = Duration::from_millis(150);
         assert!(timeout(delay, udp.recv_from(&mut buf)).await.is_err());
         assert!(timeout(delay, packets.recv()).await.is_err());
+        block_listener(&runtime, bind);
+        packets.send(b"blocked-by-local-port").unwrap();
+        udp.send_to(b"blocked-downlink", source).await.unwrap();
+        assert!(timeout(delay, udp.recv_from(&mut buf)).await.is_err());
+        assert!(timeout(delay, packets.recv()).await.is_err());
         authorize(&runtime, USER);
         packets.send(b"again").unwrap();
         let (len, next) = udp.recv_from(&mut buf).await.unwrap();
@@ -176,8 +209,21 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
 
         let _held = client.open_tcp(&tcp.local_addr().unwrap().to_string()).unwrap();
         let (mut held, _) = tcp.accept().await.unwrap();
+        // Stop with both an accepted stream and receive work outstanding.
+        let (sent, ready) = tokio::sync::oneshot::channel();
+        let traffic = tokio::spawn(async move {
+            junk.send_to(&[0; 127], bind).await.unwrap();
+            sent.send(()).unwrap();
+            for _ in 0..4096 {
+                if junk.send_to(&[0; 127], bind).await.is_err() {
+                    break;
+                }
+            }
+        });
+        ready.await.unwrap();
         assert!(runtime.stop_inbound_tasks(TAG).await);
         let _replacement = UdpSocket::bind(bind).await.expect("listener remained bound");
+        traffic.await.unwrap();
         assert!(matches!(held.read(&mut buf).await, Ok(0) | Err(_)));
         while runtime.tracked_inbound_connection_count() != 0 {
             tokio::task::yield_now().await;

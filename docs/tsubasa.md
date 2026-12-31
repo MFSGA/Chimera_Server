@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -51,7 +51,9 @@ unsupported native settings. TUN and live user management are out of scope.
 
 TCP uses the existing dispatcher with half-close and traffic accounting.
 Each UDP flow resolves one destination and checks current routing and
-Freedom rules on every send and reply. It supports direct Freedom and
+Freedom rules on every send and reply. Rules on the bound IP and port
+apply to both transports. Oversized downstream datagrams can be dropped
+individually without closing the flow or counting the failed write. It supports direct Freedom and
 Blackhole decisions. A connected socket filters unsolicited senders.
 The feature includes `freedom-protection`, so private destinations require
 explicit permission. Enable `traffic` and the relevant statistics policy
@@ -70,7 +72,10 @@ The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/e9c6c704e2037f5f1ff821721dc65c82c99ed2cb/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/507f7ccf84c5b2e5f3dd046e4e534403f071532e/NOTICE).
+
+The native settings schema is copied from the same transport revision.
+See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).
 
 Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
