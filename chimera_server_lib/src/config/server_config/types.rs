@@ -811,6 +811,10 @@ pub enum ServerProxyConfig {
     TuicV5 {
         config: TuicServerConfig,
     },
+    #[cfg(feature = "tsubasa")]
+    Tsubasa {
+        config: tsubasa_wire::profiles::ServerSettings,
+    },
     #[cfg(feature = "wireguard")]
     WireGuard {
         config: WireGuardServerConfig,
@@ -885,6 +889,8 @@ impl std::fmt::Display for ServerProxyConfig {
                 Self::Hysteria2 { .. } => "Hysteria2",
                 #[cfg(feature = "tuic")]
                 Self::TuicV5 { .. } => "TuicV5",
+                #[cfg(feature = "tsubasa")]
+                Self::Tsubasa { .. } => "Tsubasa",
                 #[cfg(feature = "wireguard")]
                 Self::WireGuard { .. } => "WireGuard",
                 #[cfg(feature = "trojan")]

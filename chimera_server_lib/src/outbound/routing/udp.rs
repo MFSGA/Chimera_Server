@@ -54,6 +54,7 @@ impl ResolvedUdpTarget {
         })
     }
 
+    #[cfg(any(test, feature = "tuic"))]
     pub(crate) fn location(&self) -> &NetLocation {
         &self.location
     }
@@ -104,7 +105,7 @@ impl ResolvedUdpTarget {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "selected outbound does not support direct QUIC UDP forwarding",
+                    "selected outbound does not support direct multiplexed UDP forwarding",
                 ));
             }
         })

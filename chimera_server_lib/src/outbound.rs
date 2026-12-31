@@ -59,7 +59,7 @@ pub(crate) use routing::{
     OutboundRoutingContext, USER_DOMAIN_ACCESS_BLACKHOLE_TAG,
     select_direct_outbound_for_location,
 };
-#[cfg(any(feature = "hysteria", feature = "tuic"))]
+#[cfg(any(feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(crate) use routing::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
 use routing::{TcpRoutePlan, plan_tcp_route};
 

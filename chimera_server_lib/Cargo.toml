@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "e9c6c704e2037f5f1ff821721dc65c82c99ed2cb", features = ["profiles"], optional = true }
 chimera_address = { workspace = true }
 chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }
@@ -109,6 +110,8 @@ tokio = { workspace = true, features = ["test-util"] }
 quinn = { workspace = true }
 
 [features]
+# Optional PolyForm Noncommercial transport. Keep it out of the presets.
+tsubasa = ["dep:tsubasa-wire", "freedom-protection"]
 brutal-ack-batch-trace = []
 brutal-pacing-trace = []
 hysteria = ["dep:reqwest", "uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "chimera_server_config/hysteria"]

@@ -8,6 +8,8 @@ pub(crate) mod policy_stream;
 pub(crate) mod quic_sniff;
 pub(crate) mod sniff;
 pub(crate) mod tcp_relay;
+#[cfg(feature = "tsubasa")]
+pub(crate) mod tsubasa;
 pub(crate) mod udp;
 pub(crate) mod user;
 pub(crate) mod xhttp;

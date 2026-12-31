@@ -12,9 +12,9 @@ use crate::{
     user_domain::UserDomainAccessAuditContext,
 };
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(crate) mod udp;
-#[cfg(any(feature = "hysteria", feature = "tuic"))]
+#[cfg(any(feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(crate) use udp::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
 
 pub(crate) const USER_DOMAIN_ACCESS_BLACKHOLE_TAG: &str = "user-domain-access";
@@ -454,7 +454,7 @@ async fn enrich_route_input_if_needed(
     }
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(super) fn connection_routing_input(
     inbound_tag: &str,
     user: &str,
@@ -514,7 +514,7 @@ pub(super) fn select_direct_outbound(
     select_direct_outbound_with_policy_identities(runtime, input, network_name, &[])
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn select_direct_outbound_with_policy_identities(
     runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
@@ -554,7 +554,7 @@ fn select_direct_outbound_with_policy_identities(
     classify_selected_outbound(outbound, network_name, runtime)
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn routing_target_summary(input: &RoutingInput) -> String {
     let target = if input.target_domain.is_empty() {
         input
@@ -569,7 +569,7 @@ fn routing_target_summary(input: &RoutingInput) -> String {
     format!("{target}:{}", input.target_port)
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn decode_target_ip(bytes: &[u8]) -> Option<IpAddr> {
     match bytes.len() {
         4 => Some(IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?)),
