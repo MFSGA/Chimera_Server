@@ -338,3 +338,72 @@ async fn tsubasa_udp_refreshes_idle_after_upload_and_reply() {
     .await
     .expect("Tsubasa idle timeout test stalled");
 }
+
+#[tokio::test]
+async fn tsubasa_udp_burst_exceeding_the_accept_queue_drains_and_stops() {
+    const INBOUND: &str = "tsubasa-open-burst";
+    const FLOWS: usize = 512;
+    timeout(Duration::from_secs(30), async {
+        let reserved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bind = reserved.local_addr().unwrap();
+        let item: InboudItem = serde_json::from_value(serde_json::json!({
+            "tag": INBOUND, "listen": "127.0.0.1", "port": bind.port(),
+            "protocol": "tsubasa",
+            "settings": {"users": {"burst-test": "local-test-only"}}
+        }))
+        .unwrap();
+        let config = ServerConfig::try_from(item).unwrap();
+        let ServerProxyConfig::Tsubasa { config: settings } = &config.protocol
+        else {
+            panic!("expected Tsubasa");
+        };
+        let key = settings.derive_users().await.unwrap().pop().unwrap().key;
+        let runtime = RuntimeState::new(
+            vec![config.clone()],
+            vec![freedom_outbound_allow_loopback("burst-test-direct")],
+        );
+        drop(reserved);
+        let tasks = start_bound_servers(config, runtime.data_plane())
+            .await
+            .unwrap();
+        runtime.register_inbound_tasks(INBOUND, tasks.into_handles());
+
+        // Queue multiple OPENs per session in one turn. Leave most flows
+        // waiting for their first upload so this test needs few descriptors.
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            clients.push(
+                Client::connect(bind, key.clone(), Default::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = target.local_addr().unwrap().to_string();
+        let mut flows: Vec<_> = (0..FLOWS)
+            .map(|i| clients[i % clients.len()].open_udp(&destination).unwrap())
+            .collect();
+        while runtime.tracked_inbound_connection_count() < FLOWS {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(runtime.tracked_inbound_connection_count(), FLOWS);
+        for i in [0, 31, 32, 255, 256, FLOWS - 1] {
+            let data = (i as u16).to_be_bytes();
+            flows[i].send(&data).unwrap();
+            let mut buf = [0; 8];
+            let (n, from) = target.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &data);
+            target.send_to(&data, from).await.unwrap();
+            assert_eq!(flows[i].recv().await.unwrap(), data);
+        }
+        assert!(runtime.stop_inbound_tasks(INBOUND).await);
+        while runtime.tracked_inbound_connection_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+        UdpSocket::bind(bind)
+            .await
+            .expect("listener remained bound");
+    })
+    .await
+    .expect("UDP accept burst did not finish");
+}

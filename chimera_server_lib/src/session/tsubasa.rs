@@ -73,39 +73,48 @@ pub(crate) async fn start(
         // Poll the socket driver inside the registered listener task.
         // Waiting for this task also waits for both socket handles to drop.
         tokio::pin!(driver);
+        // The driver is the only producer. Drain queued handoffs before
+        // polling it again so an OPEN burst cannot outrun its own consumer.
+        // recv_many takes whatever is ready, without waiting to fill a batch.
+        const ACCEPT_BATCH: usize = 32;
+        let mut pending = Vec::with_capacity(ACCEPT_BATCH);
         loop {
-            let incoming = tokio::select! {
+            tokio::select! {
+                biased;
+                count = incoming_flows.recv_many(&mut pending, ACCEPT_BATCH) => {
+                    if count == 0 {
+                        return;
+                    }
+                }
                 result = &mut driver => {
                     if let Err(e) = result {
                         tracing::error!(inbound = %tag, kind = ?e.kind(), "Tsubasa listener stopped");
                     }
                     return;
                 }
-                flow = incoming_flows.recv() => {
-                    let Some(flow) = flow else { return };
-                    flow
-                }
-            };
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
-                reject(&incoming.flow);
-                continue;
-            };
-            let child = cancel.clone();
-            let rt = runtime.clone();
-            let tag = tag.clone();
-            if !runtime.spawn_inbound_connection(async move {
-                let _slot = permit;
-                tokio::select! {
-                    biased;
-                    _ = child.cancelled() => {}
-                    result = forward(incoming, &tag, rt, bind) => {
-                        if let Err(e) = result {
-                            tracing::debug!(inbound = %tag, kind = ?e.kind(), "Tsubasa flow stopped");
+            }
+            for incoming in pending.drain(..) {
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    reject(&incoming.flow);
+                    continue;
+                };
+                let child = cancel.clone();
+                let rt = runtime.clone();
+                let tag = tag.clone();
+                if !runtime.spawn_inbound_connection(async move {
+                    let _slot = permit;
+                    tokio::select! {
+                        biased;
+                        _ = child.cancelled() => {}
+                        result = forward(incoming, &tag, rt, bind) => {
+                            if let Err(e) = result {
+                                tracing::debug!(inbound = %tag, kind = ?e.kind(), "Tsubasa flow stopped");
+                            }
                         }
                     }
+                }) {
+                    return;
                 }
-            }) {
-                return;
             }
         }
     }))
