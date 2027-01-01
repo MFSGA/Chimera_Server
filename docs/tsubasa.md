@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/e6a38c25e82c70c536d9621391e284e7f21e68ec/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -62,10 +62,16 @@ The implementation rejects `streamSettings`, `allocate`, `sniffing` and
 unsupported native settings. TUN and live user management are out of scope.
 
 TCP uses the existing dispatcher with half-close and traffic accounting.
+The relay allocates the TCP forwarding state only for a TCP flow. This
+keeps that state out of the task allocated for each UDP flow.
 Each UDP flow resolves one destination and checks current routing and
 Freedom rules on every send and reply. Rules on the bound IP and port
 apply to both transports. UDP supports direct Freedom and Blackhole
 decisions. A connected socket filters unsolicited senders.
+After accounting for a packet, the next route lookup can reuse the
+storage for the previous tag if the newly selected Freedom tag matches.
+It still reads current policy and final rules for every packet. A write
+in progress keeps its own tag until the accepted bytes are counted.
 
 On Linux with UDP GRO, the listener can read up to eight groups per
 system call. It preserves each sender and each datagram boundary. After
@@ -134,8 +140,8 @@ The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/e6a38c25e82c70c536d9621391e284e7f21e68ec/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/e6a38c25e82c70c536d9621391e284e7f21e68ec/NOTICE).
 
 The native settings schema is copied from the same transport revision.
 See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).

@@ -93,7 +93,7 @@ impl Upstream {
         &self,
         response: &mut Vec<u8>,
         packets: &mut Datagram,
-        route: &impl Fn() -> io::Result<UdpRoute>,
+        route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
         traffic: &mut TrafficContext,
     ) -> io::Result<()> {
         let mut ends = [0; BURST];
@@ -115,7 +115,9 @@ impl Upstream {
             }
         }
         if count == 1 {
-            if let UdpRoute::Forward { tag, .. } = route()? {
+            if let UdpRoute::Forward { tag, .. } =
+                route(traffic.outbound_tag.take())?
+            {
                 // Another flow may dispatch this packet before we resume.
                 // Account on acceptance even if this task is then cancelled.
                 let bytes = response.len() as u64;
@@ -137,7 +139,7 @@ fn send_replies(
     packets: &Datagram,
     response: &[u8],
     ends: &[usize],
-    route: &impl Fn() -> io::Result<UdpRoute>,
+    route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
     traffic: &mut TrafficContext,
 ) -> io::Result<()> {
     let mut ready: [&[u8]; BURST] = [&[]; BURST];
@@ -147,7 +149,7 @@ fn send_replies(
     let mut start = 0;
     let mut failure = None;
     for &end in ends {
-        match route() {
+        match route(traffic.outbound_tag.take()) {
             Ok(UdpRoute::Forward { tag, .. }) => {
                 ready[count] = &response[start..end];
                 tags[count] = tag;
@@ -177,14 +179,19 @@ fn send_replies(
 pub(super) async fn upload(
     upstream: &mut Option<Upstream>,
     mut messages: &[Vec<u8>],
-    route: &impl Fn() -> io::Result<UdpRoute>,
+    route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
     traffic: &mut TrafficContext,
 ) -> io::Result<()> {
     // Looking at the next datagram may reveal a policy change. Keep its
     // decision for that datagram alone so observers see one event per input.
     let mut next: Option<io::Result<UdpRoute>> = None;
     while let Some(first) = messages.first() {
-        match next.take().unwrap_or_else(route)? {
+        // The previous charge has completed. Reuse its label if the
+        // next independently selected route has the exact same tag.
+        match next
+            .take()
+            .unwrap_or_else(|| route(traffic.outbound_tag.take()))?
+        {
             UdpRoute::Blackhole { tag } => {
                 traffic.outbound_tag = Some(tag);
                 record_transfer_ref(Some(traffic), first.len() as u64, 0);
@@ -235,7 +242,7 @@ fn segment_count(
     messages: &[Vec<u8>],
     address: SocketAddr,
     tag: &Option<String>,
-    route: &impl Fn() -> io::Result<UdpRoute>,
+    route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
     next: &mut Option<io::Result<UdpRoute>>,
 ) -> usize {
     // UDP_SEGMENT uses the first length as its stride. A shorter
@@ -250,7 +257,8 @@ fn segment_count(
         if len == 0 || len > size || count * size + len > 65_507 {
             break;
         }
-        let decision = route();
+        // The current tag is still needed for this unsent segment.
+        let decision = route(None);
         if !matches!(&decision, Ok(UdpRoute::Forward { address: addr, tag: t }) if *addr == address && t == tag)
         {
             *next = Some(decision);

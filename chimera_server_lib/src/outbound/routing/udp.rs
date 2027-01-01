@@ -54,7 +54,7 @@ impl ResolvedUdpTarget {
         })
     }
 
-    #[cfg(any(test, feature = "tuic"))]
+    #[cfg(any(test, feature = "tuic", feature = "hysteria"))]
     pub(crate) fn location(&self) -> &NetLocation {
         &self.location
     }
@@ -65,19 +65,20 @@ impl ResolvedUdpTarget {
         runtime: &OutboundRoutingRuntime,
         context: UdpRoutingContext<'_>,
     ) -> io::Result<UdpRoute> {
-        self.prepare_route(runtime, context, None)()
+        self.prepare_route(runtime, context, None)(None)
     }
 
     /// Return a send address only after checking the same DNS answer that
     /// supplied the routing IP. No second lookup between policy and send.
     /// Build the immutable flow metadata once. The returned function
-    /// checks current policy, routing and final rules on every call.
+    /// checks current policy, routing and final rules on every call. It may
+    /// take a used accounting tag as storage, never as a routing hint.
     pub(crate) fn prepare_route<'a>(
         &'a self,
         runtime: &'a OutboundRoutingRuntime,
         context: UdpRoutingContext<'a>,
         local_addr: Option<SocketAddr>,
-    ) -> impl Fn() -> io::Result<UdpRoute> + 'a {
+    ) -> impl Fn(Option<String>) -> io::Result<UdpRoute> + 'a {
         const UDP: i32 = 3;
         let address = self.addresses[0]; // resolve_all_addresses rejects empty answers
         let mut input = connection_routing_input(
@@ -100,13 +101,14 @@ impl ResolvedUdpTarget {
         // Only the audit label is fixed. User policy and the outbound
         // publication must still be read on each datagram.
         let target_summary = super::routing_target_summary(&input);
-        move || {
+        move |previous_tag| {
             let action = select_direct_outbound_with_policy_identities(
                 runtime,
                 &input,
                 "udp",
                 context.policy_identities,
                 &target_summary,
+                previous_tag,
             )?;
             Ok(match action {
                 DirectOutboundAction::Blackhole { tag } => {

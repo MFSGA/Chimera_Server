@@ -26,7 +26,7 @@ async fn tsubasa_udp_individual_sends_preserve_decisions_under_backpressure() {
     let mut upstream = Some(connected);
     let mut traffic = TrafficContext::new("tsubasa");
     let calls = Cell::new(0_usize);
-    let route = || {
+    let route = |_| {
         let i = calls.get();
         calls.set(i + 1);
         // Different tags prevent segmentation even when payloads match.
@@ -80,7 +80,7 @@ async fn tsubasa_udp_cancelled_upload_charges_only_the_accepted_prefix() {
     let mut messages: Vec<_> = (0..BURST).map(|i| vec![i as u8; 1200]).collect();
     messages[BURST - 1].truncate(127);
     let calls = Cell::new(0_usize);
-    let route = || {
+    let route = |_| {
         calls.set(calls.get() + 1);
         Ok(forward(address, "ready-prefix"))
     };
@@ -105,7 +105,7 @@ async fn tsubasa_udp_cancelled_upload_charges_only_the_accepted_prefix() {
         upload(
             &mut upstream,
             &[mark.to_vec()],
-            &|| Ok(forward(address, "ready-marker")),
+            &|_| Ok(forward(address, "ready-marker")),
             &mut traffic,
         ),
     )
@@ -148,7 +148,7 @@ async fn tsubasa_udp_failed_single_write_never_charges_or_replays_the_tail() {
     let mut upstream = Some(connected);
     let mut traffic = TrafficContext::new("tsubasa");
     let calls = Cell::new(0_usize);
-    let route = || {
+    let route = |_| {
         calls.set(calls.get() + 1);
         Ok(forward(address, "ready-failed"))
     };
@@ -183,7 +183,7 @@ async fn tsubasa_udp_short_tails_end_runs_without_crossing_policy_boundaries() {
     let mut upstream = Some(connected);
     let mut traffic = TrafficContext::new("tsubasa");
     let calls = Cell::new(0);
-    let route = || {
+    let route = |_| {
         let index = calls.get();
         calls.set(index + 1);
         Ok(match index {

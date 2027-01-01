@@ -167,20 +167,23 @@ async fn forward(
     }
     match incoming.flow {
         Flow::Tcp(stream) => {
-            TcpForward {
-                stream: Box::new(Relay(stream)),
-                remote_location: target,
-                resolver: runtime.resolver(),
-                runtime,
-                peer_addr: incoming.source,
-                local_addr: Some(bind),
-                traffic_context: Some(context),
-                connection_success_response: None,
-                vless_route: 0,
-                sniffing: None,
-                shutdown_policy: RelayShutdown::Propagate,
-            }
-            .run()
+            // Keep the TCP relay state out of every UDP task's future.
+            Box::pin(
+                TcpForward {
+                    stream: Box::new(Relay(stream)),
+                    remote_location: target,
+                    resolver: runtime.resolver(),
+                    runtime,
+                    peer_addr: incoming.source,
+                    local_addr: Some(bind),
+                    traffic_context: Some(context),
+                    connection_success_response: None,
+                    vless_route: 0,
+                    sniffing: None,
+                    shutdown_policy: RelayShutdown::Propagate,
+                }
+                .run(),
+            )
             .await
         }
         Flow::Udp(mut packets) => {

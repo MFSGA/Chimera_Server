@@ -80,7 +80,7 @@
 
           cargoLock.lockFile = ./Cargo.lock;
           cargoLock.outputHashes = {
-            "tsubasa-wire-research-0.2.0" = "sha256-Rcic8nl8qRNjcFLFn7rHsumlLDRKUW1UNQS89q85EE4=";
+            "tsubasa-wire-research-0.2.0" = "sha256-mMIolUSybIzrBq5zs0o1CB+YFLF+lavKgKrJlx+d6ZI=";
           };
 
           nativeBuildInputs = with pkgs; [

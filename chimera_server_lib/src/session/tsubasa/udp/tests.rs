@@ -124,7 +124,7 @@ async fn tsubasa_udp_upload_observes_each_decision_and_keeps_boundaries() {
     let mut upstream = None;
     let mut traffic = TrafficContext::new("tsubasa");
     let calls = Cell::new(0);
-    let route = || {
+    let route = |_| {
         let index = calls.get();
         calls.set(index + 1);
         Ok(match index {
@@ -212,7 +212,7 @@ async fn tsubasa_udp_reply_batch_accounts_only_accepted_messages_by_tag() {
         &packets,
         &response,
         &ends,
-        &|| {
+        &|_| {
             let i = calls.get();
             calls.set(i + 1);
             Ok(match i {
@@ -295,16 +295,20 @@ async fn check_shared_replies(
         let mut second = vec![2; len_b];
         let mut third = vec![3; len_b];
         let buffers = [first.as_ptr(), second.as_ptr(), third.as_ptr()];
-        let route_a = || Ok(forward(address, tag_a));
-        let route_b = || Ok(forward(address, tag_b));
-        let route_c = || Ok(forward(address, "shared-down-cancel"));
+        ta.outbound_tag = Some("previous".into());
+        let route_a = |old: Option<String>| {
+            assert_eq!(old.as_deref(), Some("previous"));
+            Ok(forward(address, tag_a))
+        };
+        let route_b = |_| Ok(forward(address, tag_b));
+        let route_c = |_| Ok(forward(address, "shared-down-cancel"));
         let mut sent = Box::pin(upstream.reply(&mut first, a, &route_a, ta));
         let mut cancelled = Box::pin(upstream.reply(&mut third, c, &route_c, tc));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(sent.as_mut().poll(&mut cx).is_pending());
         assert!(cancelled.as_mut().poll(&mut cx).is_pending());
         drop(cancelled);
-        let deny = || {
+        let deny = |_| {
             Ok(UdpRoute::Blackhole {
                 tag: "shared-down-drop".into(),
             })
@@ -393,7 +397,8 @@ fn tsubasa_udp_segment_limit_preserves_empty_and_mixed_sizes() {
             &messages,
             address,
             &None,
-            &|| {
+            &|old| {
+                assert!(old.is_none(), "the first tag still belongs to this write");
                 lookups.set(lookups.get() + 1);
                 Ok(UdpRoute::Forward { address, tag: None })
             },
@@ -444,7 +449,12 @@ async fn tsubasa_udp_disabled_segmentation_keeps_writes_separate() {
             upload(
                 &mut flow,
                 &messages,
-                &|| {
+                &|old: Option<String>| {
+                    // Once segmentation is disabled every lookup follows
+                    // an accepted message, including across upload batches.
+                    if disable {
+                        assert_eq!(old.as_deref(), Some("udp-disabled-segments"));
+                    }
                     calls.set(calls.get() + 1);
                     Ok(forward(address, "udp-disabled-segments"))
                 },

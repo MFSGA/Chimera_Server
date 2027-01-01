@@ -517,6 +517,7 @@ pub(super) fn select_direct_outbound(
         network_name,
         &[],
         &routing_target_summary(input),
+        None,
     )
 }
 
@@ -527,6 +528,7 @@ fn select_direct_outbound_with_policy_identities(
     network_name: &str,
     policy_identities: &[String],
     target_summary: &str,
+    previous_tag: Option<String>,
 ) -> std::io::Result<DirectOutboundAction> {
     let audit_context = UserDomainAccessAuditContext {
         inbound_tag: &input.inbound_tag,
@@ -559,7 +561,12 @@ fn select_direct_outbound_with_policy_identities(
     runtime
         .with_selected_udp_outbound(input, |outbound, settings| {
             if let Some(compiled) = settings {
-                Ok(freedom_action(outbound.tag.clone(), compiled))
+                // Only reuse the string after this packet's own selection.
+                // Final rules always come from the current publication.
+                let tag = previous_tag
+                    .filter(|tag| *tag == outbound.tag)
+                    .unwrap_or_else(|| outbound.tag.clone());
+                Ok(freedom_action(tag, compiled))
             } else {
                 classify_selected_outbound(
                     Some(outbound.clone()),
