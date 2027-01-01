@@ -145,6 +145,15 @@ async fn tsubasa_udp_reply_batch_accounts_only_accepted_messages_by_tag() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn tsubasa_udp_shared_replies_keep_each_flow_and_charge_only_after_dispatch() {
+    check_shared_replies([1200, 1100], ["shared-down-a", "shared-down-b"]).await;
+    check_shared_replies([128, 128], ["short-down-a", "short-down-b"]).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_shared_replies(
+    [len_a, len_b]: [usize; 2],
+    [tag_a, tag_b]: [&str; 2],
+) {
     use std::task::{Context, Waker};
 
     timeout(Duration::from_secs(5), async {
@@ -175,11 +184,11 @@ async fn tsubasa_udp_shared_replies_keep_each_flow_and_charge_only_after_dispatc
             unreachable!()
         };
         let upstream = Upstream::connect(address).await.unwrap();
-        let mut first = vec![1; 1200];
-        let mut second = vec![2; 1100];
-        let mut third = vec![3; 1100];
-        let route_a = || Ok(forward(address, "shared-down-a"));
-        let route_b = || Ok(forward(address, "shared-down-b"));
+        let mut first = vec![1; len_a];
+        let mut second = vec![2; len_b];
+        let mut third = vec![3; len_b];
+        let route_a = || Ok(forward(address, tag_a));
+        let route_b = || Ok(forward(address, tag_b));
         let route_c = || Ok(forward(address, "shared-down-cancel"));
         let mut sent = Box::pin(upstream.reply(&mut first, a, &route_a, ta));
         let mut cancelled = Box::pin(upstream.reply(&mut third, c, &route_c, tc));
@@ -212,8 +221,8 @@ async fn tsubasa_udp_shared_replies_keep_each_flow_and_charge_only_after_dispatc
         #[cfg(feature = "traffic")]
         {
             use crate::traffic::outbound_traffic;
-            assert_eq!(outbound_traffic("shared-down-a"), Some((0, 1200)));
-            assert_eq!(outbound_traffic("shared-down-b"), Some((0, 1100)));
+            assert_eq!(outbound_traffic(tag_a), Some((0, len_a as u64)));
+            assert_eq!(outbound_traffic(tag_b), Some((0, len_b as u64)));
             assert_eq!(outbound_traffic("shared-down-cancel"), None);
             assert_eq!(outbound_traffic("shared-down-drop"), None);
         }
