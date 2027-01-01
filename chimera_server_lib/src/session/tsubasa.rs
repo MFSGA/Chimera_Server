@@ -235,27 +235,35 @@ async fn relay_udp(
     let idle_check = tokio::time::sleep(idle);
     tokio::pin!(idle_check);
     let mut last_activity = Instant::now();
+    let mut turns = udp::Turns::after_upload();
     loop {
         if !uploads.is_empty() {
             udp::upload(&mut upstream, &uploads, &route, &mut traffic).await?;
             uploads.clear();
             last_activity = Instant::now();
         }
-        tokio::select! {
-            received = packets.recv_many(&mut uploads, udp::BURST) => { received?; }
-            received = async {
-                match &upstream {
-                    Some(s) => s.recv(&mut response).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                received?;
+        let next = turns
+            .wait(
+                idle_check.as_mut(),
+                packets.recv_many(&mut uploads, udp::BURST),
+                async {
+                    match &upstream {
+                        Some(s) => s.recv(&mut response).await,
+                        None => std::future::pending().await,
+                    }
+                },
+            )
+            .await?;
+        match next {
+            udp::Event::Upload => {}
+            udp::Event::Reply => {
                 if let Some(s) = &upstream {
-                    s.reply(&mut response, packets, &route, &mut traffic).await?;
+                    s.reply(&mut response, packets, &route, &mut traffic)
+                        .await?;
                 }
                 last_activity = Instant::now();
             }
-            _ = &mut idle_check => {
+            udp::Event::Idle => {
                 let deadline = last_activity + idle;
                 if Instant::now() >= deadline {
                     return Ok(());

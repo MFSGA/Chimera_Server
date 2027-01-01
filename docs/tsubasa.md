@@ -71,7 +71,11 @@ and drops the oldest on overflow. A clean end drains the queue.
 Resetting the flow or closing its session stops delivery immediately.
 
 The relay processes up to 16 ready messages per turn without waiting for
-a full batch. Linux can send equal-sized messages with the same destination
+a full batch. If both directions are ready, it gives the next turn to the
+other direction. A sole ready direction continues immediately. The idle
+timer is checked first, even when traffic is continuous.
+
+Linux can send equal-sized messages with the same destination
 and outbound tag in one `UDP_SEGMENT` write. Unsupported sockets and other
 platforms use individual writes. Each decision applies to one queued
 message. If segmentation fails, a fallback send keeps that decision even

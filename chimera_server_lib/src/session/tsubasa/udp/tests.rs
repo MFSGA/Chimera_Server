@@ -11,6 +11,111 @@ fn forward(address: SocketAddr, tag: &str) -> UdpRoute {
 }
 
 #[tokio::test]
+async fn tsubasa_udp_alternates_ready_directions_without_waiting_for_a_peer() {
+    use std::future::{pending, ready};
+
+    let timer = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(timer);
+    let mut turns = Turns::after_upload();
+    for i in 0..64 {
+        let next = turns
+            .wait(timer.as_mut(), ready(Ok(BURST)), ready(Ok(())))
+            .await
+            .unwrap();
+        assert_eq!(
+            next,
+            if i % 2 == 0 {
+                Event::Reply
+            } else {
+                Event::Upload
+            }
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            turns
+                .wait(timer.as_mut(), pending(), ready(Ok(())))
+                .await
+                .unwrap(),
+            Event::Reply
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            turns
+                .wait(timer.as_mut(), ready(Ok(1)), pending())
+                .await
+                .unwrap(),
+            Event::Upload
+        );
+    }
+}
+
+#[tokio::test]
+async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
+    use std::future::{pending, ready};
+
+    let timer = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(timer);
+    let mut turns = Turns::after_upload();
+    let error = turns
+        .wait(
+            timer.as_mut(),
+            ready(Err(io::ErrorKind::BrokenPipe.into())),
+            pending(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(
+        turns
+            .wait(timer.as_mut(), ready(Ok(1)), pending())
+            .await
+            .unwrap(),
+        Event::Upload
+    );
+
+    // Dropping a pending wait must preserve the preferred direction.
+    {
+        let next = turns.wait(timer.as_mut(), pending(), pending());
+        tokio::pin!(next);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+    }
+
+    let error = turns
+        .wait(
+            timer.as_mut(),
+            ready(Ok(1)),
+            ready(Err(io::ErrorKind::ConnectionRefused.into())),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+
+    // An expired watchdog must run even under uninterrupted traffic.
+    timer.as_mut().reset(tokio::time::Instant::now());
+    timer.as_mut().await;
+    assert_eq!(
+        turns
+            .wait(timer.as_mut(), ready(Ok(1)), ready(Ok(())))
+            .await
+            .unwrap(),
+        Event::Idle
+    );
+    timer
+        .as_mut()
+        .reset(tokio::time::Instant::now() + Duration::from_secs(10));
+    assert_eq!(
+        turns
+            .wait(timer.as_mut(), ready(Ok(BURST)), ready(Ok(())))
+            .await
+            .unwrap(),
+        Event::Reply
+    );
+}
+
+#[tokio::test]
 async fn tsubasa_udp_upload_observes_each_decision_and_keeps_boundaries() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = target.local_addr().unwrap();

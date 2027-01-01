@@ -14,6 +14,51 @@ pub(super) const BURST: usize = 16;
 const FULL_DATAGRAM: usize = 65_536;
 pub(super) const RESPONSE_CAPACITY: usize = FULL_DATAGRAM + (BURST - 1) * 2048;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Event {
+    Upload,
+    Reply,
+    Idle,
+}
+
+pub(super) struct Turns {
+    reply_first: bool,
+}
+
+impl Turns {
+    // The first upload is received before entering the relay loop.
+    pub(super) fn after_upload() -> Self {
+        Self { reply_first: true }
+    }
+
+    // Rotate only when a direction actually ran. A lone ready direction
+    // never waits for its counterpart or for the next timer tick.
+    pub(super) async fn wait(
+        &mut self,
+        idle: std::pin::Pin<&mut tokio::time::Sleep>,
+        upload: impl Future<Output = io::Result<usize>>,
+        reply: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<Event> {
+        let event = if self.reply_first {
+            tokio::select! {
+                biased;
+                _ = idle => return Ok(Event::Idle),
+                result = reply => result.map(|()| Event::Reply),
+                result = upload => result.map(|_| Event::Upload),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = idle => return Ok(Event::Idle),
+                result = upload => result.map(|_| Event::Upload),
+                result = reply => result.map(|()| Event::Reply),
+            }
+        }?;
+        self.reply_first = event == Event::Upload;
+        Ok(event)
+    }
+}
+
 pub(super) struct Upstream {
     socket: UdpSocket,
     #[cfg(target_os = "linux")]

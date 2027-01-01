@@ -179,15 +179,26 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         udp.send_to(&[0x40; 4096], source).await.unwrap();
         udp.send_to(b"answer", source).await.unwrap();
         assert_eq!(packets.recv().await.unwrap(), b"answer");
-        // Cross a receive turn boundary. A rejected datagram in the middle
+        // Cross a turn boundary in both directions. A rejected reply
         // must neither terminate the flow nor inflate the traffic counters.
         let replies_sent = udp::BURST as u8 + 4;
         for i in 0..replies_sent {
+            packets.send(&[0x55, i]).unwrap();
             if i == 4 {
                 udp.send_to(&[0x40; 4096], source).await.unwrap();
             }
             udp.send_to(&[i], source).await.unwrap();
         }
+        let mut uploads = Vec::new();
+        for _ in 0..replies_sent {
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(peer, source);
+            assert_eq!(n, 2);
+            assert_eq!(buf[0], 0x55);
+            uploads.push(buf[1]);
+        }
+        uploads.sort_unstable();
+        assert_eq!(uploads, (0..replies_sent).collect::<Vec<_>>());
         let mut replies = Vec::new();
         for _ in 0..replies_sent {
             let reply = packets.recv().await.unwrap();
@@ -201,14 +212,15 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
             use crate::traffic::{inbound_traffic, outbound_traffic, user_traffic};
             // The receiving task can run between socket send and accounting.
             // Wait for publication, then require exact, single-count totals.
+            let expected_up = 11 + 2 * u64::from(replies_sent);
             let expected_down = 14 + u64::from(replies_sent);
             let counters = || [user_traffic(USER), inbound_traffic(TAG), outbound_traffic(DIRECT)];
             timeout(Duration::from_secs(2), async {
-                while counters().iter().any(|n| n.is_none_or(|(up, down)| up < 11 || down < expected_down)) {
+                while counters().iter().any(|n| n.is_none_or(|(up, down)| up < expected_up || down < expected_down)) {
                     tokio::task::yield_now().await;
                 }
             }).await.expect("Tsubasa accounting did not catch up");
-            assert_eq!(counters(), [Some((11, expected_down)); 3]);
+            assert_eq!(counters(), [Some((expected_up, expected_down)); 3]);
         }
 
         // Publish a new route while the same UDP flow and socket remain open.
