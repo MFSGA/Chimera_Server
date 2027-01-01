@@ -1128,6 +1128,40 @@ fn build_tuic_server(
     })
 }
 
+#[cfg(feature = "tsubasa")]
+fn build_tsubasa_server(
+    context: InboundBuildContext,
+    settings: Option<crate::config::SettingObject>,
+) -> Result<ServerConfig, Error> {
+    if context.tag.trim().is_empty()
+        || context
+            .bind_location
+            .single()
+            .ok()
+            .and_then(|loc| loc.to_socket_addr_nonblocking())
+            .is_none_or(|addr| addr.port() == 0)
+    {
+        return Err(Error::InvalidConfig(
+            "tsubasa requires a tag, IP listen address and one nonzero port".into(),
+        ));
+    }
+    let settings = settings.ok_or_else(|| {
+        Error::InvalidConfig("tsubasa inbound requires settings".into())
+    })?;
+    // Deserializer errors can contain literal authentication material.
+    let config =
+        serde_json::from_value::<tsubasa_wire::profiles::ServerSettings>(settings.0)
+            .map_err(|_| {
+                Error::InvalidConfig(
+                    "invalid tsubasa settings, check the settings schema".into(),
+                )
+            })?;
+    config
+        .validate()
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    Ok(context.finish(ServerProxyConfig::Tsubasa { config }, Transport::Udp, None))
+}
+
 fn require_single_port(location: &BindLocation) -> Result<(), Error> {
     location.single().map(|_| ()).map_err(|_| {
         Error::InvalidConfig(
@@ -1142,6 +1176,22 @@ impl TryFrom<InboudItem> for ServerConfig {
     fn try_from(value: InboudItem) -> Result<Self, Self::Error> {
         tracing::debug!(tag = %value.tag, protocol = ?value.protocol, "compiling inbound configuration");
 
+        #[cfg(feature = "tsubasa")]
+        if matches!(value.protocol, Protocol::Tsubasa) {
+            if value.listen.is_none() {
+                return Err(Error::InvalidConfig(
+                    "tsubasa requires an explicit listen IP".into(),
+                ));
+            }
+            if value.stream_settings.is_some()
+                || value.sniffing.is_some()
+                || value.allocate.is_some()
+            {
+                return Err(Error::InvalidConfig(
+                    "tsubasa uses native UDP and does not support streamSettings, sniffing or allocate".into(),
+                ));
+            }
+        }
         let InboudItem {
             listen,
             port,
@@ -1210,6 +1260,12 @@ impl TryFrom<InboudItem> for ServerConfig {
 
         match protocol {
             Protocol::DokodemoDoor => build_dokodemo_server(context, settings),
+            #[cfg(not(feature = "tsubasa"))]
+            Protocol::Tsubasa => Err(Error::InvalidConfig(
+                "tsubasa inbound requires the tsubasa feature".into(),
+            )),
+            #[cfg(feature = "tsubasa")]
+            Protocol::Tsubasa => build_tsubasa_server(context, settings),
             Protocol::Tun => Err(Error::InvalidConfig(
                 "protocol tun must be compiled as a device inbound".into(),
             )),

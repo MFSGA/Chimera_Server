@@ -2,6 +2,11 @@
 
 This directory is the authoritative materialized config matrix for Chimera Server examples that intentionally use xray-core-shaped JSON/JSON5 fields such as `inbounds`, `outbounds`, `settings`, and `streamSettings`.
 
+The optional **[Tsubasa Streams inbound](../../docs/tsubasa.md)** is a Chimera extension
+outside the Xray matrix. [Its example](../tsubasa.json) uses a native UDP listener.
+TCP and UDP loopback verification used the Go relay, Rust, Mihomo and Chimera Client.
+The [inbound schema](../../schemas/tsubasa-inbound.schema.json) covers the server envelope.
+
 The repository pins `ref/xray-core` to `v26.10.10`
 (`701af60772cda123492f86e383e1fdba066614a9`).
 The [VLESS server checks on 2026-12-30](VLESS_ALIGNMENT_20261230.md)

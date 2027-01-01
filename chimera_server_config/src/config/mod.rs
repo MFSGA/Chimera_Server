@@ -48,6 +48,8 @@ pub enum Protocol {
     Hysteria2,
     #[serde(alias = "dokodemo-door")]
     DokodemoDoor,
+    /// Native Streams over UDP. Kept recognizable in feature-reduced builds.
+    Tsubasa,
     /// Xray's device-backed TUN inbound. It does not bind a socket port.
     Tun,
     /// Xray's internal API tunnel inbound. It is consumed by the control

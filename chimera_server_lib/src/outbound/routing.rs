@@ -12,9 +12,9 @@ use crate::{
     user_domain::UserDomainAccessAuditContext,
 };
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(crate) mod udp;
-#[cfg(any(feature = "hysteria", feature = "tuic"))]
+#[cfg(any(feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(crate) use udp::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext};
 
 pub(crate) const USER_DOMAIN_ACCESS_BLACKHOLE_TAG: &str = "user-domain-access";
@@ -454,7 +454,7 @@ async fn enrich_route_input_if_needed(
     }
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 pub(super) fn connection_routing_input(
     inbound_tag: &str,
     user: &str,
@@ -511,22 +511,30 @@ pub(super) fn select_direct_outbound(
     input: &RoutingInput,
     network_name: &str,
 ) -> std::io::Result<DirectOutboundAction> {
-    select_direct_outbound_with_policy_identities(runtime, input, network_name, &[])
+    select_direct_outbound_with_policy_identities(
+        runtime,
+        input,
+        network_name,
+        &[],
+        &routing_target_summary(input),
+        None,
+    )
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn select_direct_outbound_with_policy_identities(
     runtime: &OutboundRoutingRuntime,
     input: &RoutingInput,
     network_name: &str,
     policy_identities: &[String],
+    target_summary: &str,
+    previous_tag: Option<String>,
 ) -> std::io::Result<DirectOutboundAction> {
-    let target_summary = routing_target_summary(input);
     let audit_context = UserDomainAccessAuditContext {
         inbound_tag: &input.inbound_tag,
         protocol: &input.protocol,
         network: network_name,
-        target: &target_summary,
+        target: target_summary,
         routing_user: &input.user,
     };
     let allowed = if policy_identities.is_empty() {
@@ -548,13 +556,30 @@ fn select_direct_outbound_with_policy_identities(
         });
     }
 
-    let outbound = runtime
-        .select_outbound_checked(input)
-        .map_err(invalid_routing_error)?;
-    classify_selected_outbound(outbound, network_name, runtime)
+    // Freedom needs only its tag and rules. Do not copy and re-hash the
+    // serialized outbound settings for every packet.
+    runtime
+        .with_selected_udp_outbound(input, |outbound, settings| {
+            if let Some(compiled) = settings {
+                // Only reuse the string after this packet's own selection.
+                // Final rules always come from the current publication.
+                let tag = previous_tag
+                    .filter(|tag| *tag == outbound.tag)
+                    .unwrap_or_else(|| outbound.tag.clone());
+                Ok(freedom_action(tag, compiled))
+            } else {
+                classify_selected_outbound(
+                    Some(outbound.clone()),
+                    network_name,
+                    runtime,
+                )
+            }
+        })
+        .map_err(invalid_routing_error)?
+        .unwrap_or_else(|| classify_selected_outbound(None, network_name, runtime))
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn routing_target_summary(input: &RoutingInput) -> String {
     let target = if input.target_domain.is_empty() {
         input
@@ -569,12 +594,23 @@ fn routing_target_summary(input: &RoutingInput) -> String {
     format!("{target}:{}", input.target_port)
 }
 
-#[cfg(any(test, feature = "hysteria", feature = "tuic"))]
+#[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
 fn decode_target_ip(bytes: &[u8]) -> Option<IpAddr> {
     match bytes.len() {
         4 => Some(IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?)),
         16 => Some(IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?)),
         _ => None,
+    }
+}
+
+fn freedom_action(
+    tag: String,
+    compiled: &super::CompiledFreedomSettings,
+) -> DirectOutboundAction {
+    DirectOutboundAction::Freedom {
+        tag: Some(tag),
+        proxy_protocol: compiled.proxy_protocol,
+        final_rules: compiled.final_rules.clone(),
     }
 }
 
@@ -593,11 +629,7 @@ fn classify_selected_outbound(
     match outbound.protocol.trim().to_ascii_lowercase().as_str() {
         "freedom" => {
             let compiled = runtime.freedom_settings(&outbound)?;
-            Ok(DirectOutboundAction::Freedom {
-                tag: Some(outbound.tag),
-                proxy_protocol: compiled.proxy_protocol,
-                final_rules: compiled.final_rules.clone(),
-            })
+            Ok(freedom_action(outbound.tag, &compiled))
         }
         "blackhole" => Ok(DirectOutboundAction::Blackhole { tag: outbound.tag }),
         "socks" if network_name.eq_ignore_ascii_case("tcp") => {

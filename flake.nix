@@ -79,6 +79,9 @@
           };
 
           cargoLock.lockFile = ./Cargo.lock;
+          cargoLock.outputHashes = {
+            "tsubasa-wire-research-0.2.0" = "sha256-mMIolUSybIzrBq5zs0o1CB+YFLF+lavKgKrJlx+d6ZI=";
+          };
 
           nativeBuildInputs = with pkgs; [
             clang

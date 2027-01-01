@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "e6a38c25e82c70c536d9621391e284e7f21e68ec", features = ["profiles"], optional = true }
 chimera_address = { workspace = true }
 chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }
@@ -96,6 +97,7 @@ x509-parser = { version = "0.18", optional = true }
 # implemented and packet-tested on Linux; widen after target-specific adapters
 # and packet/lifecycle checks exist for another maintained OS.
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["net", "socket", "uio"], optional = true }
 chimera_tun_linux = { workspace = true, optional = true }
 watfaq-netstack = { path = "../vendor/watfaq-netstack", version = "0.26.3", package = "watfaq-netstack", optional = true }
 
@@ -109,6 +111,8 @@ tokio = { workspace = true, features = ["test-util"] }
 quinn = { workspace = true }
 
 [features]
+# Optional PolyForm Noncommercial transport. Keep it out of the presets.
+tsubasa = ["dep:tsubasa-wire", "dep:nix", "freedom-protection"]
 brutal-ack-batch-trace = []
 brutal-pacing-trace = []
 hysteria = ["dep:reqwest", "uuid", "lru", "flate2", "blake2", "dep:quinn", "dep:quinn-proto", "dep:h3", "dep:h3-quinn", "chimera_server_config/hysteria"]

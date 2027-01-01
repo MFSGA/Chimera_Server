@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Chimera Server Tsubasa Streams inbound",
+  "description": "One inbounds[] entry. This Chimera extension wraps native Tsubasa settings in the server protocol envelope. Use tag in place of the Mihomo listener name. Stream settings, sniffing, port groups and allocation are unavailable. The schema uses a numeric port and rejects extra envelope fields. Chimera's generic parser also accepts a single numeric string and may ignore unrelated envelope fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["protocol", "tag", "listen", "port", "settings"],
+  "properties": {
+    "protocol": { "const": "tsubasa" },
+    "tag": { "type": "string", "pattern": "\\S" },
+    "listen": {
+      "type": "string",
+      "description": "Explicit IPv4 or unbracketed IPv6 bind address. Use 127.0.0.1 for local testing.",
+      "oneOf": [
+        { "format": "ipv4", "pattern": "^[0-9.]+$" },
+        { "format": "ipv6", "pattern": "^[0-9A-Fa-f.]*:[0-9A-Fa-f:.]+$" }
+      ]
+    },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "settings": { "$ref": "tsubasa-settings.schema.json" }
+  }
+}

@@ -33,6 +33,7 @@ current code has an explicit config path and runtime handler path for it.
 | `socks` | Supported | Supports no-auth and username/password accounts. |
 | `dokodemo-door` | Supported | Supports explicit target address/port and `followRedirect` parsing. |
 | `hysteria2` | Experimental | Requires a QUIC/TLS certificate and `settings`; `clients`/`users` may be empty when no user is configured, or Xray's transport-level `hysteriaSettings.auth` can provide the fallback credential. |
+| [`tsubasa`](docs/tsubasa.md) | Experimental | Chimera extension, opt-in `tsubasa`. Native Streams over UDP, TCP and fixed-destination UDP flows, static credentials, per-flow policy and accounting. Tested on Linux loopback with Go, Rust, Mihomo and Chimera Client. |
 | `tuic` / `tuicV5` | Experimental | Requires UUID, password, QUIC/TLS certificate files, and optional zero-RTT flag. |
 | `xhttp` as top-level protocol | Not supported | Use VLESS with `streamSettings.network: "xhttp"` instead. |
 

@@ -355,6 +355,7 @@ fn default_policy(protocol: Option<&str>) -> DefaultPolicy {
         "trojan",
         "hysteria",
         "hysteria2",
+        "tsubasa",
         "wireguard",
     ]
     .iter()
@@ -690,6 +691,22 @@ mod tests {
         )
         .unwrap();
         decode_final_rules(&compiled, "test").unwrap().remove(0)
+    }
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn tsubasa_default_freedom_policy_blocks_private_targets() {
+        for network in [2, 3] {
+            for ip in ["127.0.0.1", "::1", "192.168.1.5", "::ffff:127.0.0.1"] {
+                assert!(!allows(
+                    &[],
+                    Some("tsubasa"),
+                    network,
+                    ip.parse().unwrap(),
+                    53
+                ));
+            }
+        }
     }
 
     #[test]

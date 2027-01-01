@@ -138,6 +138,12 @@ async fn start_server_tasks(
             "mKCP transport requires the mkcp feature",
         ));
     }
+    #[cfg(feature = "tsubasa")]
+    if let ServerProxyConfig::Tsubasa { config: settings } = &config.protocol {
+        return crate::session::tsubasa::start(config, settings, runtime)
+            .await
+            .map(|handle| vec![handle]);
+    }
     #[cfg(feature = "wireguard")]
     if matches!(config.protocol, ServerProxyConfig::WireGuard { .. }) {
         return crate::wireguard::start_server(config.clone(), runtime)
@@ -344,6 +350,12 @@ fn register_configured_identities(
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| user.password.clone());
                 register_stats_identity(runtime, user.level, identity);
+            }
+        }
+        #[cfg(feature = "tsubasa")]
+        ServerProxyConfig::Tsubasa { config } => {
+            for name in config.users.keys() {
+                register_stats_identity(runtime, 0, name.clone());
             }
         }
         #[cfg(feature = "tuic")]

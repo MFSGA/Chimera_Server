@@ -921,6 +921,9 @@ pub struct InboudItem {
 
 impl InboudItem {
     pub fn get_transport_type(&self) -> Transport {
+        if matches!(self.protocol, Protocol::Tsubasa) {
+            return Transport::Udp;
+        }
         let Some(settings) = &self.stream_settings else {
             return Transport::Tcp;
         };

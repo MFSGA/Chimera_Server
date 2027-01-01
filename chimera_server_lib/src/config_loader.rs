@@ -462,7 +462,9 @@ mod tests {
         );
         assert!(!log_field_error.contains("bad"), "{log_field_error}");
 
-        let invalid_acronym_field = r#"{"inbounds":[{"tag":"in","protocol":"vless","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"noGRPCHeader":"bad"}}}],"outbounds":[]}"#;
+        // Both cases must reach the nested field even in builds without
+        // VLESS. XHTTP is always recognized by the configuration parser.
+        let invalid_acronym_field = r#"{"inbounds":[{"tag":"in","protocol":"xhttp","settings":{},"streamSettings":{"network":"xhttp","xhttpSettings":{"noGRPCHeader":"bad"}}}],"outbounds":[]}"#;
         let acronym_field_error =
             parse_config_content(invalid_acronym_field, Some(ConfigFormat::Json))
                 .expect_err("invalid XHTTP option type should fail")
@@ -481,7 +483,7 @@ mod tests {
         // A malformed raw settings value can fail while the parser is inside
         // its arbitrary object. Even keys matching known config fields stay
         // redacted once parsing has entered a Value subtree.
-        let malformed_settings = r#"{"inbounds":[{"protocol":"vless","settings":{"password": }}],"outbounds":[]}"#;
+        let malformed_settings = r#"{"inbounds":[{"protocol":"xhttp","settings":{"password": }}],"outbounds":[]}"#;
         let settings_error =
             parse_config_content(malformed_settings, Some(ConfigFormat::Json))
                 .expect_err("malformed settings JSON should fail")

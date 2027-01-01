@@ -136,11 +136,70 @@ pub enum TokioRuntime {
     SingleThread,
 }
 
+#[cfg(feature = "tsubasa")]
+#[derive(Debug, PartialEq)]
+enum TsubasaScheduler {
+    Local,
+    Shared,
+}
+
+#[cfg(feature = "tsubasa")]
+fn tsubasa_scheduler(
+    config: &LiteralConfig,
+    worker_override: Option<&std::ffi::OsStr>,
+    available: usize,
+) -> Option<TsubasaScheduler> {
+    // Tokio honors the environment before available_parallelism. Leave
+    // validation and the actual worker count to the runtime builder.
+    let workers = match worker_override {
+        Some(raw) => raw.to_str()?.parse::<usize>().ok()?,
+        None => available,
+    };
+    if workers != 1
+        || !config
+            .inbounds
+            .iter()
+            .any(|inbound| matches!(inbound.protocol, config::Protocol::Tsubasa))
+    {
+        return None;
+    }
+
+    // A single FIFO avoids local queue overflow and worker handoffs.
+    // Keep the multi-thread executor for mixed protocols.
+    Some(if config.inbounds.len() == 1 {
+        TsubasaScheduler::Local
+    } else {
+        TsubasaScheduler::Shared
+    })
+}
+
+#[cfg(feature = "tsubasa")]
+fn tsubasa_builder(
+    scheduler: Option<TsubasaScheduler>,
+    automatic: bool,
+) -> tokio::runtime::Builder {
+    use tokio::runtime::Builder;
+    if automatic && matches!(scheduler, Some(TsubasaScheduler::Local)) {
+        let mut builder = Builder::new_current_thread();
+        // Amortize reactor polls across more ready flows under sustained load.
+        // Tokio still checks for I/O when there is no runnable work.
+        builder.event_interval(if cfg!(target_os = "linux") { 96 } else { 128 });
+        return builder;
+    }
+    let mut builder = Builder::new_multi_thread();
+    if scheduler.is_some() {
+        builder.global_queue_interval(24);
+    }
+    builder
+}
+
 pub struct Options {
     pub config: ConfigType,
     pub config_format: Option<ConfigFormat>,
 
     pub cwd: Option<String>,
+    /// None allows automatic selection for a single Tsubasa listener.
+    /// Explicit choices always preserve the requested runtime flavor.
     pub rt: Option<TokioRuntime>,
     pub log_file: Option<String>,
 }
@@ -300,9 +359,20 @@ pub fn start(opts: Options) -> Result<(), Error> {
     let config = config.try_parse(config_format)?;
 
     let rt = match rt.as_ref().unwrap_or(&TokioRuntime::MultiThread) {
-        TokioRuntime::MultiThread => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?,
+        TokioRuntime::MultiThread => {
+            #[cfg(not(feature = "tsubasa"))]
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            #[cfg(feature = "tsubasa")]
+            let mut builder = tsubasa_builder(
+                tsubasa_scheduler(
+                    &config,
+                    std::env::var_os("TOKIO_WORKER_THREADS").as_deref(),
+                    std::thread::available_parallelism().map_or(1, usize::from),
+                ),
+                rt.is_none(),
+            );
+            builder.enable_all().build()?
+        }
         TokioRuntime::SingleThread => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?,
@@ -421,6 +491,49 @@ mod tests {
             server_config::{DokodemoDoorConfig, ServerConfig, ServerProxyConfig},
         },
     };
+
+    #[cfg(feature = "tsubasa")]
+    #[test]
+    fn tsubasa_queue_interval_respects_worker_override_and_other_inbounds() {
+        use super::{
+            TsubasaScheduler::{Local, Shared},
+            tsubasa_scheduler as interval,
+        };
+        use std::ffi::OsStr;
+
+        let mut config: super::LiteralConfig =
+            serde_json::from_value(serde_json::json!({
+                "inbounds": [
+                    {"tag": "tcp", "protocol": "socks"},
+                    {"tag": "streams", "protocol": "tsubasa"}
+                ],
+                "outbounds": []
+            }))
+            .expect("parse inbound types");
+        let one = Some(OsStr::new("1"));
+        assert_eq!(interval(&config, None, 1), Some(Shared));
+        assert_eq!(interval(&config, None, 2), None);
+        assert_eq!(interval(&config, one, 4), Some(Shared));
+        for value in ["2", "0", "invalid"] {
+            assert_eq!(interval(&config, Some(OsStr::new(value)), 1), None);
+        }
+        let streams = config.inbounds.remove(1);
+        assert_eq!(interval(&config, None, 1), None);
+        config.inbounds[0] = streams;
+        assert_eq!(interval(&config, None, 1), Some(Local));
+        assert_eq!(interval(&config, None, 2), None);
+        let flavor = |automatic| {
+            super::tsubasa_builder(interval(&config, one, 4), automatic)
+                .build()
+                .unwrap()
+                .handle()
+                .runtime_flavor()
+        };
+        assert_eq!(flavor(true), tokio::runtime::RuntimeFlavor::CurrentThread);
+        assert_eq!(flavor(false), tokio::runtime::RuntimeFlavor::MultiThread);
+        config.inbounds.clear();
+        assert_eq!(interval(&config, one, 1), None);
+    }
 
     #[test]
     fn config_type_str_parses_json5_without_panicking() {

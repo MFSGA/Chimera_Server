@@ -6,6 +6,7 @@ use std::{
 use tokio::sync::broadcast;
 
 use crate::{
+    outbound::CompiledFreedomSettings,
     routing_state::{
         OutboundObservation, RouteMatch, RoutingEvent, RoutingInput, RoutingState,
     },
@@ -51,16 +52,18 @@ impl DefaultOutbound {
     }
 }
 
+type FreedomSettings = Result<Arc<CompiledFreedomSettings>, String>;
+
 #[derive(Debug)]
 pub(super) struct RoutingPublication {
     default: DefaultOutbound,
     pub(super) routing: Arc<RoutingState>,
     pub(super) outbounds: Arc<Vec<OutboundSummary>>,
     pub(super) balancer_targets: crate::routing_state::BalancerTargetMap,
-    compiled_freedom: HashMap<
-        OutboundSummary,
-        Result<Arc<crate::outbound::CompiledFreedomSettings>, String>,
-    >,
+    // The index belongs to this publication only. Callers with an owned
+    // summary (possibly from another publication) still match by full value.
+    freedom_index: HashMap<OutboundSummary, usize>,
+    compiled_freedom: Vec<Option<FreedomSettings>>,
 }
 
 impl RoutingPublication {
@@ -70,17 +73,20 @@ impl RoutingPublication {
         default: DefaultOutbound,
     ) -> Self {
         let balancer_targets = routing.compile_balancer_targets(&outbounds);
+        let mut freedom_index = HashMap::new();
         let compiled_freedom = outbounds
             .iter()
-            .filter(|outbound| {
-                outbound.protocol.trim().eq_ignore_ascii_case("freedom")
-            })
-            .map(|outbound| {
-                (
-                    outbound.clone(),
-                    crate::outbound::compile_freedom_settings(outbound)
-                        .map_err(|error| error.to_string()),
-                )
+            .enumerate()
+            .map(|(index, outbound)| {
+                outbound
+                    .protocol
+                    .trim()
+                    .eq_ignore_ascii_case("freedom")
+                    .then(|| {
+                        freedom_index.insert(outbound.clone(), index);
+                        crate::outbound::compile_freedom_settings(outbound)
+                            .map_err(|error| error.to_string())
+                    })
             })
             .collect();
         Self {
@@ -88,6 +94,7 @@ impl RoutingPublication {
             routing,
             outbounds,
             balancer_targets,
+            freedom_index,
             compiled_freedom,
         }
     }
@@ -204,11 +211,36 @@ impl OutboundRoutingRuntime {
         self.select_outbound_checked_internal(input, false)
     }
 
+    /// Project the selected UDP outbound and its compiled rules from one
+    /// publication. Never retain the index or the decision across packets.
+    #[cfg(any(test, feature = "hysteria", feature = "tuic", feature = "tsubasa"))]
+    pub(crate) fn with_selected_udp_outbound<T>(
+        &self,
+        input: &RoutingInput,
+        project: impl FnOnce(&OutboundSummary, Option<&CompiledFreedomSettings>) -> T,
+    ) -> Result<Option<T>, String> {
+        let publication = self.routing_publication();
+        let Some(index) = self.select_index(&publication, input, true)? else {
+            return Ok(None);
+        };
+        let settings = publication.compiled_freedom[index]
+            .as_ref()
+            .map(|result| result.as_deref())
+            .transpose()
+            .map_err(Clone::clone)?;
+        Ok(Some(project(&publication.outbounds[index], settings)))
+    }
+
     pub(crate) fn freedom_settings(
         &self,
         outbound: &OutboundSummary,
-    ) -> std::io::Result<Arc<crate::outbound::CompiledFreedomSettings>> {
-        match self.routing_publication().compiled_freedom.get(outbound) {
+    ) -> std::io::Result<Arc<CompiledFreedomSettings>> {
+        let publication = self.routing_publication();
+        match publication
+            .freedom_index
+            .get(outbound)
+            .and_then(|&i| publication.compiled_freedom[i].as_ref())
+        {
             Some(Ok(settings)) => Ok(Arc::clone(settings)),
             Some(Err(error)) => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -242,6 +274,17 @@ impl OutboundRoutingRuntime {
         use_default: bool,
     ) -> Result<Option<OutboundSummary>, String> {
         let publication = self.routing_publication();
+        Ok(self
+            .select_index(&publication, input, use_default)?
+            .map(|index| publication.outbounds[index].clone()))
+    }
+
+    fn select_index(
+        &self,
+        publication: &RoutingPublication,
+        input: &RoutingInput,
+        use_default: bool,
+    ) -> Result<Option<usize>, String> {
         let outbounds = &publication.outbounds;
         let overrides = self.balancer_override_snapshot();
         let Some(route) = publication.routing.route_with_balancer_targets(
@@ -255,20 +298,17 @@ impl OutboundRoutingRuntime {
             }
             let selected = match publication.default {
                 DefaultOutbound::Implicit => None,
-                DefaultOutbound::Active(i) => Some(outbounds[i].clone()),
+                DefaultOutbound::Active(i) => Some(i),
                 DefaultOutbound::Removed => {
                     return Err("the default outbound was removed".to_owned());
                 }
             };
-            if let Some(outbound) = selected.as_ref() {
-                self.publish_routing_event(RoutingEvent {
-                    input: input.clone(),
-                    route: RouteMatch {
-                        outbound_tag: outbound.tag.clone(),
-                        outbound_group_tags: Vec::new(),
-                        rule_tag: String::new(),
-                        resolution_error: None,
-                    },
+            if let Some(index) = selected {
+                self.notify_selection(input, || RouteMatch {
+                    outbound_tag: outbounds[index].tag.clone(),
+                    outbound_group_tags: Vec::new(),
+                    rule_tag: String::new(),
+                    resolution_error: None,
                 });
             }
             return Ok(selected);
@@ -281,16 +321,27 @@ impl OutboundRoutingRuntime {
         }
         let selected = outbounds
             .iter()
-            .find(|outbound| outbound.tag == route.outbound_tag)
-            .cloned()
+            .position(|outbound| outbound.tag == route.outbound_tag)
             .ok_or_else(|| {
                 format!("routing selected missing outbound {}", route.outbound_tag)
             })?;
-        self.publish_routing_event(RoutingEvent {
-            input: input.clone(),
-            route,
-        });
+        self.notify_selection(input, || route);
         Ok(Some(selected))
+    }
+
+    // A broadcast has no history for future subscribers. Avoid copying the
+    // routing input (including all IPs and attributes) when nobody is listening.
+    fn notify_selection(
+        &self,
+        input: &RoutingInput,
+        route: impl FnOnce() -> RouteMatch,
+    ) {
+        if self.0.events.receiver_count() != 0 {
+            self.publish_routing_event(RoutingEvent {
+                input: input.clone(),
+                route: route(),
+            });
+        }
     }
 
     fn publish_routing_event(&self, event: RoutingEvent) {
@@ -407,9 +458,7 @@ impl OutboundRoutingRuntime {
         );
         // Direct Rust API callers bypass the file and HandlerService adapters.
         // Reuse the candidate's validation, before making its tag visible.
-        if let Some(added) = next.outbounds.last()
-            && let Some(Err(error)) = next.compiled_freedom.get(added)
-        {
+        if let Some(Some(Err(error))) = next.compiled_freedom.last() {
             return Err(error.clone());
         }
         self.publish_routing_publication(next);

@@ -35,6 +35,9 @@ impl HandlerServiceImpl {
                     .map(|client| client.email.clone().unwrap_or_default())
                     .collect(),
             ),
+            // File-only credentials have no Xray account representation.
+            #[cfg(feature = "tsubasa")]
+            ServerProxyConfig::Tsubasa { .. } => None,
             #[cfg(feature = "tuic")]
             ServerProxyConfig::TuicV5 { config } => Some(vec![config.uuid.clone()]),
             #[cfg(feature = "ws")]
@@ -263,6 +266,9 @@ impl HandlerServiceImpl {
                     })
                     .collect(),
             ),
+            // File-only credentials have no Xray account representation.
+            #[cfg(feature = "tsubasa")]
+            ServerProxyConfig::Tsubasa { .. } => None,
             #[cfg(feature = "tuic")]
             ServerProxyConfig::TuicV5 { config } => {
                 Some(vec![self.build_user(config.uuid.clone())])

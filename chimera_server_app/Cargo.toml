@@ -32,6 +32,8 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 
 [features]
+# Tsubasa Streams is a Chimera extension with a separately licensed dependency.
+tsubasa = ["chimera_server_lib/tsubasa"]
 default = ["full"]
 brutal-ack-batch-trace = ["chimera_server_lib/brutal-ack-batch-trace"]
 brutal-pacing-trace = ["chimera_server_lib/brutal-pacing-trace"]
