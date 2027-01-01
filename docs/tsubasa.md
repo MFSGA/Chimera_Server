@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/38583ef72ce646c511696223de71c5b8ca154eb6/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -52,9 +52,21 @@ unsupported native settings. TUN and live user management are out of scope.
 TCP uses the existing dispatcher with half-close and traffic accounting.
 Each UDP flow resolves one destination and checks current routing and
 Freedom rules on every send and reply. Rules on the bound IP and port
-apply to both transports. Oversized downstream datagrams can be dropped
-individually without closing the flow or counting the failed write. It supports direct Freedom and
-Blackhole decisions. A connected socket filters unsolicited senders.
+apply to both transports. UDP supports direct Freedom and Blackhole
+decisions. A connected socket filters unsolicited senders.
+
+The relay processes up to 16 ready messages per turn without waiting for
+a full batch. Linux can send equal-sized messages with the same destination
+and outbound tag in one `UDP_SEGMENT` write. Unsupported sockets and other
+platforms use individual writes. Each decision applies to one queued
+message. If segmentation fails, a fallback send keeps that decision even
+if policy changes while the socket is blocked. The relay never retries a
+short write.
+Each successful send is counted once under its own outbound tag. Downstream
+counters measure local transport acceptance. A path MTU signal can still
+prevent delivery. A reply exceeding the protocol size limit is skipped
+without closing the flow or charging its bytes.
+
 The feature includes `freedom-protection`, so private destinations require
 explicit permission. Enable `traffic` and the relevant statistics policy
 to collect counters. A shared password is never a statistics identifier.
@@ -66,14 +78,15 @@ does not supply the wire reference. Linux loopback trials covered TCP
 and UDP with Go, Rust, Mihomo and Chimera Client. Run the focused tests
 with `cargo test --locked -p chimera_server_lib --no-default-features --features tsubasa,traffic --lib tsubasa`.
 They cover malformed targets, failed authentication, bind rollback, routing
-changes, application byte counts, half-close and listener shutdown.
+changes, mixed-size batches, segmentation fallback, application byte
+counts, half-close and listener shutdown.
 
 The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/38583ef72ce646c511696223de71c5b8ca154eb6/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/38583ef72ce646c511696223de71c5b8ca154eb6/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/NOTICE).
 
 The native settings schema is copied from the same transport revision.
 See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).

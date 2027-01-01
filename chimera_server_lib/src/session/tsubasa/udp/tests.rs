@@ -1,0 +1,255 @@
+use super::*;
+use std::{cell::Cell, time::Duration};
+use tokio::time::timeout;
+use tsubasa_wire::transport::{Client, Flow, Listener, User};
+
+fn forward(address: SocketAddr, tag: &str) -> UdpRoute {
+    UdpRoute::Forward {
+        address,
+        tag: Some(tag.into()),
+    }
+}
+
+#[tokio::test]
+async fn tsubasa_udp_upload_observes_each_decision_and_keeps_boundaries() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let mut upstream = None;
+    let mut traffic = TrafficContext::new("tsubasa");
+    let calls = Cell::new(0);
+    let route = || {
+        let index = calls.get();
+        calls.set(index + 1);
+        Ok(match index {
+            0 | 1 | 6 => forward(address, "batch-up-a"),
+            2 => UdpRoute::Blackhole {
+                tag: "batch-up-drop".into(),
+            },
+            3..=5 => forward(address, "batch-up-b"),
+            7 => return Err(io::ErrorKind::PermissionDenied.into()),
+            _ => panic!("routed past error"),
+        })
+    };
+    let mut messages = (0..9).map(|i| vec![i; 1200]).collect::<Vec<_>>();
+    messages[5].clear();
+    let error = upload(&mut upstream, &messages, &route, &mut traffic)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(calls.get(), 8);
+    let mut buf = [0u8; 4096];
+    let mut from = None;
+    for i in [0, 1, 3, 4, 5, 6] {
+        let (n, peer) = timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from.get_or_insert(peer), &peer);
+        assert_eq!(&buf[..n], &messages[i]);
+    }
+    assert_eq!(
+        target.try_recv(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    #[cfg(feature = "traffic")]
+    {
+        use crate::traffic::outbound_traffic;
+        assert_eq!(outbound_traffic("batch-up-a"), Some((3600, 0)));
+        assert_eq!(outbound_traffic("batch-up-b"), Some((2400, 0)));
+        assert_eq!(outbound_traffic("batch-up-drop"), Some((1200, 0)));
+    }
+}
+
+#[tokio::test]
+async fn tsubasa_udp_reply_batch_accounts_only_accepted_messages_by_tag() {
+    let mut listener = Listener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![User {
+            name: "batch".into(),
+            key: [31; 32].into(),
+        }],
+        Default::default(),
+    )
+    .unwrap();
+    let address = listener.local_addr();
+    let client = Client::connect(address, [31; 32].into(), Default::default())
+        .await
+        .unwrap();
+    let mut peer = client.open_udp("echo.test:53").unwrap();
+    peer.send(b"start").unwrap();
+    let incoming = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let Flow::Udp(mut packets) = incoming.flow else {
+        panic!("expected UDP")
+    };
+    assert_eq!(packets.recv().await.unwrap(), b"start");
+    let mut response = Vec::new();
+    let mut ends = Vec::new();
+    for packet in [
+        b"one".as_slice(),
+        b"",
+        &[0x40; 4096],
+        b"blocked",
+        b"last",
+        b"error",
+        b"after",
+    ] {
+        response.extend_from_slice(packet);
+        ends.push(response.len());
+    }
+    let mut traffic = TrafficContext::new("tsubasa");
+    let calls = Cell::new(0);
+    let result = send_replies(
+        &packets,
+        &response,
+        &ends,
+        &|| {
+            let i = calls.get();
+            calls.set(i + 1);
+            Ok(match i {
+                0..=2 => forward(address, "batch-down-a"),
+                3 => UdpRoute::Blackhole {
+                    tag: "batch-down-drop".into(),
+                },
+                4 => forward(address, "batch-down-b"),
+                5 => return Err(io::ErrorKind::PermissionDenied.into()),
+                _ => panic!("routed past error"),
+            })
+        },
+        &mut traffic,
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(calls.get(), 6);
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(
+            timeout(Duration::from_secs(2), peer.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    got.sort();
+    assert_eq!(got, [Vec::new(), b"last".to_vec(), b"one".to_vec()]);
+    #[cfg(feature = "traffic")]
+    {
+        use crate::traffic::outbound_traffic;
+        assert_eq!(outbound_traffic("batch-down-a"), Some((0, 3)));
+        assert_eq!(outbound_traffic("batch-down-b"), Some((0, 4)));
+        assert_eq!(outbound_traffic("batch-down-drop"), None);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tsubasa_udp_segmentation_falls_back_only_before_acceptance() {
+    use nix::errno::Errno;
+    let mut enabled = true;
+    assert!(segment_result(Ok(2400), 2400, &mut enabled).unwrap());
+    assert_eq!(
+        segment_result(Ok(1200), 2400, &mut enabled)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WriteZero
+    );
+    for err in [Errno::EAGAIN, Errno::EMSGSIZE, Errno::ENOBUFS] {
+        assert!(!segment_result(Err(err), 2400, &mut enabled).unwrap());
+        assert!(enabled);
+    }
+    assert_eq!(
+        segment_result(Err(Errno::ECONNREFUSED), 2400, &mut enabled)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    assert!(!segment_result(Err(Errno::EOPNOTSUPP), 2400, &mut enabled).unwrap());
+    assert!(!enabled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tsubasa_udp_segment_limit_preserves_empty_and_mixed_sizes() {
+    let address = "127.0.0.1:53".parse().unwrap();
+    let mut next = None;
+    for (sizes, expected) in [
+        ([0, 0, 0], 1),
+        ([1200, 1200, 700], 2),
+        ([33000, 33000, 33000], 1),
+    ] {
+        let messages = sizes.map(|len| vec![0; len]);
+        let count = segment_count(
+            &messages,
+            address,
+            &None,
+            &|| Ok(UdpRoute::Forward { address, tag: None }),
+            &mut next,
+        );
+        assert_eq!(count, expected);
+        assert!(next.is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tsubasa_udp_disabled_segmentation_keeps_writes_separate() {
+    use nix::errno::Errno;
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let target = match UdpSocket::bind(bind).await {
+            Ok(socket) => socket,
+            Err(error)
+                if bind.starts_with('[')
+                    && (error.kind() == io::ErrorKind::AddrNotAvailable
+                        || error.raw_os_error()
+                            == Some(Errno::EAFNOSUPPORT as i32)) =>
+            {
+                continue;
+            }
+            Err(error) => panic!("failed to bind {bind}: {error}"),
+        };
+        let address = target.local_addr().unwrap();
+        let mut socket = Upstream::connect(address).await.unwrap();
+        let source = socket.socket.local_addr().unwrap();
+        let mut traffic = TrafficContext::new("tsubasa");
+        for disable in [false, true] {
+            if disable {
+                assert!(
+                    !segment_result(
+                        Err(Errno::ENOPROTOOPT),
+                        2400,
+                        &mut socket.segmentation
+                    )
+                    .unwrap()
+                );
+                assert!(!socket.segmentation);
+            }
+            let mut flow = Some(socket);
+            let messages = [vec![1; 1200], vec![2; 1200], vec![3; 1200]];
+            let calls = Cell::new(0);
+            upload(
+                &mut flow,
+                &messages,
+                &|| {
+                    calls.set(calls.get() + 1);
+                    Ok(forward(address, "udp-disabled-segments"))
+                },
+                &mut traffic,
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.get(), messages.len());
+            let mut buf = [0; 4096];
+            for expected in &messages {
+                let (len, from) =
+                    timeout(Duration::from_secs(1), target.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(source, from);
+                assert_eq!(&buf[..len], expected);
+            }
+            socket = flow.unwrap();
+        }
+    }
+}

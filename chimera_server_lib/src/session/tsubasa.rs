@@ -11,7 +11,6 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::UdpSocket,
     sync::Semaphore,
     task::JoinHandle,
     time::{Instant, timeout},
@@ -27,9 +26,9 @@ use crate::{
     address::NetLocation,
     async_stream::{AsyncPing, AsyncStream},
     config::{Transport, server_config::ServerConfig},
-    outbound::{ResolvedUdpTarget, UdpRoute, UdpRoutingContext},
+    outbound::{ResolvedUdpTarget, UdpRoutingContext},
     runtime::DataPlaneRuntime,
-    traffic::{TrafficContext, record_transfer_ref, register_connection},
+    traffic::{TrafficContext, register_connection},
     util::socket::new_socket2_udp_socket,
 };
 
@@ -182,7 +181,14 @@ async fn forward(
             let result = relay_udp(
                 &mut packets,
                 target,
-                incoming.source,
+                UdpRoutingContext {
+                    inbound_tag: tag,
+                    user: &incoming.user,
+                    source_addr: incoming.source,
+                    protocol: "tsubasa",
+                    policy_identities: &[],
+                    vless_route: 0,
+                },
                 bind,
                 runtime,
                 context,
@@ -202,7 +208,7 @@ async fn forward(
 async fn relay_udp(
     packets: &mut Datagram,
     target: NetLocation,
-    source: SocketAddr,
+    flow: UdpRoutingContext<'_>,
     bind: SocketAddr,
     runtime: DataPlaneRuntime,
     mut traffic: TrafficContext,
@@ -219,100 +225,46 @@ async fn relay_udp(
     )
     .await??;
     let routing = runtime.outbound_routing();
-    let route = target.prepare_route(
-        &routing,
-        UdpRoutingContext {
-            inbound_tag: traffic.inbound_tag.as_deref().unwrap_or_default(),
-            user: traffic.identity.as_deref().unwrap_or_default(),
-            source_addr: source,
-            protocol: "tsubasa",
-            policy_identities: &[],
-            vless_route: 0,
-        },
-        Some(bind),
-    );
+    let route = target.prepare_route(&routing, flow, Some(bind));
     let _guard = register_connection(Some(&traffic));
-    let mut socket: Option<UdpSocket> = None;
-    let mut response = vec![0; 65536];
-    // One timer for the flow. Let the original deadline wake us and
-    // rearm only when activity has extended the idle window.
+    let mut upstream = None;
+    let mut uploads = Vec::with_capacity(udp::BURST);
+    uploads.push(first);
+    let mut response = Vec::with_capacity(udp::RESPONSE_CAPACITY);
+    // Rearm only if activity extended the idle window.
     let idle_check = tokio::time::sleep(idle);
     tokio::pin!(idle_check);
     let mut last_activity = Instant::now();
-    let mut pending = Some(first);
     loop {
-        let data = if let Some(first) = pending.take() {
-            Some(first)
-        } else {
-            tokio::select! {
-                message = packets.recv() => Some(message?),
-                received = async {
-                    match &socket {
-                        Some(s) => s.recv(&mut response).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    // Drain a short burst without rebuilding the select for
-                    // every response. A routing update can take effect between
-                    // packets, and only accepted payloads count as traffic.
-                    let mut len = received?;
-                    const BURST: usize = 8;
-                    for slot in 0..BURST {
-                        if let UdpRoute::Forward { tag, .. } = route()? {
-                            traffic.outbound_tag = tag;
-                            if packets.send_if_fits(&response[..len])? {
-                                record_transfer_ref(Some(&traffic), 0, len as u64);
-                            }
-                        }
-                        if slot + 1 == BURST {
-                            break;
-                        }
-                        let Some(s) = &socket else { break };
-                        match s.try_recv(&mut response) {
-                            Ok(n) => len = n,
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    last_activity = Instant::now();
-                    None
+        if !uploads.is_empty() {
+            udp::upload(&mut upstream, &uploads, &route, &mut traffic).await?;
+            uploads.clear();
+            last_activity = Instant::now();
+        }
+        tokio::select! {
+            received = packets.recv_many(&mut uploads, udp::BURST) => { received?; }
+            received = async {
+                match &upstream {
+                    Some(s) => s.recv(&mut response).await,
+                    None => std::future::pending().await,
                 }
-                _ = &mut idle_check => {
-                    let deadline = last_activity + idle;
-                    if Instant::now() >= deadline {
-                        return Ok(());
-                    }
-                    idle_check.as_mut().reset(deadline);
-                    continue;
+            } => {
+                received?;
+                if let Some(s) = &upstream {
+                    s.reply(&mut response, packets, &route, &mut traffic)?;
                 }
+                last_activity = Instant::now();
             }
-        };
-        let Some(data) = data else { continue };
-        match route()? {
-            UdpRoute::Blackhole { tag } => {
-                traffic.outbound_tag = Some(tag);
-                record_transfer_ref(Some(&traffic), data.len() as u64, 0);
-            }
-            UdpRoute::Forward { address, tag } => {
-                traffic.outbound_tag = tag;
-                let outbound = match &socket {
-                    Some(s) => s,
-                    None => {
-                        let local = if address.is_ipv6() {
-                            SocketAddr::from(([0u16; 8], 0))
-                        } else {
-                            SocketAddr::from(([0u8; 4], 0))
-                        };
-                        let s = UdpSocket::bind(local).await?;
-                        s.connect(address).await?;
-                        socket.insert(s)
-                    }
-                };
-                let len = outbound.send(&data).await?;
-                record_transfer_ref(Some(&traffic), len as u64, 0);
+            _ = &mut idle_check => {
+                let deadline = last_activity + idle;
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
+                idle_check.as_mut().reset(deadline);
             }
         }
-        last_activity = Instant::now();
+        // Ready UDP bursts may complete without Tokio socket awaits.
+        tokio::task::consume_budget().await;
     }
 }
 
@@ -360,6 +312,8 @@ impl AsyncWrite for Relay {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+
+mod udp;
 
 #[cfg(test)]
 mod tests;

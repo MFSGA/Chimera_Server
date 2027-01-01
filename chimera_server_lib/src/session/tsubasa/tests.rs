@@ -1,6 +1,6 @@
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
 };
 use tsubasa_wire::transport::Client;
 
@@ -181,32 +181,34 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         assert_eq!(packets.recv().await.unwrap(), b"answer");
         // Cross a receive turn boundary. A rejected datagram in the middle
         // must neither terminate the flow nor inflate the traffic counters.
-        for i in 0..12u8 {
+        let replies_sent = udp::BURST as u8 + 4;
+        for i in 0..replies_sent {
             if i == 4 {
                 udp.send_to(&[0x40; 4096], source).await.unwrap();
             }
             udp.send_to(&[i], source).await.unwrap();
         }
         let mut replies = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..replies_sent {
             let reply = packets.recv().await.unwrap();
             assert_eq!(reply.len(), 1);
             replies.push(reply[0]);
         }
         replies.sort_unstable();
-        assert_eq!(replies, (0..12).collect::<Vec<_>>());
+        assert_eq!(replies, (0..replies_sent).collect::<Vec<_>>());
         #[cfg(feature = "traffic")]
         {
             use crate::traffic::{inbound_traffic, outbound_traffic, user_traffic};
             // The receiving task can run between socket send and accounting.
             // Wait for publication, then require exact, single-count totals.
+            let expected_down = 14 + u64::from(replies_sent);
             let counters = || [user_traffic(USER), inbound_traffic(TAG), outbound_traffic(DIRECT)];
             timeout(Duration::from_secs(2), async {
-                while counters().iter().any(|n| n.is_none_or(|(up, down)| up < 11 || down < 26)) {
+                while counters().iter().any(|n| n.is_none_or(|(up, down)| up < 11 || down < expected_down)) {
                     tokio::task::yield_now().await;
                 }
             }).await.expect("Tsubasa accounting did not catch up");
-            assert_eq!(counters(), [Some((11, 26)); 3]);
+            assert_eq!(counters(), [Some((11, expected_down)); 3]);
         }
 
         // Publish a new route while the same UDP flow and socket remain open.

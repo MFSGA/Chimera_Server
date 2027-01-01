@@ -1,0 +1,265 @@
+//! Bounded UDP bursts for one authenticated flow and one resolved target.
+//! Never wait to fill a batch. Policy and accounting remain per message.
+
+use std::{io, net::SocketAddr};
+use tokio::net::UdpSocket;
+use tsubasa_wire::transport::Datagram;
+
+use crate::{
+    outbound::UdpRoute,
+    traffic::{TrafficContext, record_transfer_ref},
+};
+
+pub(super) const BURST: usize = 16;
+const FULL_DATAGRAM: usize = 65_536;
+pub(super) const RESPONSE_CAPACITY: usize = FULL_DATAGRAM + (BURST - 1) * 2048;
+
+pub(super) struct Upstream {
+    socket: UdpSocket,
+    #[cfg(target_os = "linux")]
+    segmentation: bool,
+}
+
+impl Upstream {
+    async fn connect(address: SocketAddr) -> io::Result<Self> {
+        let local = if address.is_ipv6() {
+            SocketAddr::from(([0u16; 8], 0))
+        } else {
+            SocketAddr::from(([0u8; 4], 0))
+        };
+        let socket = UdpSocket::bind(local).await?;
+        socket.connect(address).await?;
+        Ok(Self {
+            socket,
+            #[cfg(target_os = "linux")]
+            segmentation: true,
+        })
+    }
+
+    pub(super) async fn recv(&self, response: &mut Vec<u8>) -> io::Result<()> {
+        response.clear();
+        self.socket.recv_buf(response).await?;
+        Ok(())
+    }
+
+    // Retain the first reply and append only while there is room for a
+    // full datagram. A zero-length read is a real message, not EOF.
+    pub(super) fn reply(
+        &self,
+        response: &mut Vec<u8>,
+        packets: &Datagram,
+        route: &impl Fn() -> io::Result<UdpRoute>,
+        traffic: &mut TrafficContext,
+    ) -> io::Result<()> {
+        let mut ends = [0; BURST];
+        ends[0] = response.len();
+        let mut count = 1;
+        let mut failure = None;
+        while count < BURST && response.capacity() - response.len() >= FULL_DATAGRAM
+        {
+            match self.socket.try_recv_buf(response) {
+                Ok(_) => {
+                    ends[count] = response.len();
+                    count += 1;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        if count == 1 {
+            if let UdpRoute::Forward { tag, .. } = route()?
+                && packets.send_if_fits(response)?
+            {
+                traffic.outbound_tag = tag;
+                record_transfer_ref(Some(traffic), 0, response.len() as u64);
+            }
+        } else {
+            send_replies(packets, response, &ends[..count], route, traffic)?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+fn send_replies(
+    packets: &Datagram,
+    response: &[u8],
+    ends: &[usize],
+    route: &impl Fn() -> io::Result<UdpRoute>,
+    traffic: &mut TrafficContext,
+) -> io::Result<()> {
+    let mut ready: [&[u8]; BURST] = [&[]; BURST];
+    let mut tags = [const { None }; BURST];
+    let mut accepted = [false; BURST];
+    let mut count = 0;
+    let mut start = 0;
+    let mut failure = None;
+    for &end in ends {
+        match route() {
+            Ok(UdpRoute::Forward { tag, .. }) => {
+                ready[count] = &response[start..end];
+                tags[count] = tag;
+                count += 1;
+            }
+            Ok(UdpRoute::Blackhole { .. }) => {}
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+        start = end;
+    }
+    // A terminal write can follow an accepted prefix. Charge that prefix
+    // once, excluding size rejections, before propagating either error.
+    let result = packets.send_batch_tracked(&ready[..count], &mut accepted[..count]);
+    for i in 0..count {
+        if accepted[i] {
+            traffic.outbound_tag = tags[i].take();
+            record_transfer_ref(Some(traffic), 0, ready[i].len() as u64);
+        }
+    }
+    result?;
+    failure.map_or(Ok(()), Err)
+}
+
+pub(super) async fn upload(
+    upstream: &mut Option<Upstream>,
+    mut messages: &[Vec<u8>],
+    route: &impl Fn() -> io::Result<UdpRoute>,
+    traffic: &mut TrafficContext,
+) -> io::Result<()> {
+    // Looking at the next datagram may reveal a policy change. Keep its
+    // decision for that datagram alone so observers see one event per input.
+    let mut next: Option<io::Result<UdpRoute>> = None;
+    while let Some(first) = messages.first() {
+        match next.take().unwrap_or_else(route)? {
+            UdpRoute::Blackhole { tag } => {
+                traffic.outbound_tag = Some(tag);
+                record_transfer_ref(Some(traffic), first.len() as u64, 0);
+                messages = &messages[1..];
+            }
+            UdpRoute::Forward { address, tag } => {
+                traffic.outbound_tag = tag;
+                let outbound = match upstream {
+                    Some(s) => s,
+                    None => upstream.insert(Upstream::connect(address).await?),
+                };
+                #[cfg(target_os = "linux")]
+                let count = if outbound.segmentation && messages.len() > 1 {
+                    segment_count(
+                        messages,
+                        address,
+                        &traffic.outbound_tag,
+                        route,
+                        &mut next,
+                    )
+                } else {
+                    1
+                };
+                #[cfg(not(target_os = "linux"))]
+                let count = 1;
+                let (run, rest) = messages.split_at(count);
+                #[cfg(target_os = "linux")]
+                if count > 1 && outbound.try_segmented(run)? {
+                    for message in run {
+                        record_transfer_ref(Some(traffic), message.len() as u64, 0);
+                    }
+                    messages = rest;
+                    continue;
+                }
+                for message in run {
+                    let len = outbound.socket.send(message).await?;
+                    record_transfer_ref(Some(traffic), len as u64, 0);
+                }
+                messages = rest;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn segment_count(
+    messages: &[Vec<u8>],
+    address: SocketAddr,
+    tag: &Option<String>,
+    route: &impl Fn() -> io::Result<UdpRoute>,
+    next: &mut Option<io::Result<UdpRoute>>,
+) -> usize {
+    // No zero-sized segment or oversized aggregate. Restrict a run to
+    // equal payload sizes and one outbound for exact byte attribution.
+    let size = messages[0].len();
+    let mut count = 1;
+    if size == 0 {
+        return count;
+    }
+    for message in &messages[1..] {
+        if message.len() != size || (count + 1) * size > 65_507 {
+            break;
+        }
+        let decision = route();
+        if !matches!(&decision, Ok(UdpRoute::Forward { address: addr, tag: t }) if *addr == address && t == tag)
+        {
+            *next = Some(decision);
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+#[cfg(target_os = "linux")]
+impl Upstream {
+    fn try_segmented(&mut self, run: &[Vec<u8>]) -> io::Result<bool> {
+        use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+        use std::{io::IoSlice, os::fd::AsRawFd};
+        let mut slices = [IoSlice::new(&[]); BURST];
+        for (dst, message) in slices.iter_mut().zip(run) {
+            *dst = IoSlice::new(message);
+        }
+        let stride = run[0].len() as u16;
+        let result = sendmsg::<()>(
+            self.socket.as_raw_fd(),
+            &slices[..run.len()],
+            &[ControlMessage::UdpGsoSegments(&stride)],
+            MsgFlags::MSG_DONTWAIT,
+            None,
+        );
+        segment_result(
+            result,
+            run.len() * usize::from(stride),
+            &mut self.segmentation,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn segment_result(
+    result: nix::Result<usize>,
+    expected: usize,
+    enabled: &mut bool,
+) -> io::Result<bool> {
+    use nix::errno::Errno;
+    match result {
+        Ok(n) if n == expected => Ok(true),
+        // A UDP write is atomic. Never replay an unexpected short write.
+        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+        Err(Errno::EAGAIN | Errno::EMSGSIZE | Errno::ENOBUFS) => Ok(false),
+        Err(
+            Errno::EIO
+            | Errno::EINVAL
+            | Errno::ENOPROTOOPT
+            | Errno::EOPNOTSUPP
+            | Errno::ENOSYS,
+        ) => {
+            *enabled = false;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests;
