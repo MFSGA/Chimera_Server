@@ -115,6 +115,8 @@ async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
     );
 }
 
+mod writes;
+
 #[tokio::test]
 async fn tsubasa_udp_upload_observes_each_decision_and_keeps_boundaries() {
     let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -369,18 +371,31 @@ fn tsubasa_udp_segment_limit_preserves_empty_and_mixed_sizes() {
     let mut next = None;
     for (sizes, expected) in [
         ([0, 0, 0], 1),
-        ([1200, 1200, 700], 2),
+        ([1200, 1200, 700], 3),
+        ([1200, 700, 700], 2),
+        ([1200, 700, 1200], 2),
+        ([1200, 700, 0], 2),
+        ([1200, 1, 1], 2),
+        ([1200, 0, 1200], 1),
+        ([700, 1200, 1200], 1),
+        ([33000, 32507, 1], 2),
+        ([33000, 32508, 1], 1),
         ([33000, 33000, 33000], 1),
     ] {
         let messages = sizes.map(|len| vec![0; len]);
+        let lookups = Cell::new(0);
         let count = segment_count(
             &messages,
             address,
             &None,
-            &|| Ok(UdpRoute::Forward { address, tag: None }),
+            &|| {
+                lookups.set(lookups.get() + 1);
+                Ok(UdpRoute::Forward { address, tag: None })
+            },
             &mut next,
         );
         assert_eq!(count, expected);
+        assert_eq!(lookups.get(), expected - 1);
         assert!(next.is_none());
     }
 }
@@ -419,7 +434,7 @@ async fn tsubasa_udp_disabled_segmentation_keeps_writes_separate() {
                 assert!(!socket.segmentation);
             }
             let mut flow = Some(socket);
-            let messages = [vec![1; 1200], vec![2; 1200], vec![3; 1200]];
+            let messages = [vec![1; 1200], vec![2; 1200], vec![3; 117]];
             let calls = Cell::new(0);
             upload(
                 &mut flow,

@@ -2,7 +2,7 @@
 
 Use this optional Chimera extension to receive TCP and UDP flows on a
 single authenticated UDP listener. The wire protocol follows the
-[upstream Go relay](https://github.com/AFK-in-RL/tsubasa/tree/e06cc89237427763668f77b8517386c28983a465).
+[upstream Go relay](https://github.com/AFK-in-RL/tsubasa/tree/f0c19946f2ce6b158b6e3947b3864690c0090113).
 For a local test use a Streams client. The stand-alone `tsubasa-client`
 command relays fixed-target UDP in a separate application mode.
 
@@ -87,12 +87,14 @@ a full batch. If both directions are ready, it gives the next turn to the
 other direction. A sole ready direction continues immediately. The idle
 timer is checked first, even when traffic is continuous.
 
-Linux can send equal-sized messages with the same destination
-and outbound tag in one `UDP_SEGMENT` write. Unsupported sockets and other
-platforms use individual writes. Each decision applies to one queued
-message. If segmentation fails, a fallback send keeps that decision even
-if policy changes while the socket is blocked. The relay never retries a
-short write.
+On Linux, uploads to the same destination and outbound tag can share
+one `UDP_SEGMENT` write. Messages in a write have equal lengths except
+that the final message may be shorter. Empty messages always use their
+own write. The relay checks the total byte count without padding the
+last message. Unsupported sockets and other platforms use individual
+writes. Each decision applies to one queued message. If segmentation
+fails, a fallback send keeps that decision even if policy changes while
+the socket is blocked. The relay never retries a short write.
 
 On Linux, single replies from separate flows on one authenticated
 session can share a socket write in packet mode. When the session tracks

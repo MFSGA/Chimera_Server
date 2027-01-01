@@ -237,15 +237,16 @@ fn segment_count(
     route: &impl Fn() -> io::Result<UdpRoute>,
     next: &mut Option<io::Result<UdpRoute>>,
 ) -> usize {
-    // No zero-sized segment or oversized aggregate. Restrict a run to
-    // equal payload sizes and one outbound for exact byte attribution.
+    // UDP_SEGMENT uses the first length as its stride. A shorter
+    // nonempty datagram can only end a run. Empty sends stay separate.
     let size = messages[0].len();
     let mut count = 1;
     if size == 0 {
         return count;
     }
     for message in &messages[1..] {
-        if message.len() != size || (count + 1) * size > 65_507 {
+        let len = message.len();
+        if len == 0 || len > size || count * size + len > 65_507 {
             break;
         }
         let decision = route();
@@ -255,6 +256,9 @@ fn segment_count(
             break;
         }
         count += 1;
+        if len < size {
+            break;
+        }
     }
     count
 }
@@ -265,7 +269,9 @@ impl Upstream {
         use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
         use std::{io::IoSlice, os::fd::AsRawFd};
         let mut slices = [IoSlice::new(&[]); BURST];
+        let mut total = 0;
         for (dst, message) in slices.iter_mut().zip(run) {
+            total += message.len();
             *dst = IoSlice::new(message);
         }
         let stride = run[0].len() as u16;
@@ -276,11 +282,7 @@ impl Upstream {
             MsgFlags::MSG_DONTWAIT,
             None,
         );
-        segment_result(
-            result,
-            run.len() * usize::from(stride),
-            &mut self.segmentation,
-        )
+        segment_result(result, total, &mut self.segmentation)
     }
 }
 
