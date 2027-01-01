@@ -294,6 +294,7 @@ async fn check_shared_replies(
         let mut first = vec![1; len_a];
         let mut second = vec![2; len_b];
         let mut third = vec![3; len_b];
+        let buffers = [first.as_ptr(), second.as_ptr(), third.as_ptr()];
         let route_a = || Ok(forward(address, tag_a));
         let route_b = || Ok(forward(address, tag_b));
         let route_c = || Ok(forward(address, "shared-down-cancel"));
@@ -316,6 +317,10 @@ async fn check_shared_replies(
         // The second flow flushed both allowed packets. Stop the first
         // task before it can poll its receipt.
         drop(sent);
+        // Cancellation on either side of dispatch must leave the original
+        // socket buffers reusable. A cancelled packet is never mutated.
+        assert_eq!(buffers, [first.as_ptr(), second.as_ptr(), third.as_ptr()]);
+        assert_eq!(third, vec![3; len_b]);
         for (i, (peer, flow, _)) in flows.iter_mut().enumerate() {
             flow.send(b"end").unwrap();
             match i {

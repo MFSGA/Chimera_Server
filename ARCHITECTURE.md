@@ -208,7 +208,7 @@ stateDiagram-v2
 
 ## 8. 身份、策略、分发与统计
 
-- 可选的 [Tsubasa Streams](docs/tsubasa.md) 使用独立的原生 UDP 监听器。Rust 传输库负责静态凭据认证、会话和流的复用。`session/tsubasa.rs` 持有监听器和取消信号，通过现有任务跟踪器管理逻辑流。TCP 复用 `TcpForward`，UDP 按固定目标复用解析结果，逐包执行路由和 Freedom 授权。`session/tsubasa/udp.rs` 负责限量批处理和 Linux UDP 分段，按每条报文的处理结果计费。Linux 回环测试覆盖双向半关闭、分段回退、单次计费、路由变更和监听器回收。
+- 可选的 [Tsubasa Streams](docs/tsubasa.md) 使用独立的原生 UDP 监听器。Rust 传输库负责静态凭据认证、会话和流的复用。`session/tsubasa.rs` 持有监听器和取消信号，通过现有任务跟踪器管理逻辑流。TCP 复用 `TcpForward`，UDP 按固定目标复用解析结果，逐包执行路由和 Freedom 授权。`session/tsubasa/udp.rs` 负责限量批处理和 Linux UDP 分段，按每条报文的处理结果计费。可跨流合并的单条回复将接收缓冲临时交给传输队列，省去排队时的一次载荷复制。流独占的回执在发送或取消后复用，归还缓冲后才在锁外计量。Linux 回环测试覆盖缓冲归还、取消前后计量、双向半关闭、分段回退、单次计费、路由变更和监听器回收。
 - VLESS 文件配置和 HandlerService 共用 `config/server_config/vless_inbound.rs` 的入站用户编译与传输校验。协议适配器保留各自缺省值语义。动态更新在同一代入站配置下取得用户存储和 Vision 能力，验证候选成功后才发布。握手继续读取已编译快照。
 - HY2 与 TUIC 负责分片和会话生命周期，`outbound/routing/udp.rs` 持有一次解析所得的目标集合。完整数据报按当时的用户策略、路由与 Freedom 规则检查该集合。只有放行结果携带可发送地址，拒绝只按黑洞计量，不创建响应映射。会话可缓存解析结果，不能缓存上次的授权结论。域名路由保留解析来源标记，发包不做第二次解析。
 

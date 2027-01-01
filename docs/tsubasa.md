@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/f455a7d75b728ee90369e73bf44998d0f5df150f/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -100,7 +100,11 @@ On Linux, single replies from separate flows on one authenticated
 session can share a socket write in packet mode. When the session tracks
 four or more flows, the sender can yield once and group up to 16 ready
 replies of at most 1,200 bytes each. There is no timer or minimum batch
-size. On a single path, Linux can send up to eight equal-sized reply
+size. The relay lends the flow's receive buffer to the queue until
+the send completes or the task is cancelled. The transport reuses a
+receipt per active sender and returns the buffer before accounting.
+Framing still writes the payload into a separate packet buffer.
+On a single path, Linux can send up to eight equal-sized reply
 data frames of 128 to 999 bytes on the wire in one segmentation request.
 Each reply keeps its flow ID, routing decision and accounting tag.
 Cancelling a queued reply removes it. If another task already sent it,
@@ -130,8 +134,8 @@ The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/f455a7d75b728ee90369e73bf44998d0f5df150f/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/f455a7d75b728ee90369e73bf44998d0f5df150f/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/03145b2201ae906e3ffb8554c26d8730fc8fc71f/NOTICE).
 
 The native settings schema is copied from the same transport revision.
 See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).

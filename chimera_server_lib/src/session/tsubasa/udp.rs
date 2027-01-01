@@ -118,10 +118,11 @@ impl Upstream {
             if let UdpRoute::Forward { tag, .. } = route()? {
                 // Another flow may dispatch this packet before we resume.
                 // Account on acceptance even if this task is then cancelled.
+                let bytes = response.len() as u64;
                 packets
-                    .send_coalesced_if_fits(response, || {
+                    .send_coalesced_buffer_if_fits(response, || {
                         traffic.outbound_tag = tag;
-                        record_transfer_ref(Some(traffic), 0, response.len() as u64);
+                        record_transfer_ref(Some(traffic), 0, bytes);
                     })
                     .await?;
             }
