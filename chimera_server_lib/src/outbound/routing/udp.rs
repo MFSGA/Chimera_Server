@@ -97,12 +97,16 @@ impl ResolvedUdpTarget {
                 ..Default::default()
             },
         );
+        // Only the audit label is fixed. User policy and the outbound
+        // publication must still be read on each datagram.
+        let target_summary = super::routing_target_summary(&input);
         move || {
             let action = select_direct_outbound_with_policy_identities(
                 runtime,
                 &input,
                 "udp",
                 context.policy_identities,
+                &target_summary,
             )?;
             Ok(match action {
                 DirectOutboundAction::Blackhole { tag } => {

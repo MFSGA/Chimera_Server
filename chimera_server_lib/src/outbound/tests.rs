@@ -5551,6 +5551,89 @@ fn udp_firewall_outbound(settings: serde_json::Value) -> OutboundSummary {
     compile_static_outbound(&item).unwrap()
 }
 
+#[cfg(feature = "freedom-firewall")]
+#[tokio::test]
+async fn prepared_udp_route_reads_current_outbound_and_reports_each_selection() {
+    use super::routing::udp::{ResolvedUdpTarget, UdpRoute};
+    let address = "127.0.0.1:5353".parse::<SocketAddr>().unwrap();
+    let resolver: Arc<dyn Resolver> = Arc::new(CountingResolver::new(Vec::new()));
+    let allow = freedom_outbound_allow_loopback("direct");
+    let deny = freedom_outbound_with_final_rules(
+        "direct",
+        serde_json::json!([{"action":"block"}]),
+    );
+    let runtime = RuntimeState::new(
+        Vec::new(),
+        vec![allow.clone(), outbound("drop", "blackhole")],
+    );
+    let routing = runtime.data_plane().outbound_routing();
+    let target = ResolvedUdpTarget::resolve(
+        &resolver,
+        NetLocation::from_ip_addr(address.ip(), address.port()),
+        &routing,
+    )
+    .await
+    .unwrap();
+    let route = target.prepare_route(&routing, direct_udp_context("tsubasa"), None);
+    let forward = UdpRoute::Forward {
+        address,
+        tag: Some("direct".into()),
+    };
+    assert_eq!(route().unwrap(), forward);
+    let mut events = runtime.subscribe_routing_events();
+    assert!(events.try_recv().is_err());
+    assert_eq!(route().unwrap(), forward);
+    let default = events.try_recv().unwrap();
+    assert_eq!(default.input.protocol, "tsubasa");
+    assert_eq!(default.input.target_port, 5353);
+    assert_eq!(default.route.outbound_tag, "direct");
+
+    // Change both the position and the policy of a same-tag outbound.
+    runtime.remove_outbound("direct").unwrap();
+    assert!(route().is_err());
+    runtime.add_outbound(deny).unwrap();
+    assert_eq!(
+        route().unwrap(),
+        UdpRoute::Blackhole {
+            tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.into(),
+        }
+    );
+    assert_eq!(events.try_recv().unwrap().route.outbound_tag, "direct");
+    runtime.replace_routing(
+        RoutingState::from_config(Some(&RoutingConfig {
+            rules: vec![RuleConfig {
+                inbound_tag: vec!["quic-in".into()],
+                outbound_tag: Some("drop".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .unwrap(),
+    );
+    assert_eq!(route().unwrap(), UdpRoute::Blackhole { tag: "drop".into() });
+    let matched = events.try_recv().unwrap();
+    assert_eq!(matched.input.user, "test");
+    assert_eq!(matched.route.outbound_tag, "drop");
+    assert!(events.try_recv().is_err());
+    drop(events);
+    runtime.replace_routing(RoutingState::default());
+    runtime.remove_outbound("direct").unwrap();
+    runtime.add_outbound(allow).unwrap();
+    assert_eq!(route().unwrap(), forward);
+}
+
+#[test]
+fn prepared_udp_route_rejects_malformed_published_freedom_settings() {
+    let mut bad = freedom_outbound("broken", 0);
+    bad.proxy_settings_value = Some(vec![0xff]);
+    let routing = RuntimeState::new(Vec::new(), vec![bad])
+        .data_plane()
+        .outbound_routing();
+    let error = select_direct_outbound(&routing, &RoutingInput::default(), "udp")
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
 #[cfg(all(feature = "freedom-firewall", feature = "freedom-default-policy"))]
 #[tokio::test]
 async fn quic_udp_cached_dns_checks_all_candidates_and_current_rules_per_datagram() {
