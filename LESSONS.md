@@ -13,6 +13,7 @@
 
 | ID | 日期 | 模块 | 问题 | 状态 | 证据 |
 | --- | --- | --- | --- | --- | --- |
+| LESSON-20270101-001 | 2027-01-01 | 精简特性测试 | 测试输入在到达目标断言前就被拒绝 | 本地回归通过 | `1c8b525`，见下方两组库测试 |
 | LESSON-20261230-001 | 2026-12-30 | Lifecycle | 共用地址导致无关用户断线 | 本地验证通过 | `e56992e`，见受管会话回归 |
 | LESSON-20261229-001 | 2026-12-29 | Python 压测 | 截断回包被计为完整下载 | 本地回归通过 | `6c154a57`，见下方复现及 `bench/test_proxy_io.py` |
 | LESSON-20261228-001 | 2026-12-28 | XHTTP / TCP | 上传 EOF 导致活跃下行被截断 | 本地回环验证通过 | `6c154a57` 与 Go Xray 26.12.22 对照 |
@@ -656,3 +657,9 @@
 - 文件缺省、null 和空字符串均解析为匿名出口。允许多个匿名项，不允许按空标签查找和删除。保持具名标签的唯一性，以及匿名出口上的入站与用户计费。默认出口按选定位置保留。
 - 直接构造的 gRPC 请求省略了发送配置，未覆盖真实 `xray api ado`。两个版本都携带有类型的空 SenderConfig，修复前普通新增请求被拒。接受该默认值，验证列表先返回匿名项及默认发送设置，拒绝未实现的非空发送参数。
 - 指定 `XRAY_BIN` 并运行 `cargo test --locked -p chimera_server_app --all-features --test grpc_xray_compat_e2e -- --include-ignored --test-threads=1 vless_untagged_default`。真实连接上验证 Reverse 注册和撤销、已有连接及新建连接回显、重复匿名添加和错误删除。
+
+### LESSON-20270101-001 精简特性测试应先通过无关的输入校验
+
+- 2027-01-01 在 Linux 复测 `1c8b525`。仅启用 Tsubasa 和流量统计时，配置脱敏用例用了未编译的 VLESS，解析在协议名处停止。增加 VLESS 后，未编译 mKCP 的调度用例给 VLESS 配置了端口 0，构造监听计划时就失败。两项都没有检查到预期行为。
+- 配置用例使用各特性组合都能识别的 XHTTP。监听计划用例指定有效的非零端口，仍要求在绑定前拒绝未编译的传输。保留原有脱敏和拒绝断言，不改运行时校验。
+- 回归运行 `cargo test --locked -p chimera_server_lib --no-default-features --features tsubasa,traffic --lib`，再将特性改为 `tsubasa,traffic,vless` 复测。两组均通过，未将忽略项计入通过数。

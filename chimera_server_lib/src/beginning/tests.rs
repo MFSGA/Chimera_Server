@@ -238,7 +238,7 @@ async fn directly_constructed_mkcp_transport_fails_closed_when_uncompiled() {
 async fn uncompiled_mkcp_is_rejected_before_xhttp_listener_dispatch() {
     let inbound: crate::config::def::InboudItem = serde_json::from_value(
         serde_json::json!({
-            "listen": "127.0.0.1", "port": 0,
+            "listen": "127.0.0.1", "port": 14443,
             "protocol": "vless", "tag": "mkcp-xhttp-conflict",
             "settings": {"clients": [{"id": "3ac9b383-75a1-431c-8184-106c80eb2273"}], "decryption": "none"},
             "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/xhttp"}}
