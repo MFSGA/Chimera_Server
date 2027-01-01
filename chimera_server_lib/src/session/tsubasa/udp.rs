@@ -44,10 +44,10 @@ impl Upstream {
 
     // Retain the first reply and append only while there is room for a
     // full datagram. A zero-length read is a real message, not EOF.
-    pub(super) fn reply(
+    pub(super) async fn reply(
         &self,
         response: &mut Vec<u8>,
-        packets: &Datagram,
+        packets: &mut Datagram,
         route: &impl Fn() -> io::Result<UdpRoute>,
         traffic: &mut TrafficContext,
     ) -> io::Result<()> {
@@ -70,11 +70,15 @@ impl Upstream {
             }
         }
         if count == 1 {
-            if let UdpRoute::Forward { tag, .. } = route()?
-                && packets.send_if_fits(response)?
-            {
-                traffic.outbound_tag = tag;
-                record_transfer_ref(Some(traffic), 0, response.len() as u64);
+            if let UdpRoute::Forward { tag, .. } = route()? {
+                // Another flow may dispatch this packet before we resume.
+                // Account on acceptance even if this task is then cancelled.
+                packets
+                    .send_coalesced_if_fits(response, || {
+                        traffic.outbound_tag = tag;
+                        record_transfer_ref(Some(traffic), 0, response.len() as u64);
+                    })
+                    .await?;
             }
         } else {
             send_replies(packets, response, &ends[..count], route, traffic)?;

@@ -143,6 +143,86 @@ async fn tsubasa_udp_reply_batch_accounts_only_accepted_messages_by_tag() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tsubasa_udp_shared_replies_keep_each_flow_and_charge_only_after_dispatch() {
+    use std::task::{Context, Waker};
+
+    timeout(Duration::from_secs(5), async {
+        let mut listener = Listener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![User {
+                name: "shared".into(),
+                key: [23; 32].into(),
+            }],
+            Default::default(),
+        )
+        .unwrap();
+        let address = listener.local_addr();
+        let client = Client::connect(address, [23; 32].into(), Default::default())
+            .await
+            .unwrap();
+        let mut flows = Vec::new();
+        for i in 0..4u8 {
+            let peer = client.open_udp("echo.test:53").unwrap();
+            peer.send(&[i]).unwrap();
+            let Flow::Udp(mut flow) = listener.accept().await.unwrap().flow else {
+                panic!("expected UDP")
+            };
+            assert_eq!(flow.recv().await.unwrap(), [i]);
+            flows.push((peer, flow, TrafficContext::new("tsubasa")));
+        }
+        let [(_, a, ta), (_, b, tb), (_, c, tc), (_, d, td)] = &mut flows[..] else {
+            unreachable!()
+        };
+        let upstream = Upstream::connect(address).await.unwrap();
+        let mut first = vec![1; 1200];
+        let mut second = vec![2; 1100];
+        let mut third = vec![3; 1100];
+        let route_a = || Ok(forward(address, "shared-down-a"));
+        let route_b = || Ok(forward(address, "shared-down-b"));
+        let route_c = || Ok(forward(address, "shared-down-cancel"));
+        let mut sent = Box::pin(upstream.reply(&mut first, a, &route_a, ta));
+        let mut cancelled = Box::pin(upstream.reply(&mut third, c, &route_c, tc));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sent.as_mut().poll(&mut cx).is_pending());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        drop(cancelled);
+        let deny = || {
+            Ok(UdpRoute::Blackhole {
+                tag: "shared-down-drop".into(),
+            })
+        };
+        upstream
+            .reply(&mut vec![4; 32], d, &deny, td)
+            .await
+            .unwrap();
+        upstream.reply(&mut second, b, &route_b, tb).await.unwrap();
+        // The second flow flushed both allowed packets. Stop the first
+        // task before it can poll its receipt.
+        drop(sent);
+        for (i, (peer, flow, _)) in flows.iter_mut().enumerate() {
+            flow.send(b"end").unwrap();
+            match i {
+                0 => assert_eq!(peer.recv().await.unwrap(), first),
+                1 => assert_eq!(peer.recv().await.unwrap(), second),
+                _ => {}
+            }
+            assert_eq!(peer.recv().await.unwrap(), b"end");
+        }
+        #[cfg(feature = "traffic")]
+        {
+            use crate::traffic::outbound_traffic;
+            assert_eq!(outbound_traffic("shared-down-a"), Some((0, 1200)));
+            assert_eq!(outbound_traffic("shared-down-b"), Some((0, 1100)));
+            assert_eq!(outbound_traffic("shared-down-cancel"), None);
+            assert_eq!(outbound_traffic("shared-down-drop"), None);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn tsubasa_udp_segmentation_falls_back_only_before_acceptance() {
     use nix::errno::Errno;

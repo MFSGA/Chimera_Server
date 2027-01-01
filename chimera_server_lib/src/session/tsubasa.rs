@@ -251,7 +251,7 @@ async fn relay_udp(
             } => {
                 received?;
                 if let Some(s) = &upstream {
-                    s.reply(&mut response, packets, &route, &mut traffic)?;
+                    s.reply(&mut response, packets, &route, &mut traffic).await?;
                 }
                 last_activity = Instant::now();
             }

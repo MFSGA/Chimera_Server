@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/6dc530fd5c759c6ba203d30ea626348c0baea364/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -55,6 +55,21 @@ Freedom rules on every send and reply. Rules on the bound IP and port
 apply to both transports. UDP supports direct Freedom and Blackhole
 decisions. A connected socket filters unsolicited senders.
 
+On Linux with UDP GRO, the listener can read up to eight groups per
+system call. It preserves each sender and each datagram boundary. After
+32 wire packets, it finishes the current group and defers any remaining
+groups to the next turn. If the kernel rejects batch reads, the listener
+continues with single reads. Other platforms use single reads.
+
+When a writer holds the session lock, the listener can defer up to 32
+wire packets for that peer within a receive turn. It processes them in
+arrival order before checking for expiry or replacing the session.
+A turn that wakes eight or more UDP readers yields to other tasks.
+
+Each UDP flow has a separate receive queue. It holds up to 64 messages
+and drops the oldest on overflow. A clean end drains the queue.
+Resetting the flow or closing its session stops delivery immediately.
+
 The relay processes up to 16 ready messages per turn without waiting for
 a full batch. Linux can send equal-sized messages with the same destination
 and outbound tag in one `UDP_SEGMENT` write. Unsupported sockets and other
@@ -62,6 +77,16 @@ platforms use individual writes. Each decision applies to one queued
 message. If segmentation fails, a fallback send keeps that decision even
 if policy changes while the socket is blocked. The relay never retries a
 short write.
+
+On Linux, single replies from separate flows on one authenticated
+session can share a socket write in packet mode. When the session tracks
+four or more flows, the sender can yield once and group up to 16 ready
+replies of at most 1,200 bytes each. There is no timer or minimum batch
+size. Each reply keeps its flow ID, routing decision and accounting tag.
+Cancelling a queued reply removes it. If another task already sent it,
+cancellation still records the accepted bytes. A failed socket write
+during individual fallback affects only the flow that owns that packet.
+
 Each successful send is counted once under its own outbound tag. Downstream
 counters measure local transport acceptance. A path MTU signal can still
 prevent delivery. A reply exceeding the protocol size limit is skipped
@@ -85,8 +110,8 @@ The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/0965b8a480e4fd2a18d2d22ab055ab4f71419e0e/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/6dc530fd5c759c6ba203d30ea626348c0baea364/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/6dc530fd5c759c6ba203d30ea626348c0baea364/NOTICE).
 
 The native settings schema is copied from the same transport revision.
 See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).
