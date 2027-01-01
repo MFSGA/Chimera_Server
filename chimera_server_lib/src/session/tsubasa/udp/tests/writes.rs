@@ -14,6 +14,9 @@ async fn pair() -> (UdpSocket, Upstream) {
         &4096,
     )
     .unwrap();
+    #[cfg(target_os = "linux")]
+    connected.socket.writable().await.unwrap().retain_ready();
+    #[cfg(not(target_os = "linux"))]
     connected.socket.writable().await.unwrap();
     (target, connected)
 }
@@ -22,6 +25,9 @@ async fn pair() -> (UdpSocket, Upstream) {
 async fn tsubasa_udp_individual_sends_preserve_decisions_under_backpressure() {
     let (target, connected) = pair().await;
     let address = target.local_addr().unwrap();
+    #[cfg(target_os = "linux")]
+    let source = connected.socket.get_ref().local_addr().unwrap();
+    #[cfg(not(target_os = "linux"))]
     let source = connected.socket.local_addr().unwrap();
     let mut upstream = Some(connected);
     let mut traffic = TrafficContext::new("tsubasa");

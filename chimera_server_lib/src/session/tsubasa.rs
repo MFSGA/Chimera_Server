@@ -67,6 +67,7 @@ pub(crate) async fn start(
         Listener::prepare(socket.into(), users, link)?;
     let tag: Arc<str> = config.tag.as_str().into();
     Ok(tokio::spawn(async move {
+        let probes = udp::Batch::default();
         let permits = Arc::new(Semaphore::new(MAX_FLOWS));
         let cancel = CancellationToken::new();
         let _owner = cancel.clone().drop_guard();
@@ -99,6 +100,7 @@ pub(crate) async fn start(
                     continue;
                 };
                 let child = cancel.clone();
+                let probes = probes.clone();
                 let rt = runtime.clone();
                 let tag = tag.clone();
                 if !runtime.spawn_inbound_connection(async move {
@@ -106,7 +108,7 @@ pub(crate) async fn start(
                     tokio::select! {
                         biased;
                         _ = child.cancelled() => {}
-                        result = forward(incoming, &tag, rt, bind) => {
+                        result = forward(incoming, &tag, rt, bind, probes) => {
                             if let Err(e) = result {
                                 tracing::debug!(inbound = %tag, kind = ?e.kind(), "Tsubasa flow stopped");
                             }
@@ -154,6 +156,7 @@ async fn forward(
     tag: &str,
     runtime: DataPlaneRuntime,
     bind: SocketAddr,
+    probes: udp::Batch,
 ) -> io::Result<()> {
     let target =
         destination(&incoming.target).inspect_err(|_| reject(&incoming.flow))?;
@@ -204,6 +207,7 @@ async fn forward(
                 bind,
                 runtime,
                 context,
+                probes,
             )
             .await;
             if result.is_err() {
@@ -224,6 +228,7 @@ async fn relay_udp(
     bind: SocketAddr,
     runtime: DataPlaneRuntime,
     mut traffic: TrafficContext,
+    probes: udp::Batch,
 ) -> io::Result<()> {
     let idle = runtime.xray_connection_idle_timeout_for_level(0);
     let first = timeout(idle, packets.recv()).await??;
@@ -247,10 +252,15 @@ async fn relay_udp(
     let idle_check = tokio::time::sleep(idle);
     tokio::pin!(idle_check);
     let mut last_activity = Instant::now();
+    let mut reader = udp::Reader::new(probes);
     let mut turns = udp::Turns::after_upload();
     loop {
         if !uploads.is_empty() {
             udp::upload(&mut upstream, &uploads, &route, &mut traffic).await?;
+            #[cfg(target_os = "linux")]
+            if uploads.len() > 1 {
+                reader.expect_burst();
+            }
             uploads.clear();
             last_activity = Instant::now();
         }
@@ -260,7 +270,7 @@ async fn relay_udp(
                 packets.recv_many(&mut uploads, udp::BURST),
                 async {
                     match &upstream {
-                        Some(s) => s.recv(&mut response).await,
+                        Some(s) => udp::Reader::receive(s, &mut response).await,
                         None => std::future::pending().await,
                     }
                 },
@@ -268,9 +278,10 @@ async fn relay_udp(
             .await?;
         match next {
             udp::Event::Upload => {}
-            udp::Event::Reply => {
+            udp::Event::Reply(read) => {
                 if let Some(s) = &upstream {
-                    s.reply(&mut response, packets, &route, &mut traffic)
+                    reader
+                        .reply(s, read, &mut response, packets, &route, &mut traffic)
                         .await?;
                 }
                 last_activity = Instant::now();

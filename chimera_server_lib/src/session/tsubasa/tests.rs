@@ -308,6 +308,7 @@ async fn tsubasa_udp_refreshes_idle_after_upload_and_reply() {
             "idle-test-in",
             runtime.data_plane(),
             bind,
+            udp::Batch::default(),
         ));
         let mut buf = [0u8; 32];
         let (n, source) = target.recv_from(&mut buf).await.unwrap();

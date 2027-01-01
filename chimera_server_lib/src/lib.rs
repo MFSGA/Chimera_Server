@@ -183,7 +183,7 @@ fn tsubasa_builder(
         let mut builder = Builder::new_current_thread();
         // Amortize reactor polls across more ready flows under sustained load.
         // Tokio still checks for I/O when there is no runnable work.
-        builder.event_interval(128);
+        builder.event_interval(if cfg!(target_os = "linux") { 96 } else { 128 });
         return builder;
     }
     let mut builder = Builder::new_multi_thread();

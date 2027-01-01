@@ -2,7 +2,18 @@
 //! Never wait to fill a batch. Policy and accounting remain per message.
 
 use std::{io, net::SocketAddr};
+#[cfg(any(test, not(target_os = "linux")))]
 use tokio::net::UdpSocket;
+#[cfg(target_os = "linux")]
+mod probe;
+#[cfg(target_os = "linux")]
+pub(super) use probe::Batch;
+#[cfg(not(target_os = "linux"))]
+#[derive(Clone, Default)]
+pub(super) struct Batch {}
+
+#[cfg(target_os = "linux")]
+use tokio::io::{Interest, unix::AsyncFd};
 use tsubasa_wire::transport::Datagram;
 
 use crate::{
@@ -15,9 +26,9 @@ const FULL_DATAGRAM: usize = 65_536;
 pub(super) const RESPONSE_CAPACITY: usize = FULL_DATAGRAM + (BURST - 1) * 2048;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Event {
+pub(super) enum Event<T> {
     Upload,
-    Reply,
+    Reply(T),
     Idle,
 }
 
@@ -33,17 +44,17 @@ impl Turns {
 
     // Rotate only when a direction actually ran. A lone ready direction
     // never waits for its counterpart or for the next timer tick.
-    pub(super) async fn wait(
+    pub(super) async fn wait<T>(
         &mut self,
         idle: std::pin::Pin<&mut tokio::time::Sleep>,
         upload: impl Future<Output = io::Result<usize>>,
-        reply: impl Future<Output = io::Result<()>>,
-    ) -> io::Result<Event> {
+        reply: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<Event<T>> {
         let event = if self.reply_first {
             tokio::select! {
                 biased;
                 _ = idle => return Ok(Event::Idle),
-                result = reply => result.map(|()| Event::Reply),
+                result = reply => result.map(Event::Reply),
                 result = upload => result.map(|_| Event::Upload),
             }
         } else {
@@ -51,16 +62,107 @@ impl Turns {
                 biased;
                 _ = idle => return Ok(Event::Idle),
                 result = upload => result.map(|_| Event::Upload),
-                result = reply => result.map(|()| Event::Reply),
+                result = reply => result.map(Event::Reply),
             }
         }?;
-        self.reply_first = event == Event::Upload;
+        self.reply_first = matches!(event, Event::Upload);
         Ok(event)
     }
 }
 
+// A flow owns its readiness snapshot until the response has been
+// accounted or cancelled. The shared batch never sees application data.
+pub(super) struct Reader {
+    #[cfg(target_os = "linux")]
+    probes: Batch,
+    #[cfg(target_os = "linux")]
+    slot: probe::Slot,
+    #[cfg(target_os = "linux")]
+    burst: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) type Read<'a> = probe::Read<'a>;
+#[cfg(not(target_os = "linux"))]
+pub(super) type Read<'a> = ();
+
+impl Reader {
+    pub(super) fn new(probes: Batch) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = probes;
+        Self {
+            #[cfg(target_os = "linux")]
+            probes,
+            #[cfg(target_os = "linux")]
+            slot: probe::Slot::default(),
+            #[cfg(target_os = "linux")]
+            burst: false,
+        }
+    }
+
+    // A queued upload burst often comes back as a burst on the same
+    // socket. Prefer an immediate bounded drain for that next reply.
+    #[cfg(target_os = "linux")]
+    pub(super) fn expect_burst(&mut self) {
+        self.burst = true;
+    }
+
+    pub(super) async fn receive<'a>(
+        upstream: &'a Upstream,
+        response: &mut Vec<u8>,
+    ) -> io::Result<Read<'a>> {
+        response.clear();
+        #[cfg(target_os = "linux")]
+        {
+            probe::recv(&upstream.socket, response).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            upstream.socket.recv_buf(response).await?;
+            Ok(())
+        }
+    }
+
+    pub(super) async fn reply(
+        &mut self,
+        upstream: &Upstream,
+        read: Read<'_>,
+        response: &mut Vec<u8>,
+        packets: &mut Datagram,
+        route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
+        traffic: &mut TrafficContext,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        let ticket = if self.burst {
+            None
+        } else {
+            self.probes.join(&mut self.slot, read)
+        };
+        #[cfg(target_os = "linux")]
+        let drain = ticket.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let drain = {
+            let () = read;
+            true
+        };
+        let _count = upstream
+            .reply(response, packets, route, traffic, drain)
+            .await?;
+        // A second datagram or a pending error keeps the flow on the
+        // bounded burst path for its next turn. Never wait for a peer.
+        #[cfg(target_os = "linux")]
+        {
+            self.burst = _count > 1 || ticket.is_some_and(|t| t.finish());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Upstream {
+    #[cfg(not(target_os = "linux"))]
     socket: UdpSocket,
+    #[cfg(target_os = "linux")]
+    socket: AsyncFd<std::net::UdpSocket>,
     #[cfg(target_os = "linux")]
     segmentation: bool,
 }
@@ -72,8 +174,21 @@ impl Upstream {
         } else {
             SocketAddr::from(([0u8; 4], 0))
         };
-        let socket = UdpSocket::bind(local).await?;
-        socket.connect(address).await?;
+        #[cfg(not(target_os = "linux"))]
+        let socket = {
+            let socket = UdpSocket::bind(local).await?;
+            socket.connect(address).await?;
+            socket
+        };
+        #[cfg(target_os = "linux")]
+        let socket = {
+            let socket = std::net::UdpSocket::bind(local)?;
+            socket.set_nonblocking(true)?;
+            socket.connect(address)?;
+            // SAFETY: the descriptor is owned by this socket and is neither
+            // closed nor replaced while registered with the reactor.
+            unsafe { AsyncFd::register(socket) }?
+        };
         Ok(Self {
             socket,
             #[cfg(target_os = "linux")]
@@ -81,28 +196,31 @@ impl Upstream {
         })
     }
 
-    pub(super) async fn recv(&self, response: &mut Vec<u8>) -> io::Result<()> {
-        response.clear();
-        self.socket.recv_buf(response).await?;
-        Ok(())
-    }
-
     // Retain the first reply and append only while there is room for a
     // full datagram. A zero-length read is a real message, not EOF.
-    pub(super) async fn reply(
+    async fn reply(
         &self,
         response: &mut Vec<u8>,
         packets: &mut Datagram,
         route: &impl Fn(Option<String>) -> io::Result<UdpRoute>,
         traffic: &mut TrafficContext,
-    ) -> io::Result<()> {
+        drain: bool,
+    ) -> io::Result<usize> {
         let mut ends = [0; BURST];
         ends[0] = response.len();
         let mut count = 1;
         let mut failure = None;
-        while count < BURST && response.capacity() - response.len() >= FULL_DATAGRAM
+        while drain
+            && count < BURST
+            && response.capacity() - response.len() >= FULL_DATAGRAM
         {
-            match self.socket.try_recv_buf(response) {
+            #[cfg(target_os = "linux")]
+            let result = self
+                .socket
+                .try_io(Interest::READABLE, |s| probe::append(s, response));
+            #[cfg(not(target_os = "linux"))]
+            let result = self.socket.try_recv_buf(response);
+            match result {
                 Ok(_) => {
                     ends[count] = response.len();
                     count += 1;
@@ -131,7 +249,7 @@ impl Upstream {
         } else {
             send_replies(packets, response, &ends[..count], route, traffic)?;
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(count), Err)
     }
 }
 
@@ -227,6 +345,17 @@ pub(super) async fn upload(
                     continue;
                 }
                 for message in run {
+                    #[cfg(target_os = "linux")]
+                    let len = match outbound.socket.get_ref().send(message) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            outbound
+                                .socket
+                                .async_io(Interest::WRITABLE, |s| s.send(message))
+                                .await?
+                        }
+                        result => result?,
+                    };
+                    #[cfg(not(target_os = "linux"))]
                     let len = outbound.socket.send(message).await?;
                     record_transfer_ref(Some(traffic), len as u64, 0);
                 }

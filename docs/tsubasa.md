@@ -56,8 +56,9 @@ The CLI and library callers using `Options::rt = None` select a
 current-thread runtime when the startup configuration contains exactly
 one inbound, that inbound is Tsubasa, and Tokio would use one worker.
 This keeps ready flows on one local queue. Under sustained load the
-runtime checks for I/O every 128 scheduling ticks. It can check sooner
-when idle. This favors bounded waits across busy flows and can increase
+runtime checks for I/O every 96 scheduling ticks on Linux and every
+128 ticks elsewhere. It can check sooner when idle. Sharing the queue
+limits how long busy flows wait for a turn and can increase
 median latency. The interval counts scheduler ticks, not packets.
 
 With multiple inbounds including Tsubasa, or an explicit
@@ -109,6 +110,18 @@ The relay processes up to 16 ready messages per turn without waiting for
 a full batch. If both directions are ready, it gives the next turn to the
 other direction. A sole ready direction continues immediately. The idle
 timer is checked first, even when traffic is continuous.
+
+On Linux, each UDP flow keeps its own connected target socket. After a
+single reply the relay can check up to 32 sockets on the same listener
+with one nonblocking `poll` while their replies are being sent. It never
+delays a reply to fill a batch. The first sender to finish or cancel
+resolves outstanding checks under a short lock. Only an empty result
+clears the original read notification. New arrivals keep their own
+notification. A pending error, more data, a failed check or a lone
+socket keeps the normal read path available.
+A busy batch, a burst of uploads or a previous multi-message
+read favors draining up to 16 messages directly. Other platforms keep
+the per-flow read loop.
 
 On Linux, uploads to the same destination and outbound tag can share
 one `UDP_SEGMENT` write. Messages in a write have equal lengths except

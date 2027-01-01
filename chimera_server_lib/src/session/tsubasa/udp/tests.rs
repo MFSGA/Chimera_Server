@@ -25,7 +25,7 @@ async fn tsubasa_udp_alternates_ready_directions_without_waiting_for_a_peer() {
         assert_eq!(
             next,
             if i % 2 == 0 {
-                Event::Reply
+                Event::Reply(())
             } else {
                 Event::Upload
             }
@@ -37,13 +37,13 @@ async fn tsubasa_udp_alternates_ready_directions_without_waiting_for_a_peer() {
                 .wait(timer.as_mut(), pending(), ready(Ok(())))
                 .await
                 .unwrap(),
-            Event::Reply
+            Event::Reply(())
         );
     }
     for _ in 0..2 {
         assert_eq!(
             turns
-                .wait(timer.as_mut(), ready(Ok(1)), pending())
+                .wait(timer.as_mut(), ready(Ok(1)), pending::<io::Result<()>>())
                 .await
                 .unwrap(),
             Event::Upload
@@ -62,14 +62,14 @@ async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
         .wait(
             timer.as_mut(),
             ready(Err(io::ErrorKind::BrokenPipe.into())),
-            pending(),
+            pending::<io::Result<()>>(),
         )
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(
         turns
-            .wait(timer.as_mut(), ready(Ok(1)), pending())
+            .wait(timer.as_mut(), ready(Ok(1)), pending::<io::Result<()>>())
             .await
             .unwrap(),
         Event::Upload
@@ -77,7 +77,8 @@ async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
 
     // Dropping a pending wait must preserve the preferred direction.
     {
-        let next = turns.wait(timer.as_mut(), pending(), pending());
+        let next =
+            turns.wait(timer.as_mut(), pending(), pending::<io::Result<()>>());
         tokio::pin!(next);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(next.as_mut().poll(&mut cx).is_pending());
@@ -87,7 +88,7 @@ async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
         .wait(
             timer.as_mut(),
             ready(Ok(1)),
-            ready(Err(io::ErrorKind::ConnectionRefused.into())),
+            ready(Err::<(), _>(io::ErrorKind::ConnectionRefused.into())),
         )
         .await
         .unwrap_err();
@@ -111,7 +112,7 @@ async fn tsubasa_udp_errors_and_deadlines_do_not_consume_a_turn() {
             .wait(timer.as_mut(), ready(Ok(BURST)), ready(Ok(())))
             .await
             .unwrap(),
-        Event::Reply
+        Event::Reply(())
     );
 }
 
@@ -302,8 +303,9 @@ async fn check_shared_replies(
         };
         let route_b = |_| Ok(forward(address, tag_b));
         let route_c = |_| Ok(forward(address, "shared-down-cancel"));
-        let mut sent = Box::pin(upstream.reply(&mut first, a, &route_a, ta));
-        let mut cancelled = Box::pin(upstream.reply(&mut third, c, &route_c, tc));
+        let mut sent = Box::pin(upstream.reply(&mut first, a, &route_a, ta, true));
+        let mut cancelled =
+            Box::pin(upstream.reply(&mut third, c, &route_c, tc, true));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(sent.as_mut().poll(&mut cx).is_pending());
         assert!(cancelled.as_mut().poll(&mut cx).is_pending());
@@ -314,10 +316,13 @@ async fn check_shared_replies(
             })
         };
         upstream
-            .reply(&mut vec![4; 32], d, &deny, td)
+            .reply(&mut vec![4; 32], d, &deny, td, true)
             .await
             .unwrap();
-        upstream.reply(&mut second, b, &route_b, tb).await.unwrap();
+        upstream
+            .reply(&mut second, b, &route_b, tb, true)
+            .await
+            .unwrap();
         // The second flow flushed both allowed packets. Stop the first
         // task before it can poll its receipt.
         drop(sent);
@@ -429,7 +434,7 @@ async fn tsubasa_udp_disabled_segmentation_keeps_writes_separate() {
         };
         let address = target.local_addr().unwrap();
         let mut socket = Upstream::connect(address).await.unwrap();
-        let source = socket.socket.local_addr().unwrap();
+        let source = socket.socket.get_ref().local_addr().unwrap();
         let mut traffic = TrafficContext::new("tsubasa");
         for disable in [false, true] {
             if disable {
