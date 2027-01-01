@@ -2,7 +2,7 @@
 
 Use this optional Chimera extension to receive TCP and UDP flows on a
 single authenticated UDP listener. The wire protocol follows the
-[upstream Go relay](https://github.com/AFK-in-RL/tsubasa/tree/f0c19946f2ce6b158b6e3947b3864690c0090113).
+[upstream Go relay](https://github.com/AFK-in-RL/tsubasa/tree/c3939fd228dc0a5829086b379cc5e8ffddf6b4f8).
 For a local test use a Streams client. The stand-alone `tsubasa-client`
 command relays fixed-target UDP in a separate application mode.
 
@@ -51,6 +51,19 @@ The listener hands off new flows in groups of up to 32 across sessions.
 Chimera prioritizes flows waiting in the 256-slot accept queue when
 it polls the queue and the socket driver together.
 A full queue or exhausted flow limit still triggers a reset.
+
+When the startup configuration includes a Tsubasa listener and Tokio's
+multi-thread runtime has just one worker, Chimera checks the global
+ready queue first every 24 scheduling ticks. This gives flows that
+overflow the local queue more frequent turns under sustained UDP load.
+Shorter intervals reduced tail latency further in loopback tests but
+lost throughput when another core copied data continuously. Busy flows
+can see higher median latency as waiting flows catch up. The setting
+applies to all tasks sharing this runtime, including other inbounds.
+It is chosen at startup and does not change on a live configuration
+update. `TOKIO_WORKER_THREADS` still takes precedence over the available
+CPU count. Runtimes with multiple workers, the single-thread executor
+and runtimes provided by an embedding application keep their own policy.
 
 UDP packets can arrive before the first Streams packet. Each pending
 session can retain 32 early packets of any supported size, or up to 256
