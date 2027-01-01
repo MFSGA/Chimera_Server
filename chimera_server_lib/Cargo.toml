@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "720ea7e055bdac9accbdda7e7e3bf5fcde8d1162", features = ["profiles"], optional = true }
+tsubasa-wire = { package = "tsubasa-wire-research", git = "https://github.com/MFSGA/tsubasa-rs.git", rev = "38583ef72ce646c511696223de71c5b8ca154eb6", features = ["profiles"], optional = true }
 chimera_address = { workspace = true }
 chimera_stream = { workspace = true }
 chimera_user_domain = { workspace = true }

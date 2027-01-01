@@ -65,17 +65,19 @@ impl ResolvedUdpTarget {
         runtime: &OutboundRoutingRuntime,
         context: UdpRoutingContext<'_>,
     ) -> io::Result<UdpRoute> {
-        self.route_with_local_addr(runtime, context, None)
+        self.prepare_route(runtime, context, None)()
     }
 
     /// Return a send address only after checking the same DNS answer that
     /// supplied the routing IP. No second lookup between policy and send.
-    pub(crate) fn route_with_local_addr(
-        &self,
-        runtime: &OutboundRoutingRuntime,
-        context: UdpRoutingContext<'_>,
+    /// Build the immutable flow metadata once. The returned function
+    /// checks current policy, routing and final rules on every call.
+    pub(crate) fn prepare_route<'a>(
+        &'a self,
+        runtime: &'a OutboundRoutingRuntime,
+        context: UdpRoutingContext<'a>,
         local_addr: Option<SocketAddr>,
-    ) -> io::Result<UdpRoute> {
+    ) -> impl Fn() -> io::Result<UdpRoute> + 'a {
         const UDP: i32 = 3;
         let address = self.addresses[0]; // resolve_all_addresses rejects empty answers
         let mut input = connection_routing_input(
@@ -95,36 +97,40 @@ impl ResolvedUdpTarget {
                 ..Default::default()
             },
         );
-        let action = select_direct_outbound_with_policy_identities(
-            runtime,
-            &input,
-            "udp",
-            context.policy_identities,
-        )?;
-        Ok(match action {
-            DirectOutboundAction::Blackhole { tag } => UdpRoute::Blackhole { tag },
-            DirectOutboundAction::Freedom {
-                tag, final_rules, ..
-            } => {
-                if super::super::freedom_rules::allows_targets(
-                    &final_rules,
-                    Some(context.protocol),
-                    UDP,
-                    &self.addresses,
-                ) {
-                    UdpRoute::Forward { address, tag }
-                } else {
-                    UdpRoute::Blackhole {
-                        tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.to_owned(),
+        move || {
+            let action = select_direct_outbound_with_policy_identities(
+                runtime,
+                &input,
+                "udp",
+                context.policy_identities,
+            )?;
+            Ok(match action {
+                DirectOutboundAction::Blackhole { tag } => {
+                    UdpRoute::Blackhole { tag }
+                }
+                DirectOutboundAction::Freedom {
+                    tag, final_rules, ..
+                } => {
+                    if super::super::freedom_rules::allows_targets(
+                        &final_rules,
+                        Some(context.protocol),
+                        UDP,
+                        &self.addresses,
+                    ) {
+                        UdpRoute::Forward { address, tag }
+                    } else {
+                        UdpRoute::Blackhole {
+                            tag: FREEDOM_FINAL_RULES_BLACKHOLE_TAG.to_owned(),
+                        }
                     }
                 }
-            }
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "selected outbound does not support direct multiplexed UDP forwarding",
-                ));
-            }
-        })
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "selected outbound does not support direct multiplexed UDP forwarding",
+                    ));
+                }
+            })
+        }
     }
 }

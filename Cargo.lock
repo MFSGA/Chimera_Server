@@ -3995,7 +3995,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 [[package]]
 name = "tsubasa-wire-research"
 version = "0.2.0"
-source = "git+https://github.com/MFSGA/tsubasa-rs.git?rev=720ea7e055bdac9accbdda7e7e3bf5fcde8d1162#720ea7e055bdac9accbdda7e7e3bf5fcde8d1162"
+source = "git+https://github.com/MFSGA/tsubasa-rs.git?rev=38583ef72ce646c511696223de71c5b8ca154eb6#38583ef72ce646c511696223de71c5b8ca154eb6"
 dependencies = [
  "aes-gcm",
  "argon2",

@@ -218,20 +218,19 @@ async fn relay_udp(
         ),
     )
     .await??;
-    let route = || {
-        target.route_with_local_addr(
-            &runtime.outbound_routing(),
-            UdpRoutingContext {
-                inbound_tag: traffic.inbound_tag.as_deref().unwrap_or_default(),
-                user: traffic.identity.as_deref().unwrap_or_default(),
-                source_addr: source,
-                protocol: "tsubasa",
-                policy_identities: &[],
-                vless_route: 0,
-            },
-            Some(bind),
-        )
-    };
+    let routing = runtime.outbound_routing();
+    let route = target.prepare_route(
+        &routing,
+        UdpRoutingContext {
+            inbound_tag: traffic.inbound_tag.as_deref().unwrap_or_default(),
+            user: traffic.identity.as_deref().unwrap_or_default(),
+            source_addr: source,
+            protocol: "tsubasa",
+            policy_identities: &[],
+            vless_route: 0,
+        },
+        Some(bind),
+    );
     let _guard = register_connection(Some(&traffic));
     let mut socket: Option<UdpSocket> = None;
     let mut response = vec![0; 65536];
@@ -248,11 +247,26 @@ async fn relay_udp(
                         None => std::future::pending().await,
                     }
                 } => {
-                    let len = received?;
-                    if let UdpRoute::Forward { tag, .. } = route()? {
-                        traffic.outbound_tag = tag;
-                        if packets.send_if_fits(&response[..len])? {
-                            record_transfer_ref(Some(&traffic), 0, len as u64);
+                    // Drain a short burst without rebuilding the select for
+                    // every response. A routing update can take effect between
+                    // packets, and only accepted payloads count as traffic.
+                    let mut len = received?;
+                    const BURST: usize = 8;
+                    for slot in 0..BURST {
+                        if let UdpRoute::Forward { tag, .. } = route()? {
+                            traffic.outbound_tag = tag;
+                            if packets.send_if_fits(&response[..len])? {
+                                record_transfer_ref(Some(&traffic), 0, len as u64);
+                            }
+                        }
+                        if slot + 1 == BURST {
+                            break;
+                        }
+                        let Some(s) = &socket else { break };
+                        match s.try_recv(&mut response) {
+                            Ok(n) => len = n,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => return Err(e),
                         }
                     }
                     None
