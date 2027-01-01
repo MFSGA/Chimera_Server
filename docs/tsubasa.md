@@ -52,18 +52,22 @@ Chimera prioritizes flows waiting in the 256-slot accept queue when
 it polls the queue and the socket driver together.
 A full queue or exhausted flow limit still triggers a reset.
 
-When the startup configuration includes a Tsubasa listener and Tokio's
-multi-thread runtime has just one worker, Chimera checks the global
-ready queue first every 24 scheduling ticks. This gives flows that
-overflow the local queue more frequent turns under sustained UDP load.
-Shorter intervals reduced tail latency further in loopback tests but
-lost throughput when another core copied data continuously. Busy flows
-can see higher median latency as waiting flows catch up. The setting
-applies to all tasks sharing this runtime, including other inbounds.
-It is chosen at startup and does not change on a live configuration
-update. `TOKIO_WORKER_THREADS` still takes precedence over the available
-CPU count. Runtimes with multiple workers, the single-thread executor
-and runtimes provided by an embedding application keep their own policy.
+The CLI and library callers using `Options::rt = None` select a
+current-thread runtime when the startup configuration contains exactly
+one inbound, that inbound is Tsubasa, and Tokio would use one worker.
+This keeps ready flows on one local queue. Under sustained load the
+runtime checks for I/O every 128 scheduling ticks. It can check sooner
+when idle. This favors bounded waits across busy flows and can increase
+median latency. The interval counts scheduler ticks, not packets.
+
+With multiple inbounds including Tsubasa, or an explicit
+`TokioRuntime::MultiThread` selection, a single worker continues to
+prioritize the global queue every 24 ticks. Explicit single-thread
+selection, multiple workers and externally supplied runtimes retain
+their existing settings. `TOKIO_WORKER_THREADS` takes precedence over
+the available CPU count. The initial choice applies to every task
+including inbounds added later. Reloading does not rebuild the runtime.
+Restart after changing the CPU allocation or startup listener mix.
 
 UDP packets can arrive before the first Streams packet. Each pending
 session can retain 32 early packets of any supported size, or up to 256

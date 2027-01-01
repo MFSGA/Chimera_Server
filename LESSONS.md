@@ -678,3 +678,10 @@
 - Tokio 1.55.1 的多线程执行器把本地就绪队列溢出的任务移入全局队列。持续就绪的流反复填充本地队列，唯一的工作线程较少优先取全局任务。对照中只改变检查间隔，同时记录队列深度和每条流的完成时间。每两次调度优先检查一次能进一步降低 P99，但在其他物理核持续复制数据时有明显的吞吐损失。
 - 内置多线程运行时在启动配置含 Tsubasa 且只有一个工作线程时，改为每 24 次调度优先检查一次。上述 P99 降至 64.4 和 64.9 ms，P50 分别由 1.86 和 1.75 ms 升到 2.05 和 1.99 ms。该选择影响此运行时的其他入站。多工作线程、显式单线程执行器和外部运行时保留原有选择。
 - 本地回归通过。运行 `cargo test --locked -p chimera_server_lib --no-default-features --features tsubasa,traffic --lib tsubasa_queue_interval_respects_worker_override_and_other_inbounds` 核对选择条件。升级调度器后，按 [tsubasa-rs 的单核示例](https://github.com/MFSGA/tsubasa-rs/blob/6b61195a0db638be181b45f6c258329982d229ff/interop/udp-forward/README.md)对照两版，保持客户端和服务端 CPU 分离，检查 512 流、1,024 流和固定发送速率。该示例使用 Go `c3939fd`。另测额外内存访问和同一运行时的低频 TCP 请求。以上数值是本机观测。
+
+#### 单入站自动选择执行器的复测
+
+- 对照 `8e2c764`，按[固定的压测工具](https://github.com/MFSGA/tsubasa-rs/blob/6b61195a0db638be181b45f6c258329982d229ff/interop/udp-forward/README.md)运行单核、明细计量、8 轮，每轮 65,536 次有效回显。使用 Go `c3939fd` 与 Rust 客户端，分别测 peak、many、small、large。CLI 对单个 Tsubasa 入站自动选用当前线程执行器，持续繁忙时每 128 次调度轮询 I/O。
+- 1,024 流下两种客户端的 P99 分别从 64.08、64.06 ms 降至 12.07、10.41 ms。代价为 P50 从约 2 ms 增到约 9 ms，吞吐分别从 116.82、116.60 降到 110.61、112.91 Mbps。512 流吞吐升至 128.64、129.89 Mbps。八个组合按吞吐比取几何平均为 +0.22%，差值很小。
+- 另用计数器复测 Rust 客户端。1,024 流下每轮服务端 epoll_wait 约从 3,114 次降至 2,058 次。常规构建从进程 stime 估计的八组内核 CPU 时间综合上升约 1%，时钟分辨率仅为 10 ms。轮询次数减少不能证明内核总耗时下降。
+- 回归时同时检查忙碌和空闲时的退出、重绑以及同会话 TCP/UDP。库调用方显式指定 `MultiThread` 可以保持原调度。CLI 回退该提交即可恢复之前的自动选择。混合入站在启动时维持原调度，热更新不重建运行时。

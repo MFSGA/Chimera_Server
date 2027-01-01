@@ -1,7 +1,6 @@
 use std::{ffi::OsString, path::PathBuf, process::exit};
 
 use chimera::ConfigFormat;
-use chimera::TokioRuntime;
 use clap::{Parser, ValueEnum};
 
 extern crate chimera_server_lib as chimera;
@@ -95,7 +94,7 @@ fn main() {
         config: chimera::ConfigType::File(config_source),
         config_format,
         cwd: cli.directory.map(|x| x.to_string_lossy().to_string()),
-        rt: Some(TokioRuntime::MultiThread),
+        rt: None,
         log_file: None,
     }) {
         Ok(_) => {}
