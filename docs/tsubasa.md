@@ -21,7 +21,7 @@ target/release/chimera_server_app -c examples/tsubasa.json
 
 In Chimera Client or Mihomo, set the proxy type to `tsubasa`, specify the
 listener IP and port, enable `udp` and set the matching password. Use the
-[client object](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/examples/profiles/client.json)
+[client object](https://github.com/MFSGA/tsubasa-rs/blob/720ea7e055bdac9accbdda7e7e3bf5fcde8d1162/examples/profiles/client.json)
 as a starting point. The client chooses a target for each flow.
 
 ## Configuration
@@ -72,8 +72,8 @@ The application forwards `tsubasa` to the library. Existing presets omit
 the feature. A build without it rejects the inbound. To roll back, remove
 the inbound and omit `tsubasa`. The optional dependency is included by
 `--all-features`. When distributing a build with it, include the transport's
-[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/LICENSE)
-and [notice](https://github.com/MFSGA/tsubasa-rs/blob/6037231bf60d500acd0edd702965bd8e25e5a9fc/NOTICE).
+[PolyForm Noncommercial 1.0.0 license](https://github.com/MFSGA/tsubasa-rs/blob/720ea7e055bdac9accbdda7e7e3bf5fcde8d1162/LICENSE)
+and [notice](https://github.com/MFSGA/tsubasa-rs/blob/720ea7e055bdac9accbdda7e7e3bf5fcde8d1162/NOTICE).
 
 The native settings schema is copied from the same transport revision.
 See the [original license terms](https://polyformproject.org/licenses/noncommercial/1.0.0).

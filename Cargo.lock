@@ -2223,6 +2223,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2357,6 +2366,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -3984,16 +3994,18 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tsubasa-wire-research"
-version = "0.1.0-alpha.1"
-source = "git+https://github.com/MFSGA/tsubasa-rs.git?rev=6037231bf60d500acd0edd702965bd8e25e5a9fc#6037231bf60d500acd0edd702965bd8e25e5a9fc"
+version = "0.2.0"
+source = "git+https://github.com/MFSGA/tsubasa-rs.git?rev=720ea7e055bdac9accbdda7e7e3bf5fcde8d1162#720ea7e055bdac9accbdda7e7e3bf5fcde8d1162"
 dependencies = [
  "aes-gcm",
  "argon2",
  "hkdf",
  "libm",
  "ml-kem",
+ "nix",
  "pulp",
  "rand_core 0.6.4",
+ "ring",
  "rustix",
  "serde",
  "sha2 0.10.9",
