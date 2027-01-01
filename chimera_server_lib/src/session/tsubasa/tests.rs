@@ -251,3 +251,76 @@ async fn tsubasa_auth_routing_accounting_and_listener_lifetime() {
         }
     }).await.expect("Tsubasa loopback test timed out");
 }
+
+#[tokio::test]
+async fn tsubasa_udp_refreshes_idle_after_upload_and_reply() {
+    use tsubasa_wire::transport::User;
+    let mut listener = Listener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![User {
+            name: "idle-check".into(),
+            key: [27; 32].into(),
+        }],
+        Default::default(),
+    )
+    .unwrap();
+    let bind = listener.local_addr();
+    let runtime = RuntimeState::new(
+        Vec::new(),
+        vec![freedom_outbound_allow_loopback("idle-test-direct")],
+    );
+    runtime.replace_policy(Some(&PolicyConfig {
+        levels: std::collections::HashMap::from([(
+            0,
+            Some(PolicyLevelConfig {
+                connection_idle: Some(2),
+                ..Default::default()
+            }),
+        )]),
+        ..Default::default()
+    }));
+    timeout(Duration::from_secs(15), async {
+        let client = Client::connect(bind, [27; 32].into(), Default::default())
+            .await
+            .unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut flow = client
+            .open_udp(&target.local_addr().unwrap().to_string())
+            .unwrap();
+        flow.send(b"start").unwrap();
+        let incoming = listener.accept().await.unwrap();
+        let relay = tokio::spawn(forward(
+            incoming,
+            "idle-test-in",
+            runtime.data_plane(),
+            bind,
+        ));
+        let mut buf = [0u8; 32];
+        let (n, source) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"start");
+
+        // Cross the original deadline after a reply, then the reply's
+        // deadline after another upload. Keep both endpoints open.
+        let pause = Duration::from_millis(1200);
+        tokio::time::sleep(pause).await;
+        target.send_to(b"first", source).await.unwrap();
+        assert_eq!(flow.recv().await.unwrap(), b"first");
+        tokio::time::sleep(pause).await;
+        flow.send(b"again").unwrap();
+        let (n, peer) = target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(peer, source);
+        assert_eq!(&buf[..n], b"again");
+        tokio::time::sleep(pause).await;
+        target.send_to(b"last", source).await.unwrap();
+        assert_eq!(flow.recv().await.unwrap(), b"last");
+        let since = Instant::now();
+        timeout(Duration::from_secs(4), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(since.elapsed() >= Duration::from_millis(1600));
+    })
+    .await
+    .expect("Tsubasa idle timeout test stalled");
+}

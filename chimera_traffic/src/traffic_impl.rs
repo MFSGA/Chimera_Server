@@ -393,7 +393,7 @@ impl StatsInner {
 
 const TRAFFIC_SHARD_COUNT: usize = 32;
 
-const FAST_TRAFFIC_PROTOCOLS: [&str; 12] = [
+const FAST_TRAFFIC_PROTOCOLS: [&str; 13] = [
     "vless",
     "vmess",
     "trojan",
@@ -405,6 +405,7 @@ const FAST_TRAFFIC_PROTOCOLS: [&str; 12] = [
     "dokodemo-door",
     "vless-reverse",
     "wireguard",
+    "tsubasa",
     "unknown",
 ];
 
@@ -1324,6 +1325,35 @@ mod tests {
             1
         );
         assert_eq!(snapshot.per_inbound_user.len(), 2);
+    }
+
+    #[test]
+    fn tsubasa_protocol_totals_merge_with_detailed_counters() {
+        let recorder = TrafficRecorder::default();
+        let mut context = TrafficContext::new("tsubasa")
+            .with_identity("alice")
+            .with_inbound_tag("edge")
+            .with_outbound_tag("direct");
+        assert!(fast_traffic_protocol_index("tsubasa").is_some());
+        context.set_user_stats_policy(false, false, false);
+        context.set_system_stats_policy(false, false, false, false);
+        recorder.record(&context, 7, 0);
+        recorder.record(&context, 0, 11);
+        assert_eq!(recorder.user_traffic("alice"), None);
+        assert_eq!(recorder.inbound_traffic("edge"), None);
+        assert_eq!(recorder.outbound_traffic("direct"), None);
+
+        context.set_user_stats_policy(true, true, false);
+        context.set_system_stats_policy(true, true, true, true);
+        recorder.record(&context, 3, 5);
+        assert_eq!(recorder.user_traffic("alice"), Some((3, 5)));
+        assert_eq!(recorder.inbound_traffic("edge"), Some((3, 5)));
+        assert_eq!(recorder.outbound_traffic("direct"), Some((3, 5)));
+        let snapshot = recorder.snapshot();
+        for totals in [&snapshot.total, &snapshot.per_protocol["tsubasa"]] {
+            assert_eq!(totals.connections, 3);
+            assert_eq!((totals.upload_bytes, totals.download_bytes), (10, 16));
+        }
     }
 
     #[test]

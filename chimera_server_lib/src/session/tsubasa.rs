@@ -14,7 +14,7 @@ use tokio::{
     net::UdpSocket,
     sync::Semaphore,
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tsubasa_wire::{
@@ -234,6 +234,11 @@ async fn relay_udp(
     let _guard = register_connection(Some(&traffic));
     let mut socket: Option<UdpSocket> = None;
     let mut response = vec![0; 65536];
+    // One timer for the flow. Let the original deadline wake us and
+    // rearm only when activity has extended the idle window.
+    let idle_check = tokio::time::sleep(idle);
+    tokio::pin!(idle_check);
+    let mut last_activity = Instant::now();
     let mut pending = Some(first);
     loop {
         let data = if let Some(first) = pending.take() {
@@ -269,9 +274,17 @@ async fn relay_udp(
                             Err(e) => return Err(e),
                         }
                     }
+                    last_activity = Instant::now();
                     None
                 }
-                _ = tokio::time::sleep(idle) => return Ok(()),
+                _ = &mut idle_check => {
+                    let deadline = last_activity + idle;
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                    idle_check.as_mut().reset(deadline);
+                    continue;
+                }
             }
         };
         let Some(data) = data else { continue };
@@ -299,6 +312,7 @@ async fn relay_udp(
                 record_transfer_ref(Some(&traffic), len as u64, 0);
             }
         }
+        last_activity = Instant::now();
     }
 }
 
